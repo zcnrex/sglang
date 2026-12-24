@@ -67,3 +67,35 @@ class Rates(unittest.TestCase):
             bad["metrics"]["request_latency"]["value"] = ms
             with self.assertRaises(ValueError):
                 rates([bad], 1)
+
+    def test_breakdown_ranks_by_latency_per_output_and_includes_ties(self):
+        rows = [
+            request(output=n) for n in (1, 1, 50, 100, 100, 200, 300, 400, 500, 600)
+        ]
+        for i, row in enumerate(rows):
+            row["metrics"]["time_to_first_token"] = dict(value=i * 200, unit="ms")
+        data = rates(iter(rows + [request(was_cancelled=True)]), 4, breakdown=True)
+        groups = data.pop("latency_breakdown")
+        self.assertEqual(data, rates(rows + [request(was_cancelled=True)], 4))
+        for group in groups.values():
+            self.assertEqual(group["requests"], 2)
+            self.assertEqual(group["median_ttft_ms"], 100)
+            self.assertAlmostEqual(group["median_ttft_fraction"], 0.05)
+            self.assertEqual(group["median_output_tokens"], 1)
+            self.assertEqual(group["at_least_half_ttft"], 0)
+
+    def test_breakdown_missing_boundary_and_invalid_ttft(self):
+        a, b = request(output=1), request(output=2)
+        for row in a, b:
+            row["metrics"]["time_to_first_token"] = dict(value=2000, unit="ms")
+        groups = rates([a, b], 1, breakdown=True)["latency_breakdown"]
+        self.assertIsNone(groups["p88_to_p92"])
+        self.assertEqual(groups["at_or_above_p90"]["at_least_half_ttft"], 1)
+        single = rates([a], 1, breakdown=True)["latency_breakdown"]
+        self.assertEqual(single["p88_to_p92"], single["at_or_above_p90"])
+        for value in (None, -1, True, float("nan"), 2001):
+            a["metrics"]["time_to_first_token"]["value"] = value
+            with self.assertRaisesRegex(ValueError, "TTFT"):
+                rates([a], 1, breakdown=True)
+        with self.assertRaisesRegex(ValueError, "TTFT"):
+            rates([request()], 1, breakdown=True)
