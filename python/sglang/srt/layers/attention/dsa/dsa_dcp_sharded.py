@@ -59,6 +59,7 @@ from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import 
     is_one_nvlink_clique,
 )
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
+from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
 from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
 from sglang.srt.runtime_context import get_parallel, get_platform
@@ -192,6 +193,12 @@ class DcpTopKMerge:
     ):
         device = group.device
         self.cand_k = cand_k
+        self.local_output = (
+            envs.SGLANG_ENABLE_DSA_DCP_LOCAL_MERGE.get()
+            and group.world_size == 8
+            and current_arch().is_sm(10, 7)
+            and not megakernel_enabled()
+        )
         self.dcp_rank = group.rank_in_group
         self.max_rows = max_rows
         self.buffer = buffer
@@ -268,6 +275,7 @@ class DcpTopKMerge:
         page_table: torch.Tensor,
         out_slots: torch.Tensor,
         span: int,
+        out_len: Optional[torch.Tensor] = None,
     ) -> None:
         dcp_topk_merge(
             candidates,
@@ -279,6 +287,7 @@ class DcpTopKMerge:
             counters=self.counters,
             union_scratch=self.union_scratch,
             out_slots=out_slots,
+            out_len=out_len,
             out_fallback=self.fallback[: out_slots.shape[0]],
             dcp_rank=self.dcp_rank,
             span=span,
@@ -525,6 +534,27 @@ def dcp_local_topk(
     if _FUSED_TOPK is not None and 0 < rows and _FUSED_TOPK.usable(rows):
         slots = torch.empty((rows, topk), dtype=torch.int32, device=logits.device)
         return _FUSED_TOPK(logits, local_lens, global_lens, page_table, slots, out_len)
+    if (
+        _TOPK_MERGE is not None
+        and _TOPK_MERGE.local_output
+        and 0 < rows <= 512
+        and _TOPK_MERGE.usable(rows)
+        and topk == 2048
+        and page_size == 64
+        and out_len.ndim == 1
+        and out_len.dtype == torch.int32
+        and out_len.is_contiguous()
+    ):
+        slots = torch.empty((rows, topk), dtype=torch.int32, device=logits.device)
+        _TOPK_MERGE(
+            _local_candidates(logits, local_lens, topk),
+            global_lens.to(torch.int32),
+            page_table,
+            slots,
+            page_size * get_parallel().attn_dcp_size,
+            out_len=out_len,
+        )
+        return slots
     slots = dcp_global_topk(
         logits, local_lens, global_lens, page_table, topk, page_size, plan
     )

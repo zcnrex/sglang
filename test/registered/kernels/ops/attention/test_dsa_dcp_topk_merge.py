@@ -150,6 +150,12 @@ class _Case:
         )
         self.out = torch.empty((self.rows, TOPK), dtype=torch.int32, device=device)
 
+        self.local = torch.empty_like(self.out)
+        self.counts = torch.empty_like(self.global_lens)
+        self.world = world
+        self.wide_fallback = torch.empty_like(self.global_lens)
+        self.local_fallback = torch.empty_like(self.global_lens)
+
     def run(self, merge: DcpTopKMerge, world: int, rank: int, span: int) -> None:
         topk_transform_candidates_v2(
             self.logits.clone(),
@@ -160,14 +166,33 @@ class _Case:
             deterministic=True,
         )
         merge(self.candidates, self.global_lens, self.page_table, self.out, span)
+        self.wide_fallback.copy_(merge.fallback[: self.rows])
+
+        merge(
+            self.candidates,
+            self.global_lens,
+            self.page_table,
+            self.local,
+            span,
+            out_len=self.counts,
+        )
+        self.local_fallback.copy_(merge.fallback[: self.rows])
 
     def failures(self, rank: int) -> list[str]:
         bad = []
+        if not torch.equal(self.wide_fallback, self.local_fallback):
+            bad.append(f"rank {rank}: fallback decisions differ between output modes")
         for i in range(self.rows):
             got_local = self.candidates[i, :, 1]
             if sorted(got_local[got_local >= 0].tolist()) != self.expect_local[i]:
                 bad.append(f"rank {rank} row {i}: local candidates are not exact")
             n = len(self.expect[i])
+            if self.counts[i].item() != n or not torch.equal(
+                self.local[i], self.out[i] // self.world
+            ):
+                bad.append(
+                    f"rank {rank} row {i}: local count, order or padding differs"
+                )
             if sorted(self.out[i, :n].tolist()) != self.expect[i]:
                 bad.append(f"rank {rank} row {i}: merged slots differ")
             if not bool((self.out[i, n:] == -1).all()):

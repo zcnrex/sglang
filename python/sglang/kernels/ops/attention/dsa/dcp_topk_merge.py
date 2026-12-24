@@ -14,8 +14,10 @@ if TYPE_CHECKING:
 
 
 @cache_once
-def _jit_dcp_topk_merge_module(num_ranks: int, topk: int, cand_k: int) -> Module:
-    args = make_cpp_args(num_ranks, topk, cand_k)
+def _jit_dcp_topk_merge_module(
+    num_ranks: int, topk: int, cand_k: int, local: bool = False
+) -> Module:
+    args = make_cpp_args(num_ranks, topk, cand_k, local)
     return load_jit(
         "dcp_topk_merge",
         *args,
@@ -47,6 +49,7 @@ def dcp_topk_merge(
     dcp_rank: int,
     span: int,
     cand_k: int,
+    out_len: torch.Tensor | None = None,
 ) -> None:
     """Merge one batch of rows; every rank of the group must call it with the
     same rows, in the same order.
@@ -62,10 +65,13 @@ def dcp_topk_merge(
     working space of the fallback. ``out_slots``: [rows, topk] int32, this
     rank's selected keys as widened slots ``page_table[p // span] * span + p %
     span``, -1 after them. ``out_fallback``: [rows] int32, 1 where a
-    certificate failed.
+    certificate failed. Passing a contiguous int32 out_len of shape [rows]
+    requests local slots instead, with their per-row counts in out_len.
     """
     num_ranks = peer_ptrs.shape[0]
-    module = _jit_dcp_topk_merge_module(num_ranks, candidates.shape[1], cand_k)
+    module = _jit_dcp_topk_merge_module(
+        num_ranks, candidates.shape[1], cand_k, out_len is not None
+    )
     module.dcp_topk_merge(
         candidates,
         buffer,
@@ -75,6 +81,7 @@ def dcp_topk_merge(
         global_lens,
         page_table,
         out_slots,
+        out_len,
         out_fallback,
         union_scratch,
         dcp_rank,
