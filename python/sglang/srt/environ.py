@@ -1725,6 +1725,9 @@ class Envs:
     # warmup. Opt-in: the extra forward needs transient activation headroom
     # that small-VRAM or tightly-packed configs may not have.
     SGLANG_FLASHINFER_AUTOTUNE_EXTEND = EnvBool(False)
+    # Use Kimi K3's SiTU-only prefill warmup on aggregate workers. The
+    # full EXTEND warmup above takes precedence if both are requested.
+    SGLANG_OPT_K3_PREFILL_MOE_AUTOTUNE = EnvBool(False)
     # Opt-in BF16 GEMM dispatch for measured Cosmos3 GEN shapes on RTX PRO 6000.
     SGLANG_OPT_COSMOS3_SM120_GEMM = EnvBool(False)
     SGLANG_ENABLE_FLUX3_PRIMS_TS_AUTOTUNE = EnvBool(False)

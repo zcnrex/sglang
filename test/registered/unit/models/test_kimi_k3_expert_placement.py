@@ -9,6 +9,7 @@ import torch
 
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopKOutputFormat
 from sglang.srt.layers.moe.utils import (
@@ -87,8 +88,7 @@ class _StandIn:
 
 
 class TestKimiK3PrefillMoeAutotune(CustomTestCase):
-    """The prefill MoE autotune must tune only on plain PD prefill, and never a layer
-    whose weights are not laid out for the trtllm-gen op (startup would fail)."""
+    """SiTU warmup requires compatible weights and plain TP routing."""
 
     def setUp(self):
         super().setUp()
@@ -103,7 +103,28 @@ class TestKimiK3PrefillMoeAutotune(CustomTestCase):
         with get_disagg().override(disaggregation_mode="prefill"):
             self.assertFalse(Model.wants_prefill_autotune(_StandIn(mega)))
 
-    def test_tunes_only_on_plain_pd_prefill(self):
+    def test_aggregate_prefill_opt_in(self):
+        model = _StandIn(_situ_moe_layer(use_mega_moe=False))
+        for mode, dp, full, expected in (
+            ("null", False, False, True),
+            ("null", False, True, False),
+            ("null", True, False, False),
+            ("decode", False, False, False),
+            ("prefill", False, True, True),
+        ):
+            with (
+                self.subTest(mode=mode, dp=dp, full=full),
+                envs.SGLANG_OPT_K3_PREFILL_MOE_AUTOTUNE.override(True),
+                envs.SGLANG_FLASHINFER_AUTOTUNE_EXTEND.override(full),
+                get_disagg().override(disaggregation_mode=mode),
+                get_flags().dp.override(enabled=dp),
+                get_flags().moe.override(a2a_backend=MoeA2ABackend.NONE),
+                get_exec().kernel.override(flashinfer_autotune_skip_ops=None),
+            ):
+                self.assertEqual(Model.wants_prefill_autotune(model), expected)
+                self.assertFalse(Model.wants_prefill_autotune(_StandIn()))
+
+    def test_default_tunes_only_on_plain_pd_prefill(self):
         model = _StandIn(_situ_moe_layer(use_mega_moe=False))
         skip = ["flashinfer::trtllm_fp4_block_scale_moe"]
         cases = (
@@ -117,6 +138,7 @@ class TestKimiK3PrefillMoeAutotune(CustomTestCase):
         for name, mode, dp_attention, a2a, skip_ops, expected in cases:
             with (
                 self.subTest(name),
+                envs.SGLANG_OPT_K3_PREFILL_MOE_AUTOTUNE.override(False),
                 get_disagg().override(disaggregation_mode=mode),
                 get_flags().dp.override(enabled=dp_attention),
                 get_flags().moe.override(a2a_backend=a2a),

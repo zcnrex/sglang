@@ -4758,15 +4758,23 @@ class KimiK3ForConditionalGeneration(nn.Module):
             situ_routed_moe_autotune_skipped,
         )
 
+        mode = get_disagg().disaggregation_mode
+        # Aggregate workers normally tune only decode shapes. The dedicated
+        # SiTU warmup avoids allocating a full EXTEND dummy at the chunk limit.
+        if mode != "prefill" and not (
+            mode == "null"
+            and envs.SGLANG_OPT_K3_PREFILL_MOE_AUTOTUNE.get()
+            and not envs.SGLANG_FLASHINFER_AUTOTUNE_EXTEND.get()
+        ):
+            return False
+
         # Config and layer structure are identical across a TP group,
         # so its ranks agree here; a split decision would hang the collective tuning.
         return (
-            # Decode's warmup already covers its batch sizes.
-            get_disagg().disaggregation_mode == "prefill"
             # Without an a2a backend or DP attention,
             # a forward's MoE rows are this rank's prefill chunk,
             # which the tuned token ceiling bounds.
-            and get_moe_a2a_backend().is_none()
+            get_moe_a2a_backend().is_none()
             and not is_dp_attention_enabled()
             and not situ_routed_moe_autotune_skipped()
             and bool(self._situ_routed_moe_layers)
