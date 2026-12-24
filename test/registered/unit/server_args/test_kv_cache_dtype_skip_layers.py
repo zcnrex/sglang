@@ -84,6 +84,11 @@ class TestKVCacheDtypeSkipLayersArgs(CustomTestCase):
     def test_sliding_window_accepted(self):
         handle_cache_compatibility(self._make_args())
 
+    def test_flashinfer_prefill_with_trtllm_decode(self):
+        handle_cache_compatibility(
+            self._make_args(prefill_attention_backend="flashinfer")
+        )
+
     def test_exact_sliding_window_layer_indices_accepted(self):
         handle_cache_compatibility(
             self._make_args(skip_layers=[str(i) for i in _SWA_LAYER_IDS])
@@ -142,6 +147,7 @@ class TestKVCacheDtypeSkipLayersArgs(CustomTestCase):
     def test_backend_reading_one_dtype_rejected(self):
         for fields in (
             dict(attention_backend="flashinfer"),
+            dict(decode_attention_backend="flashinfer"),
             dict(prefill_attention_backend="fa3"),
             dict(decode_attention_backend="triton"),
         ):

@@ -538,12 +538,6 @@ def handle_prefill_only_disable_kv_cache(server_args: Any) -> None:
         )
 
 
-# Attention backends that read the KV dtype per layer, as
-# --kv-cache-dtype-skip-layers needs. A backend that reads one dtype for all
-# layers would treat the unquantized sliding-window rows as FP8.
-KV_CACHE_DTYPE_SKIP_LAYERS_BACKENDS: frozenset = frozenset({"trtllm_mha"})
-
-
 def _swa_shares_full_kv_geometry(model_config: Any) -> bool:
     """Whether sliding-window layers store K/V rows shaped like the full
     layers'. The hybrid pool allocates both sub-pools with the full geometry."""
@@ -616,15 +610,13 @@ def _validate_kv_cache_dtype_skip_layers(server_args: Any) -> None:
             f"'{KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW}' to select them."
         )
 
-    backends = set(attention_backends_of(resolved_view(server_args)))
-    unsupported = sorted(
-        str(backend) for backend in backends - KV_CACHE_DTYPE_SKIP_LAYERS_BACKENDS
-    )
-    if unsupported:
+    # FlashInfer's prefill wrappers can plan separate full and window dtypes.
+    # Its decode wrapper still assumes one dtype for the entire KV pool.
+    prefill, decode = attention_backends_of(resolved_view(server_args))
+    if prefill not in ("trtllm_mha", "flashinfer") or decode != "trtllm_mha":
         raise ValueError(
-            f"{flag} is not supported by attention backend(s) "
-            f"{', '.join(unsupported)}; supported: "
-            f"{sorted(KV_CACHE_DTYPE_SKIP_LAYERS_BACKENDS)}."
+            f"{flag} requires trtllm_mha as the decode attention backend "
+            f"and trtllm_mha or flashinfer for prefill, got {decode=} and {prefill=}."
         )
     # trtllm_mha picks its kernels from the platform probe and runs XQA /
     # FMHA-v2 off SM100, which this flag has not been validated on. The GPUs

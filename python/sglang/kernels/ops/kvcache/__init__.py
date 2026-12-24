@@ -63,6 +63,7 @@ _TRITON_KERNELS = [
     ("mla_buffer", "set_mla_kv_buffer_triton"),
     ("mla_buffer", "get_mla_kv_buffer_triton"),
     ("dsa_quant_mxfp4", "set_mla_kv_buffer_mxfp4"),
+    ("gather_fp8_prefix", "gather_fp8_prefix"),
     ("mxfp8_dequant_paged", "mxfp8_dequant_paged"),
 ]
 for _mod, _fn in _TRITON_KERNELS:

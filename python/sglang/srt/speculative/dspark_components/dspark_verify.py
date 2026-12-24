@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from functools import partial
 from typing import Optional
 
 import msgspec
@@ -14,6 +15,7 @@ from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     AcceptGreedy,
     AcceptSampling,
+    DraftProbs,
     FinalizeAcceptLens,
     SelectMixedAccept,
     SoftmaxTemp,
@@ -1348,7 +1350,9 @@ def _blockwise_rejection_applies(
     )
 
 
-def _draft_probs(draft_block: DraftBlockResult, vocab: int, device) -> torch.Tensor:
+def _draft_probs(
+    draft_block: DraftBlockResult, vocab: int, device, *, defer: bool = False
+) -> DraftProbs:
     if draft_block.greedy_draft:
         # An argmax draft is one-hot: rejection accepts at the target probability.
         draft_tokens = draft_block.draft_tokens
@@ -1358,10 +1362,30 @@ def _draft_probs(draft_block: DraftBlockResult, vocab: int, device) -> torch.Ten
         draft_probs.scatter_(-1, draft_tokens.unsqueeze(-1), 1.0)
         return draft_probs
     corrected_logits = _whole_vocab_logits(draft_block, vocab)
-    bs, gamma_rows, vocab = corrected_logits.shape
+    # CUDA's BF16 softmax uses a fixed reduction per row. Other backends
+    # and FP32 FlashInfer can choose reductions based on the batch shape.
+    if (
+        defer
+        and corrected_logits.is_cuda
+        and torch.version.cuda is not None
+        and corrected_logits.dtype == torch.bfloat16
+        and getattr(draft_block, "vocab_shard", None) is None
+    ):
+        return partial(
+            _normalize_draft_logits, corrected_logits, draft_block.temperatures
+        )
+    return _normalize_draft_logits(corrected_logits, draft_block.temperatures)
+
+
+def _normalize_draft_logits(
+    logits: torch.Tensor, temperatures: torch.Tensor, rows: Optional[slice] = None
+) -> torch.Tensor:
+    if rows is not None:
+        logits, temperatures = logits[rows], temperatures[rows]
+    bs, gamma_rows, vocab = logits.shape
     draft_probs = SoftmaxTemp.execute(
-        logits=corrected_logits.reshape(bs * gamma_rows, vocab),
-        temperatures=draft_block.temperatures,
+        logits=logits.reshape(bs * gamma_rows, vocab),
+        temperatures=temperatures,
         rows_per_request=gamma_rows,
     ).view(bs, gamma_rows, vocab)
     expect(_VERIFY_DRAFT_PROBS, draft_probs)
@@ -1429,7 +1453,15 @@ def accept_draft_tokens(
             candidates=candidates,
             target_logits=target_logits,
             draft_probs=_draft_probs(
-                draft_block, target_logits.shape[-1], target_logits.device
+                draft_block,
+                target_logits.shape[-1],
+                target_logits.device,
+                defer=(
+                    split_group is not None
+                    and block_verification
+                    and not sampling_info.facts.any_greedy
+                    and envs.SGLANG_OPT_DSPARK_SPLIT_DRAFT_SOFTMAX.get()
+                ),
             ),
             sampling_info=sampling_info,
             draft_input=draft_input,

@@ -246,6 +246,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     needs_cpu_seq_lens: bool = False
     # Layers that --kv-cache-dtype-skip-layers keeps in the model dtype.
     _model_dtype_kv_layer_ids: frozenset = frozenset()
+    _keep_bf16_q: bool = False
 
     supports_ragged_verify_graph: bool = True
     # Set in __init__ when decode length-group plans are reused within a forward.
@@ -432,6 +433,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             self._model_dtype_kv_layer_ids = frozenset(
                 self._swa_kv_pool.swa_kv_pool.model_layer_ids
             )
+            # Mixed SWA precision with FlashInfer prefill keeps BF16 queries
+            # end to end. GenMHA supports BF16 Q + FP8 KV only in decode.
+            self._keep_bf16_q = (
+                model_runner.prefill_attention_backend_str == "flashinfer"
+                and self.q_data_type == torch.bfloat16
+            )
         # Raw full->swa index mapping tensor for the fused cuda-graph
         # metadata kernel (gather + // page_size happen on device). The unified
         # pool has no token-level mapping, so this is a static-pool mechanism.
@@ -594,6 +601,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             or not torch.cuda.is_available()
             or not self.speculative_num_draft_tokens
             or self.is_xqa_impl
+            or self._keep_bf16_q
             or torch.cuda.get_device_capability(self.device)
             not in _PRIMS_TS_COMPUTE_CAPABILITIES
             or self.data_type != torch.float8_e4m3fn
@@ -1570,7 +1578,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             cache_loc=self._get_layer_cache_loc(layer, forward_batch),
             k_scale=k_scale.to(torch.float32).reshape(1),
             v_scale=v_scale.to(torch.float32).reshape(1),
-            quantize_q=not self.is_xqa_impl,
+            quantize_q=not self.is_xqa_impl and not self._keep_bf16_q,
         )
 
     def init_forward_metadata_out_graph(
@@ -2147,7 +2155,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         use_fused_fp8_path = self._should_use_fused_fp8_path(
             save_kv_cache, k, forward_batch, layer, kv_dtype
         )
-        use_fused_qkv = use_fused_fp8_path and not self.is_xqa_impl
+        use_fused_qkv = (
+            use_fused_fp8_path and not self.is_xqa_impl and not self._keep_bf16_q
+        )
 
         if use_fused_fp8_path:
             fused_q = self._fused_fp8_qkv_kv_cache(
@@ -2172,8 +2182,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     *self._kv_write_scales(layer),
                 )
 
-        # For XQA, q_dtype should be bf16. For trtllm-gen,
-        # q_dtype should be FP8 when KV is in FP8.
+        # XQA and mixed-precision BF16-query runs only quantize K/V.
         q_scale = 1.0
         if self.decode_uses_native_fp4 and not self.is_xqa_impl:
             # SM100 TRT-LLM GenMHA requires FP8 Q for native NVFP4 KV.
@@ -2181,6 +2190,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         elif (
             kv_dtype == torch.float8_e4m3fn
             and not self.is_xqa_impl
+            and not self._keep_bf16_q
             and not use_fused_qkv
         ):
             q = q.to(torch.float8_e4m3fn)
@@ -2285,7 +2295,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         use_fused_fp8_path = self._should_use_fused_fp8_path(
             save_kv_cache, k, forward_batch, layer, kv_dtype
         )
-        use_fused_qkv = use_fused_fp8_path and not self.is_xqa_impl
+        use_fused_qkv = (
+            use_fused_fp8_path and not self.is_xqa_impl and not self._keep_bf16_q
+        )
 
         if use_fused_fp8_path:
             fused_q = self._fused_fp8_qkv_kv_cache(
@@ -2334,6 +2346,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         elif (
             kv_dtype == torch.float8_e4m3fn
             and (not self.is_xqa_impl or not uses_decode_kernel)
+            and not self._keep_bf16_q
             and not use_fused_qkv
         ):
             q = q.to(torch.float8_e4m3fn)

@@ -27,6 +27,10 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.srt.layers.attention import trtllm_mha_backend
+from sglang.srt.layers.attention.flashinfer_backend import (
+    FlashInferIndicesUpdaterPrefill,
+    WrapperDispatch,
+)
 from sglang.srt.layers.attention.trtllm_mha_backend import (
     TRTLLMHAAttnBackend,
     TRTLLMMHAMetadata,
@@ -92,7 +96,7 @@ def _draft_pool(*, hnd=False):
     )
 
 
-def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
+def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False, pool=None):
     """Build a TRTLLMHAAttnBackend on CPU; returns it and the mocked
     ``_init_full_attn_kv_splits``."""
     access = (
@@ -148,7 +152,7 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
         )
         stack.enter_context(
             patch.object(
-                trtllm_mha_backend, "resolve_window_kv_pool", return_value=None
+                trtllm_mha_backend, "resolve_window_kv_pool", return_value=pool
             )
         )
         stack.enter_context(
@@ -203,7 +207,138 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
         initialize = stack.enter_context(
             patch.object(TRTLLMHAAttnBackend, "_init_full_attn_kv_splits")
         )
-        return TRTLLMHAAttnBackend(runner), initialize
+        return TRTLLMHAAttnBackend(runner, skip_prefill=pool is not None), initialize
+
+
+class TestMixedQueryPrecision(CustomTestCase):
+    def setUp(self):
+        self.pool = SWAKVPool(
+            size=64,
+            size_swa=32,
+            page_size=16,
+            dtype=torch.float8_e4m3fn,
+            swa_dtype=torch.bfloat16,
+            head_num=1,
+            head_dim=8,
+            swa_attention_layer_ids=[0],
+            full_attention_layer_ids=[1],
+            device="cpu",
+        )
+        self.pool.register_mapping(torch.arange(64))
+
+    def test_mixed_kv_query_precision(self):
+        """An FP8 cast in either the KV writer or decode discards BF16 query bits."""
+        layer = SimpleNamespace(
+            layer_id=1,
+            attn_type=AttentionType.DECODER,
+            tp_q_head_num=4,
+            tp_k_head_num=1,
+            tp_v_head_num=1,
+            head_dim=8,
+            v_head_dim=8,
+            scaling=8**-0.5,
+            sliding_window_size=-1,
+            k_scale=None,
+            v_scale=None,
+        )
+        for prefill in ("flashinfer", "trtllm_mha"):
+            runner = _fake_runner(
+                req_to_token_row_width=64, kv_cache_dtype=self.pool.dtype
+            )
+            runner.prefill_attention_backend_str = prefill
+            backend, _ = _construct_backend(runner, pool=self.pool)
+            backend.token_to_kv_pool = self.pool
+            # Return the query as seen by the external kernel.
+            backend._run_fixed_q_len_decode = lambda q, *a, **kw: q.bfloat16()
+            for mode, width in (
+                (ForwardMode.DECODE, 1),
+                (ForwardMode.TARGET_VERIFY, 9),
+            ):
+                with self.subTest(prefill=prefill, mode=mode):
+                    batch = SimpleNamespace(
+                        forward_mode=mode, out_cache_loc=torch.arange(width)
+                    )
+                    backend.forward_metadata = TRTLLMMHAMetadata(max_seq_len_q=width)
+                    q = torch.full((width, 32), 1.03125, dtype=torch.bfloat16)
+                    target = backend.fused_kv_write_target(layer, batch)
+                    self.assertEqual(target.quantize_q, prefill == "trtllm_mha")
+                    forward = (
+                        backend.forward_decode
+                        if mode.is_decode()
+                        else backend.forward_extend
+                    )
+                    out = forward(q, None, None, layer, batch, save_kv_cache=False)
+                    expected = (
+                        q
+                        if prefill == "flashinfer"
+                        else q.to(self.pool.dtype).bfloat16()
+                    )
+                    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+                    # If QK normalization could not store the KV, the backend
+                    # instead invokes the generic fused QKV cache writer.
+                    kv = q[:, :8]
+                    with patch(
+                        "sglang.kernels.ops.kvcache.fused_fp8_qkv_kv_cache.fused_fp8_qkv_kv_cache",
+                        side_effect=lambda q, **kw: (
+                            q.to(self.pool.dtype) if q is not None else None
+                        ),
+                    ):
+                        out = forward(q, kv, kv, layer, batch)
+                    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    def test_flashinfer_prefill_plans_match_subpool_storage(self):
+        """A single FP8 plan misinterprets the BF16 bytes in the window cache."""
+        runner = _fake_runner(req_to_token_row_width=64, kv_cache_dtype=self.pool.dtype)
+        runner.sliding_window_size = 16
+        runner.model_config.get_max_num_attention_heads = lambda: 4
+        runner.model_config.get_num_kv_heads = lambda tp, dcp: 1
+        backend = SimpleNamespace(
+            runner_ids=SimpleNamespace(
+                reads_are_translated=True, pack_read_stream=Mock()
+            ),
+            dispatch_reason=WrapperDispatch.SLIDING_WINDOW,
+            flashinfer_kv_cache_dtype=self.pool.dtype,
+            kv_indptr=[torch.zeros(2, dtype=torch.int32) for _ in range(2)],
+            qo_indptr=[torch.zeros(2, dtype=torch.int32) for _ in range(2)],
+            kv_last_page_len=torch.ones(1, dtype=torch.int32),
+            prefill_wrappers_ragged=[None, None],
+            _swa_kv_pool=self.pool,
+            _swa_space=None,
+        )
+        with patch(
+            "sglang.srt.layers.attention.flashinfer_backend.get_parallel",
+            return_value=SimpleNamespace(attn_tp_size=1, attn_dcp_size=1),
+        ):
+            updater = FlashInferIndicesUpdaterPrefill(runner, backend)
+        plans = []
+
+        def begin_forward(*args, q_data_type, kv_data_type, **kwargs):
+            plans.append((q_data_type, kv_data_type))
+
+        for window in (True, False):
+            updater.call_begin_forward(
+                None,
+                SimpleNamespace(begin_forward=begin_forward),
+                torch.tensor([0]),
+                torch.tensor([4]),
+                4,
+                torch.tensor([4]),
+                torch.tensor([2]),
+                None,
+                torch.zeros(2, dtype=torch.int32),
+                torch.zeros(2, dtype=torch.int32),
+                False,
+                None,
+                use_sliding_window_kv_pool=window,
+                plan=None,
+            )
+        self.assertEqual(
+            plans,
+            [
+                (torch.bfloat16, self.pool.layer_router.read(layer_id).kv()[0].dtype)
+                for layer_id in (0, 1)
+            ],
+        )
 
 
 class TestTRTLLMHAPagedKV(CustomTestCase):

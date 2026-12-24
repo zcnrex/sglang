@@ -698,6 +698,8 @@ class Envs:
     # Fewest target logits (bs * verify tokens * vocab) for that split;
     # on GB300 at 2-8 ranks, vocab 129k-164k and block 5-8, all broke even below 36M.
     SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS = EnvInt(36_000_000)
+    # Normalize only the requests owned by this rank in split acceptance.
+    SGLANG_OPT_DSPARK_SPLIT_DRAFT_SOFTMAX = EnvBool(False)
     SGLANG_DSPARK_ENABLE_MULTI_STREAM = EnvBool(True)
     SGLANG_DSPARK_CONFIDENCE_RELAY_LAG_STEPS = EnvInt(2)
     # DSpark static verify: the verify graph scatters new seq lens and the bonus into
@@ -1992,6 +1994,10 @@ class Envs:
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
+    # Overlap Ergo's local MegaMoE routing with its sharded shared expert.
+    SGLANG_OPT_ERGO_MOE_OVERLAP = EnvBool(False)
+    # Read cached FP8 prefixes into BF16 scratch for Ergo global prefill.
+    SGLANG_OPT_ERGO_FA4_PREFILL = EnvBool(False)
 
     # ===================================================================
     # Top-k kernels
@@ -2373,6 +2379,8 @@ class Envs:
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
+    # Raw text output for parser-free replay. Keep Ergo's CONTROL prompt encoding.
+    SGLANG_ERGO_DISABLE_OUTPUT_PARSERS = EnvBool(False)
 
     # ===================================================================
     # Encoder pipeline and disaggregation

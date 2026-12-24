@@ -1,18 +1,11 @@
-from __future__ import annotations
-
-from sglang.srt.runtime_context import (
-    get_buffer,
-    get_exec,
-    get_parallel,
-    get_platform,
-)
-
 """
 Support different attention backends.
 Now there are two backends: FlashInfer and Triton.
 FlashInfer is faster and Triton is easier to customize.
 Each backend supports two operators: extend (i.e. prefill with cached prefix) and decode.
 """
+
+from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
@@ -54,6 +47,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import (
 )
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -63,6 +57,15 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
+)
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
+from sglang.srt.runtime_context import (
+    get_buffer,
+    get_exec,
+    get_parallel,
+    get_platform,
 )
 from sglang.srt.speculative.eagle_utils import draft_step_writes
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
@@ -169,6 +172,129 @@ class DecodeMetadata:
 
 
 @dataclass
+class ErgoPrefillPlan:
+    """One dense BF16 KV sequence per request, shared across global layers."""
+
+    _logged = False
+
+    slots: torch.Tensor
+    spans: tuple[tuple[int, int], ...]
+    scratch: torch.Tensor
+    cu_q: torch.Tensor
+    cu_kv: torch.Tensor
+    query_rows: int
+    max_q: int
+    max_kv: int
+
+    @classmethod
+    def prepare(cls, batch, slots, scratch, qo_indptr, prefix_indptr):
+        # The global FlashInfer wrapper packs *prefix* indices on a ragged
+        # extend. Use the same physical IDs, excluding its 256 guard slots.
+        # All launch sizes come from host mirrors, never from GPU tensors.
+        prefix = batch.extend_prefix_lens_cpu
+        extend = batch.extend_seq_lens_cpu
+        bs = batch.batch_size
+        if (
+            batch.forward_mode != ForwardMode.EXTEND
+            or batch.cross_attention_custom_mask is not None
+            or batch.tbo_children is not None
+            or batch.tbo_parent_token_range is not None
+            or slots is None
+            or not isinstance(prefix, list)
+            or not isinstance(extend, list)
+            or bs < 1
+            or len(prefix) != bs
+            or len(extend) != bs
+            or min(prefix) < 90_000
+            or min(extend) < 256
+            or sum(extend) > 8192
+        ):
+            return None
+        n_prefix, n_q = sum(prefix), sum(extend)
+        total = n_prefix + n_q
+        if (
+            total != batch.seq_lens_sum
+            or total > scratch.size(1)
+            or slots.numel() < n_prefix
+        ):
+            return None
+
+        spans = tuple(zip(prefix, extend, strict=True))
+        cu_q = qo_indptr[: bs + 1]
+        return cls(
+            slots[:n_prefix],
+            spans,
+            scratch[:, :total],
+            cu_q,
+            cu_q + prefix_indptr[: bs + 1],
+            n_q,
+            max(extend),
+            max(p + n for p, n in spans),
+        )
+
+    def supports(self, layer, q, k, v, kv_cache):
+        # Only the measured dense TP8 layout. An E4M3 value converts exactly
+        # to BF16 at unit scale. Other scales can introduce another rounding.
+        return (
+            layer.sliding_window_size == -1
+            and layer.attn_type == AttentionType.DECODER
+            and not layer.is_cross_attention
+            and not layer.logit_cap
+            and not isinstance(layer.k_scale_float, torch.Tensor)
+            and not isinstance(layer.v_scale_float, torch.Tensor)
+            and layer.k_scale_float in (None, 1.0)
+            and layer.v_scale_float in (None, 1.0)
+            and layer.tp_q_head_num == 8
+            and layer.head_dim == 128
+            and q.shape[0] == self.query_rows
+            and q.dtype == torch.bfloat16
+            and k is not None
+            and v is not None
+            and k.dtype == v.dtype == torch.bfloat16
+            and k.shape == v.shape == (self.query_rows, 1, 128)
+            and all(
+                t.dtype == torch.float8_e4m3fn
+                and t.shape[1:] == (1, 128)
+                and t.is_contiguous()
+                for t in kv_cache
+            )
+        )
+
+    def forward(self, q, k, v, kv_cache, scale):
+        from sglang.kernels.ops.attention.flash_attention_v4 import (
+            flash_attn_varlen_func,
+        )
+        from sglang.kernels.ops.kvcache.gather_fp8_prefix import gather_fp8_prefix
+
+        k_all, v_all = self.scratch.unbind()
+        # Interleave each request's prefix with its original BF16 chunk. The
+        # persistent cache still receives the usual post-attention FP8 write.
+        p = i = 0
+        for prefix, count in self.spans:
+            base = p + i
+            gather_fp8_prefix(
+                *kv_cache, self.slots[p : p + prefix], k_all[base:], v_all[base:]
+            )
+            p += prefix
+            tail = slice(p + i, p + i + count)
+            k_all[tail].copy_(k[i : i + count])
+            v_all[tail].copy_(v[i : i + count])
+            i += count
+        return flash_attn_varlen_func(
+            q=q.view(-1, 8, 128),
+            k=k_all,
+            v=v_all,
+            cu_seqlens_q=self.cu_q,
+            cu_seqlens_k=self.cu_kv,
+            max_seqlen_q=self.max_q,
+            max_seqlen_k=self.max_kv,
+            softmax_scale=scale,
+            causal=True,
+            num_splits=0,
+        )
+
+
+@dataclass
 class PrefillMetadata:
     prefill_wrappers: List[BatchPrefillWithPagedKVCacheWrapper]
     use_ragged: bool
@@ -177,6 +303,7 @@ class PrefillMetadata:
     swa_out_cache_loc: Optional[torch.Tensor] = None
     cp_wrapper: Optional[BatchPrefillWithPagedKVCacheWrapper] = None
     ragged_wrappers: Optional[List[BatchPrefillWithRaggedKVCacheWrapper]] = None
+    ergo_prefill: Optional[ErgoPrefillPlan] = None
 
 
 # Reuse this workspace buffer across all flashinfer wrappers
@@ -647,6 +774,42 @@ class FlashInferAttnBackend(AttentionBackend):
                     )
                 )
         self.indices_updater_decode = FlashInferIndicesUpdaterDecode(model_runner, self)
+
+        self._ergo_prefill_scratch = None
+        if (
+            envs.SGLANG_OPT_ERGO_FA4_PREFILL.get()
+            and type(self) is FlashInferAttnBackend
+            and not skip_prefill
+            and not model_runner.is_draft_worker
+            and getattr(model_runner.model_config.hf_config, "model_type", None)
+            == "ergo"
+            and prefill_backend == "flashinfer"
+            and self.dispatch_reason == WrapperDispatch.SLIDING_WINDOW
+            and not self.use_paged
+            and not self.enable_deterministic
+            and not self.prefill_uses_dequant_workspace
+            and model_runner.kv_cache_dtype == torch.float8_e4m3fn
+            and model_runner.dtype == torch.bfloat16
+            and get_parallel().attn_tp_size == 8
+            and get_platform().is_sm100
+        ):
+            from sglang.kernels.ops.attention.flash_attention_v4 import (
+                is_flash_attention_v4_available,
+            )
+
+            if is_flash_attention_v4_available():
+                # Reused serially by all global layers. Bound storage by one
+                # context (512 MiB per rank for Ergo's 1M context).
+                capacity = min(model_runner.model_config.context_len, 1 << 20)
+                self._ergo_prefill_scratch = torch.empty(
+                    (2, capacity, 1, 128),
+                    dtype=torch.bfloat16,
+                    device=model_runner.device,
+                )
+            else:
+                logger.warning(
+                    "FA4 unavailable, retaining FlashInfer prefill for Ergo."
+                )
 
         # Other metadata
         self.forward_metadata: Union[PrefillMetadata, DecodeMetadata] = None
@@ -1254,7 +1417,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 forward_batch, use_ragged
             )
 
-            self.indices_updater_prefill.update(
+            prefix_slots = self.indices_updater_prefill.update(
                 forward_batch.req_pool_indices,
                 forward_batch.seq_lens,
                 forward_batch.seq_lens_cpu,
@@ -1278,6 +1441,19 @@ class FlashInferAttnBackend(AttentionBackend):
                 multi_item_params,
                 swa_out_cache_loc=swa_out_cache_loc,
             )
+            if (
+                self._ergo_prefill_scratch is not None
+                and use_ragged
+                and not extend_no_prefix
+                and not is_in_prefill_graph_scope()
+            ):
+                self.forward_metadata.ergo_prefill = ErgoPrefillPlan.prepare(
+                    forward_batch,
+                    prefix_slots,
+                    self._ergo_prefill_scratch,
+                    self.qo_indptr[1],
+                    self.kv_indptr[1],
+                )
 
     def init_cuda_graph_state(
         self,
@@ -1708,7 +1884,24 @@ class FlashInferAttnBackend(AttentionBackend):
                 self.forward_metadata.ragged_wrappers or self.prefill_wrappers_ragged
             )
             prefill_wrapper_ragged = ragged_wrappers[wrapper_idx]
-            if self.forward_metadata.extend_no_prefix:
+            ergo_prefill = self.forward_metadata.ergo_prefill
+            if ergo_prefill is not None and ergo_prefill.supports(
+                layer, q, k, v, kv_cache
+            ):
+                o = ergo_prefill.forward(q, k, v, kv_cache, layer.scaling)
+                if not ErgoPrefillPlan._logged:
+                    logger.info(
+                        "Ergo FA4 prefill dispatched: batch=%d max_q=%d max_kv=%d "
+                        "q=%s cached_kv=%s dense_kv=%s",
+                        len(ergo_prefill.spans),
+                        ergo_prefill.max_q,
+                        ergo_prefill.max_kv,
+                        q.dtype,
+                        kv_cache[0].dtype,
+                        ergo_prefill.scratch.dtype,
+                    )
+                    ErgoPrefillPlan._logged = True
+            elif self.forward_metadata.extend_no_prefix:
                 # NOTE: FlashInfer currently has limitations with head_dim = 32 or other dimensions
                 # The FlashInfer head_dim limitation itself is tracked here:
                 # https://github.com/flashinfer-ai/flashinfer/issues/1048
@@ -2360,7 +2553,7 @@ class FlashInferIndicesUpdaterPrefill:
                 wrapper_id == 0 and self._swa_kv_pool is not None
             )
 
-            self.call_begin_forward(
+            kv_indices = self.call_begin_forward(
                 self.prefill_wrappers_ragged[wrapper_id],
                 prefill_wrappers[wrapper_id],
                 req_pool_indices,
@@ -2380,6 +2573,9 @@ class FlashInferIndicesUpdaterPrefill:
                 window=window if wrapper_id == 0 else None,
                 plan=plan,
             )
+        # Wrapper 1 is the global read. Its packed IDs may be reused for
+        # direct BF16 prefill on long ragged extensions.
+        return kv_indices
 
     def _build_swa_prefix_custom_mask(
         self,
@@ -2688,7 +2884,13 @@ class FlashInferIndicesUpdaterPrefill:
             self.head_dim,
             1,
             q_data_type=self.q_data_type,
-            kv_data_type=self.data_type,
+            kv_data_type=(
+                self._swa_kv_pool.swa_dtype
+                if use_sliding_window_kv_pool
+                and isinstance(self._swa_kv_pool, SWAKVPool)
+                and self._swa_kv_pool.swa_dtype != self._swa_kv_pool.dtype
+                else self.data_type
+            ),
             custom_mask=use_custom_mask,
             non_blocking=True,
             fixed_split_size=fixed_split_size,
@@ -2698,6 +2900,7 @@ class FlashInferIndicesUpdaterPrefill:
             max_item_len_ptr=max_item_len_ptr,
             **paged_plan_kwargs,
         )
+        return kv_indices
 
 
 def _build_draft_indptr_host(

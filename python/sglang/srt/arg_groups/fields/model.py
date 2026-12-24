@@ -311,8 +311,10 @@ class Model(msgspec.Struct):
                 "the other layers use --kv-cache-dtype. Accepts "
                 '"sliding_window", or the 0-based indices of exactly the '
                 "sliding-window layers of a hybrid sliding-window model. "
-                "Requires --kv-cache-dtype fp8_e4m3 and the trtllm_mha "
-                "attention backend on NVIDIA Blackwell (SM100)."
+                "Requires --kv-cache-dtype fp8_e4m3 and trtllm_mha decode "
+                "on NVIDIA Blackwell (SM100). With BF16 models, select "
+                "--prefill-attention-backend flashinfer to keep BF16 queries "
+                "in both prefill and decode."
             ),
             nargs="+",
         ),

@@ -43,16 +43,22 @@ def _require_bfloat16(cfg: Any, hf_config: Any) -> None:
 @_register_for("ErgoForCausalLM")
 def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg, overrides = resolving_view(server_args), {}
+    raw_output = envs.SGLANG_ERGO_DISABLE_OUTPUT_PARSERS.get()
     for k in ("reasoning_parser", "tool_call_parser"):
-        if getattr(cfg, k) is None:
+        if raw_output and getattr(cfg, k) is not None:
+            raise ValueError(f"SGLANG_ERGO_DISABLE_OUTPUT_PARSERS conflicts with {k}")
+        if not raw_output and getattr(cfg, k) is None:
             overrides[k] = "ergo"
+    if raw_output and server_args.enable_strict_thinking:
+        raise ValueError("Ergo strict thinking requires the reasoning parser")
     dk = cfg.default_chat_template_kwargs or {}
     if "thinking" not in dk:
         overrides["default_chat_template_kwargs"] = {"thinking": True, **dk}
     if cfg.grammar_backend is None:
         overrides["grammar_backend"] = "xgrammar"
     if (
-        server_args.enable_strict_thinking is None
+        not raw_output
+        and server_args.enable_strict_thinking is None
         and not cfg.skip_tokenizer_init
         and cfg.grammar_backend in (None, "xgrammar")
     ):

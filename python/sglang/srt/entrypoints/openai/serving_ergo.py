@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import array
-import hashlib
 import json
 import threading
 import weakref
@@ -10,12 +9,14 @@ from collections.abc import Mapping, Sequence
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Optional
 
+import blake3
 import msgspec
 from fastapi import HTTPException
 
 from sglang.srt.entrypoints.openai import chat_encoding_adapters as _cea
 from sglang.srt.entrypoints.openai.chat_encoding import continues_final_assistant
 from sglang.srt.entrypoints.openai.protocol import FunctionResponse, ToolCall
+from sglang.srt.environ import envs
 from sglang.srt.function_call.core_types import ToolCallItem
 from sglang.srt.runtime_context import get_serving
 
@@ -24,7 +25,7 @@ if TYPE_CHECKING:
 
 _TOKEN_CACHE_MAX_TOKENS = 1 << 20
 _TOKEN_CACHE_MAX_TOTAL_TOKENS = 4 << 20
-_TOKEN_CACHE_MIN_CHARS = 512
+_TOKEN_CACHE_MIN_CHARS = 256
 _TOKEN_CACHE_MAX_BYTES = 64 << 20
 _TOKEN_CACHE_MAX_ENTRY_BYTES = 8 << 20
 _TOKEN_CACHE_CHUNK_CHARS = 65_536
@@ -126,7 +127,7 @@ def _encode_cached_segment(
     raw = segment.encode("utf-8")
     if len(raw) > _TOKEN_CACHE_MAX_ENTRY_BYTES:
         return tokenizer.encode(segment)
-    key = (len(raw), hashlib.blake2b(raw, digest_size=32).digest())
+    key = (len(raw), blake3.blake3(raw).digest())
     with _TOKEN_CACHE_LOCK:
         _evict_cache(cache)
         cached = cache.entries.get(key)
@@ -184,14 +185,21 @@ class ErgoChatEncodingAdapter:
     wire, native_encoder = _cea.OPENAI_CHAT_WIRE, None
 
     def __init__(self, *, tokenizer, reasoning_parser, tool_call_parser, chat_hooks):
-        if (reasoning_parser, tool_call_parser) != _cea.ADAPTER_OUTPUT_PARSERS["ergo"]:
+        parsers = (reasoning_parser, tool_call_parser)
+        self._raw_output = (
+            parsers == (None, None) and envs.SGLANG_ERGO_DISABLE_OUTPUT_PARSERS.get()
+        )
+        if not self._raw_output and parsers != _cea.ADAPTER_OUTPUT_PARSERS["ergo"]:
             raise ValueError(
                 f"Ergo requires ergo parsers; got --reasoning-parser {reasoning_parser!r} "
                 f"and --tool-call-parser {tool_call_parser!r}. Leave both unset."
             )
         self._tokenizer, self._hooks = tokenizer, chat_hooks
 
-    output = property(lambda self: self)
+    @property
+    def output(self):
+        return None if self._raw_output else self
+
     validate_request = lambda s, _: (
         None if s._tokenizer.control_protocol else _COMPLETION_ONLY_ERROR
     )
@@ -213,6 +221,10 @@ class ErgoChatEncodingAdapter:
         return frozenset(joined)
 
     def encode_messages(self, *, messages, request, tools, thinking, image_data):
+        if self._raw_output and "skip_special_tokens" not in getattr(
+            request, "model_fields_set", ()
+        ):
+            request.skip_special_tokens = False
         kw = {"tokenizer": self._tokenizer, "tools": tools, "thinking": thinking}
         kw |= {"continue_final_message": request.continue_final_message}
         kw["joined_indices"] = request._joined_assistant_indices
@@ -362,15 +374,22 @@ def encode_messages(messages, *, tokenizer: Any, **kw) -> list[int]:
         last_role=ordered[-1]["role"], continue_final_message=cont_f
     )
     out, pending_tools = [], list(tools or [])
+    # Reuse the exact newline and label token boundaries across history turns.
+    newline = tokenizer.encode("\n") if len(ordered) > 1 else ()
+    labels = {}
     for idx, msg in enumerate(ordered):
         role, joined = msg["role"], bool(msg.get(_JOINED))
         if role not in _SPEAKER_LABELS:
             raise ValueError(f"Unsupported Ergo chat role: {role!r}")
         if not joined:
-            pre = _encode_text(tokenizer, "\n") if out else ()
-            out += [*pre, *_encode_text(tokenizer, _SPEAKER_LABELS[role]), p.open_id]
+            if out:
+                out.extend(newline)
+            if role not in labels:
+                labels[role] = tokenizer.encode(_SPEAKER_LABELS[role])
+            out.extend(labels[role])
+            out.append(p.open_id)
         if role == "assistant":
-            out += _encode_assistant_body(msg, tokenizer, joined=joined)
+            _append_assistant_body(out, msg, tokenizer, joined=joined)
         else:
             text = _content_to_text(msg.get("content"), role=role)
             if role in ("system", "developer") and pending_tools:
@@ -429,13 +448,15 @@ def _order_tool_results(messages: list[dict]) -> list[dict]:
     return ordered
 
 
-def _encode_assistant_body(msg, tok: Any, *, joined: bool = False):
+def _append_assistant_body(out: list[int], msg, tok: Any, *, joined: bool = False):
     p = tok.control_protocol
     r = _content_to_text(msg.get("reasoning_content"), role="assistant reasoning")
     c = _content_to_text(msg.get("content"), role="assistant")
-    out = []
     if r or not joined:
-        out = [p.reasoning_open_id, *_encode_text(tok, r), p.reasoning_close_id]
+        out.append(p.reasoning_open_id)
+        if r:
+            out.extend(_encode_text(tok, r))
+        out.append(p.reasoning_close_id)
     out += _encode_text(tok, c)
     for call in msg.get("tool_calls") or []:
         fn = call["function"]
@@ -446,7 +467,6 @@ def _encode_assistant_body(msg, tok: Any, *, joined: bool = False):
         d = {"name": fn["name"], "arguments": args}
         js = json.dumps(d, ensure_ascii=False, separators=(",", ":"))
         out += [p.function_open_id, *_encode_text(tok, js), p.function_close_id]
-    return out
 
 
 def _content_to_text(content: Any, *, role: str) -> str:

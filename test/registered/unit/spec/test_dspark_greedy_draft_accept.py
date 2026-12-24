@@ -1,4 +1,5 @@
 import unittest
+from functools import partial
 from types import SimpleNamespace
 from unittest import mock
 
@@ -130,6 +131,15 @@ class TestGreedyDraftAccept(CustomTestCase):
 
 
 class TestAcceptSamplingPrimitives(CustomTestCase):
+    def test_deferred_probabilities_slice_logits_and_temperatures_together(self):
+        logits = torch.arange(BS * GAMMA * VOCAB).view(BS, GAMMA, VOCAB)
+        logits = (logits.remainder(17) / 3).bfloat16()
+        temps = torch.tensor([0.5, 1.0, 1.5])
+        deferred = partial(dspark_verify._normalize_draft_logits, logits, temps)
+        full = (logits.float() / temps[:, None, None]).softmax(dim=-1)
+        for rows in (slice(None), slice(1, 3), slice(2, 3), slice(3, 3)):
+            self.assertTrue(torch.equal(deferred(rows), full[rows]))
+
     def test_predrawn_uniform_samples_skip_internal_rng_and_forward_exact_coins(self):
         from sglang.srt.speculative.dflash_utils import (
             build_speculative_verify_target_probs,

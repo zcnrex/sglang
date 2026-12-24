@@ -104,10 +104,11 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
-from sglang.srt.runtime_context import get_forward, get_parallel
+from sglang.srt.runtime_context import get_forward, get_parallel, get_stream
 from sglang.srt.utils import is_gfx95_supported
 
 _is_gfx95 = is_gfx95_supported()
@@ -837,6 +838,14 @@ class ErgoMoEFeedForward(nn.Module):
         self.expert_output_norm = ErgoNormScale((ne, h))
         sh_tp = (p.shared_experts_tp_size or 1) > 1
         self.shard_shared_expert = sh_tp
+        self.route_stream = (
+            get_stream("alt")
+            if self.use_mega_moe
+            and sh_tp
+            and not host_backed_weights
+            and envs.SGLANG_OPT_ERGO_MOE_OVERLAP.get()
+            else None
+        )
         si = c.shared_intermediate_size
         s_kw = {"bias": False, "parallel_group": "attn_tp" if sh_tp else "replicated"}
         self.routed_scaling_factor = c.moe_routed_scaling_factor
@@ -918,6 +927,21 @@ class ErgoMoEFeedForward(nn.Module):
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> tuple[torch.Tensor, torch.Tensor]:
         combine_shared = self._should_combine_shared(hidden_states, forward_batch)
+        route_ready = None
+        if (
+            self.route_stream is not None
+            and hidden_states.shape[0] > 0
+            and get_is_capture_mode()
+            and not torch.compiler.is_compiling()
+            and not is_in_breakable_cuda_graph()
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        ):
+            # Fork after the previous layer has finished with the symmetric
+            # buffer, before the shared projections and their TP all-reduce.
+            route_ready = torch.cuda.current_stream().record_event()
         if hidden_states.shape[0] == 0:
             shared = hidden_states
         else:
@@ -927,7 +951,10 @@ class ErgoMoEFeedForward(nn.Module):
             )
         if self.use_mega_moe:
             routed = forward_ergo_mega_moe(
-                self, hidden_states, forward_batch=forward_batch
+                self,
+                hidden_states,
+                forward_batch=forward_batch,
+                route_ready=route_ready,
             )
         elif self.dp_allreduce_ep:
             routed = self._forward_dp_allreduce_ep(hidden_states, forward_batch)

@@ -15,6 +15,11 @@ from sglang.kernels.ops.speculative.dspark import dspark_accept
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context, reset_context
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
+from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
+from sglang.srt.speculative.dspark_components.dspark_verify import (
+    _draft_probs,
+    accept_draft_tokens,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -85,6 +90,43 @@ def _inputs(device, bs, t):
     )
 
 
+def _check_split_draft_softmax(group, kw):
+    # Check request offsets with unequal temperatures and a shorter or empty tail.
+    candidates = kw["candidates"]
+    device = candidates.device
+    block = DraftBlockResult(
+        draft_tokens=candidates[:, 1:],
+        corrected_logits=kw["draft_probs"].log().bfloat16(),
+        greedy_mask=torch.zeros(len(candidates), dtype=torch.bool, device=device),
+        temperatures=kw["sampling_info"].temperatures.flatten(),
+        greedy_draft=False,
+    )
+    full = _draft_probs(block, VOCAB, device)
+    deferred = _draft_probs(block, VOCAB, device, defer=True)
+    assert callable(deferred)
+    assert torch.equal(full, deferred(slice(None)))
+    assert torch.equal(full[1:], deferred(slice(1, None)))
+
+    def sample(enabled):
+        torch.manual_seed(42 + group.rank_in_group)
+        with envs.SGLANG_OPT_DSPARK_SPLIT_DRAFT_SOFTMAX.override(enabled):
+            result = accept_draft_tokens(
+                candidates=candidates,
+                target_logits=kw["target_logits"],
+                draft_block=block,
+                sampling_info=kw["sampling_info"],
+                draft_input=kw["draft_input"],
+                gamma=kw["gamma"],
+                verify_num_draft_tokens=kw["verify_num_draft_tokens"],
+                block_verification=True,
+                split_group=group,
+            )
+        return (*result, torch.rand(1, device=device))
+
+    for ref, got in zip(sample(False), sample(True)):
+        assert torch.equal(ref, got)
+
+
 def _run_rank(rank, rendezvous):
     torch.cuda.set_device(rank)
     dist.init_process_group(
@@ -123,6 +165,7 @@ def _run_rank(rank, rendezvous):
                 torch.manual_seed(5 + rank)
                 split = dspark_accept.AcceptSampling.execute(split_group=group, **kw)
                 split_next = torch.rand(1, device=device)
+                _check_split_draft_softmax(group, kw)
             # Preserve each rank's result before TP sync can mask a mismatch.
             gathered = [x.clone() for x in split]
             for got in split:

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING
 
 import torch
@@ -233,6 +233,8 @@ def forward_ergo_mega_moe(
     module: ErgoMoEFeedForward,
     hidden_states: torch.Tensor,
     forward_batch=None,
+    *,
+    route_ready: torch.cuda.Event | None = None,
 ) -> torch.Tensor:
     if not module.experts._mega_moe_weights_built:
         raise RuntimeError(
@@ -271,29 +273,46 @@ def forward_ergo_mega_moe(
         if capturer is not None and out is not None
         else None
     )
+    # Only the single-chunk, no-capture path has no route outputs escaping
+    # the side stream other than writes into the persistent symmetric buffer.
+    route_stream = (
+        module.route_stream
+        if route_ready is not None and out is None and capturer is None
+        else None
+    )
     result = None
     with _sm_budget_context(*sm_budget):
         for chunk_start in range(0, rows_per_rank, capacity):
             chunk = min(capacity, rows_per_rank - chunk_start)
             first = rank * rows_per_rank + chunk_start
             rows = hidden_states[first : min(first + chunk, num_tokens)]
-            topk_ids = _route_into_buffer(
-                module,
-                buf,
-                rows,
-                first=first,
-                chunk_start=chunk_start,
-                rows_per_rank=rows_per_rank,
-                num_tokens=num_tokens,
-                num_ranks=num_ranks,
-                capture_ids=(
-                    local_ids[chunk_start : chunk_start + rows.shape[0]]
-                    if local_ids is not None and rows.shape[0] > 0
-                    else None
-                ),
-                suppress_capture=capturer is not None,
-                forward_batch=forward_batch,
-            )
+            with (
+                torch.cuda.stream(route_stream)
+                if route_stream is not None
+                else nullcontext()
+            ):
+                if route_stream is not None:
+                    route_stream.wait_event(route_ready)
+                topk_ids = _route_into_buffer(
+                    module,
+                    buf,
+                    rows,
+                    first=first,
+                    chunk_start=chunk_start,
+                    rows_per_rank=rows_per_rank,
+                    num_tokens=num_tokens,
+                    num_ranks=num_ranks,
+                    capture_ids=(
+                        local_ids[chunk_start : chunk_start + rows.shape[0]]
+                        if local_ids is not None and rows.shape[0] > 0
+                        else None
+                    ),
+                    suppress_capture=capturer is not None,
+                    forward_batch=forward_batch,
+                )
+            if route_stream is not None:
+                # Keep distributed MegaMoE and all reductions on the main stream.
+                torch.cuda.current_stream().wait_stream(route_stream)
             if capturer is not None and out is None:
                 if rows.shape[0] == rows_per_rank:
                     local_ids = topk_ids.contiguous()

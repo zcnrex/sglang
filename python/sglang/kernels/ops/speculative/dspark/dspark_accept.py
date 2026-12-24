@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import partial
 from typing import TYPE_CHECKING, Optional
 
@@ -49,11 +50,16 @@ else:
     )
 
 
+# A deferred source normalizes only the requests this rank verifies. It must
+# be RNG-free and collective-free, since trailing ranks can have no rows.
+DraftProbs = torch.Tensor | Callable[[slice], torch.Tensor]
+
+
 def accept_sampling(
     *,
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
-    draft_probs: torch.Tensor,
+    draft_probs: DraftProbs,
     sampling_info: SamplingBatchInfo,
     draft_input: DFlashDraftInputV2,
     gamma: int,
@@ -85,7 +91,7 @@ def accept_sampling_triton(
     *,
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
-    draft_probs: torch.Tensor,
+    draft_probs: DraftProbs,
     sampling_info: SamplingBatchInfo,
     draft_input: DFlashDraftInputV2,
     gamma: int,
@@ -334,7 +340,7 @@ def _dispatch_accept_sampling(
     gather_bonus,
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
-    draft_probs: torch.Tensor,
+    draft_probs: DraftProbs,
     sampling_info: SamplingBatchInfo,
     draft_input: DFlashDraftInputV2,
     gamma: int,
@@ -370,7 +376,7 @@ def _dispatch_accept_sampling(
         gather_bonus=gather_bonus,
         candidates=candidates,
         target_logits=target_logits,
-        draft_probs=draft_probs,
+        draft_probs=draft_probs(slice(None)) if callable(draft_probs) else draft_probs,
         sampling_info=sampling_info,
         draft_input=draft_input,
         gamma=gamma,
@@ -457,7 +463,7 @@ def _accept_sampling_rows(
     end: int,
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
-    draft_probs: torch.Tensor,
+    draft_probs: DraftProbs,
     sampling_info: SamplingBatchInfo,
     draft_input: DFlashDraftInputV2,
     gamma: int,
@@ -478,7 +484,11 @@ def _accept_sampling_rows(
         target_logits=target_logits[
             start * verify_num_draft_tokens : end * verify_num_draft_tokens
         ],
-        draft_probs=draft_probs[start:end],
+        draft_probs=(
+            draft_probs(slice(start, end))
+            if callable(draft_probs)
+            else draft_probs[start:end]
+        ),
         sampling_info=_RequestSlice(
             temperatures=sampling_info.temperatures[start:end],
             top_ps=sampling_info.top_ps[start:end],
@@ -504,7 +514,7 @@ def _accept_sampling_split(
     group,
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
-    draft_probs: torch.Tensor,
+    draft_probs: DraftProbs,
     sampling_info: SamplingBatchInfo,
     draft_input: DFlashDraftInputV2,
     gamma: int,
