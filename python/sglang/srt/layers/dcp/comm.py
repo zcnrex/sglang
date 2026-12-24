@@ -356,6 +356,32 @@ def all_gather_kv_cache_for_mla_extend(
     ] = k_pe[:extend_num_tokens]
 
 
+def gather_dcp_packed_rows(
+    local_rows: torch.Tensor, seq_lens_cpu: torch.Tensor, *, page_size: int = 1
+) -> torch.Tensor:
+    """Gather DSA's packed byte rows in request order, zero-padded to a page."""
+    # When only the final request can end mid-cycle, the packed rows are
+    # already in collective order. Avoid copying the entire context to pad
+    # each request and again to stitch the gathered requests back together.
+    parallel = get_parallel()
+    if parallel.dcp_enabled:
+        world = parallel.dcp_size
+        lengths = seq_lens_cpu.tolist()
+        if all(n % world == 0 for n in lengths[:-1]):
+            n = sum(lengths)
+            total = n + (-n % page_size)
+            # Zero-fill the final page on the send side. Padding the result
+            # instead would copy every rank's KV rows a second time.
+            send_rows = (total + world - 1) // world
+            pad = send_rows - local_rows.shape[0]
+            if pad:
+                local_rows = torch.nn.functional.pad(local_rows, (0, 0, 0, pad))
+            return _all_gather_dcp_kv_cache(local_rows.contiguous())[:total]
+    rows = all_gather_kv_cache_for_dcp(local_rows, local_rows[:, :0], seq_lens_cpu)
+    pad = -rows.shape[0] % page_size
+    return torch.nn.functional.pad(rows, (0, 0, 0, pad)) if pad else rows
+
+
 # all gather kv cache and re-org to query orders
 def all_gather_kv_cache_for_dcp(
     prefix_kv_a: torch.Tensor,

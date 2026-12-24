@@ -80,6 +80,16 @@ def get_dcp_lens(
     if interleave_size < 1:
         raise ValueError(f"interleave_size must be positive, got {interleave_size}")
 
+    if (
+        start is None
+        and interleave_size == 1
+        and lens.dtype in (torch.int32, torch.int64)
+    ):
+        # Rank r owns r, r + size, ... up to length - 1. Count from the
+        # last position, avoiding a separate remainder and clamp on every
+        # graph replay. Subtract first so even INT_MAX lengths are safe.
+        return (lens - (dcp_rank + 1)) // dcp_size + 1
+
     cycle_size = dcp_size * interleave_size
 
     def _count_before(end: torch.Tensor) -> torch.Tensor:

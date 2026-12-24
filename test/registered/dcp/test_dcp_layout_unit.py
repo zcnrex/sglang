@@ -26,6 +26,7 @@ from sglang.srt import runtime_context as rc
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 from sglang.srt.layers.dcp import all_gather_kv_cache_for_mha_extend
+from sglang.srt.layers.dcp.comm import gather_dcp_packed_rows
 from sglang.srt.layers.dcp.layout import (
     filter_dcp_local_chunk_kv_indices,
     get_dcp_lens,
@@ -158,6 +159,27 @@ def _dcp_local_rows(prefix_lens, dcp_size, rank):
         s + p for s, n in zip(starts, prefix_lens) for p in range(rank, n, dcp_size)
     ]
     return torch.tensor(rows, dtype=torch.int64)
+
+
+class TestPackedDcpGather(CustomTestCase):
+    def test_rank_interleave_restarts_for_each_request(self):
+        # The last rank may have no rows. A partial cycle inside the batch
+        # must drop padding before starting the next request at rank zero.
+        for lengths, page_size in itertools.product(
+            ([1], [8, 0, 13], [3, 5], [8, 16]), (1, 64)
+        ):
+            expected = torch.arange(sum(lengths) * 4, dtype=torch.uint8).view(-1, 4)
+            group = _GatherOnLastRankGroup(8)
+            for rank in range(8):
+                with rc.get_parallel().override(
+                    dcp_enabled=True, dcp_size=8, dcp_rank=rank, dcp_group=group
+                ):
+                    rows = expected[_dcp_local_rows(lengths, 8, rank)]
+                    actual = gather_dcp_packed_rows(
+                        rows, torch.tensor(lengths), page_size=page_size
+                    )
+            padding = torch.zeros(-len(expected) % page_size, 4, dtype=torch.uint8)
+            torch.testing.assert_close(actual, torch.cat((expected, padding)))
 
 
 class TestAllGatherKvCacheForMhaExtend(CustomTestCase):

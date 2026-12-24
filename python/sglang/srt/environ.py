@@ -2210,6 +2210,8 @@ class Envs:
     SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
     )
+    # Exact-batch graphs for Kimi K3.1 DFLASH selector block sampling.
+    SGLANG_OPT_DFLASH_SELECTOR_ACCEPT_GRAPH = EnvBool(False)
     # Batch DFLASH decode's small device copies into one SM kernel.
     SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY = EnvBool(
         _with_amd_k31(SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION)

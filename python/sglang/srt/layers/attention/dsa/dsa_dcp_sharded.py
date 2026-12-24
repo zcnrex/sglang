@@ -60,7 +60,7 @@ from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import 
 )
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
-from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
+from sglang.srt.layers.dcp.comm import gather_dcp_packed_rows
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import print_info_once
 
@@ -532,20 +532,22 @@ def dcp_local_topk(
 
 
 def dcp_gather_request_rows(
-    local_rows: torch.Tensor, seq_lens_cpu: torch.Tensor
+    local_rows: torch.Tensor, seq_lens_cpu: torch.Tensor, *, page_size: int = 1
 ) -> torch.Tensor:
     """Prefill: every request's cache rows from all ranks, in position order.
 
     ``local_rows``: [sum of this rank's shares, W] uint8, request by request
     in local position order. Returns [sum(seq_lens), W]: request after
     request, the rows of positions 0..seq_len-1 (the layout of the ragged
-    top-k indices).
+    top-k indices), zero-padded to a multiple of page_size.
     """
     if get_platform().is_gfx95:
         from sglang.srt.layers.attention.dsa import dsa_dcp_sharded_hip
 
-        return dsa_dcp_sharded_hip.dcp_gather_request_rows(local_rows, seq_lens_cpu)
-    return all_gather_kv_cache_for_dcp(local_rows, local_rows[:, :0], seq_lens_cpu)
+        return dsa_dcp_sharded_hip.dcp_gather_request_rows(
+            local_rows, seq_lens_cpu, page_size=page_size
+        )
+    return gather_dcp_packed_rows(local_rows, seq_lens_cpu, page_size=page_size)
 
 
 class DcpFusedTopK:

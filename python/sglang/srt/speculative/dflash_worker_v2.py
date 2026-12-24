@@ -23,8 +23,10 @@ from sglang.kernels.ops.speculative.dflash import (
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     AcceptGreedy,
     accept_sampling,
+    accept_sampling_triton,
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.configs.model_config import is_kimi_k31
 from sglang.srt.configs.model_execution import draft_model_scope, in_draft_model_scope
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
@@ -59,6 +61,7 @@ from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMod
 from sglang.srt.model_executor.model_runner import SamplingPrewarmResult
 from sglang.srt.model_executor.runner_utils.pool import (
     disable_graph_pool_borrow,
+    get_or_create_global_graph_capture_stream,
     graph_pool_borrow_enabled,
 )
 from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
@@ -537,6 +540,103 @@ class _SelectorDraftSampler:
             )
 
 
+class _SelectorAcceptGraphs:
+    """Capture dense selector verification, before TP sync and commit.
+
+    The worker serializes verification on the forward stream. All sizes share
+    static inputs and a private temporary pool. Exact batch sizes preserve both
+    the softmax shape and the two CUDA RNG draws. No padding or collectives.
+    """
+
+    _logged_replay = False
+
+    def __init__(self, worker, max_bs, stream):
+        block = int(worker.block_size)
+        vocab = int(worker.model_runner.model_config.vocab_size)
+        top_k = int(worker.selector.top_k)
+        device = worker.device
+        self.candidates = torch.zeros((max_bs, block), dtype=torch.long, device=device)
+        self.logits = torch.zeros(
+            (max_bs * block, vocab), dtype=torch.float32, device=device
+        )
+        self.ids = (
+            torch.arange(top_k, device=device)
+            .expand(max_bs, block - 1, top_k)
+            .contiguous()
+        )
+        self.q = torch.full_like(self.ids, 1 / top_k, dtype=torch.float32)
+        self.temps = torch.ones((max_bs, 1), dtype=torch.float32, device=device)
+        self.graphs = {}
+        current = torch.cuda.current_stream(device)
+        pool = torch.cuda.graph_pool_handle()
+        stream.wait_stream(current)
+        try:
+            # Restore the startup RNG state after warming and capturing. Replays
+            # advance the default CUDA generator normally, as in eager sampling.
+            with torch.random.fork_rng(devices=[self.logits.device.index]):
+                for bs in range(max_bs, 0, -1):
+                    inputs = dict(
+                        candidates=self.candidates[:bs],
+                        next_token_logits=self.logits[: bs * block],
+                        candidate_ids=self.ids[:bs],
+                        q_rows=self.q[:bs],
+                        sampling_info=SamplingBatchInfo(
+                            vocab_size=vocab, temperatures=self.temps[:bs]
+                        ),
+                        # Only truncated distributions read the draft's top-k.
+                        draft_input=None,
+                    )
+                    with torch.cuda.stream(stream):
+                        worker._selector_sampling_accept(**inputs)
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph, pool=pool, stream=stream):
+                        outputs = worker._selector_sampling_accept(**inputs)
+                    self.graphs[bs] = (graph, outputs)
+        finally:
+            # An OOM can unwind warmup with work still pending on static
+            # tensors allocated on current. Join before their storage is freed.
+            current.wait_stream(stream)
+        # The worker restores its eager scratch after capture. Hold the dense q
+        # here. The chain-verify cache also retains retired storage.
+        self.probs = worker._draft_probs_buf
+
+    def try_replay(self, candidates, logits, ids, q, temperatures):
+        bs, block = candidates.shape
+        if (
+            bs not in self.graphs
+            or block != self.candidates.shape[1]
+            or logits.shape != (bs * block, self.logits.shape[1])
+            or ids.shape != (bs, block - 1, self.ids.shape[2])
+            or q.shape != ids.shape
+            or temperatures is None
+            or temperatures.shape != (bs, 1)
+            or any(
+                tensor.device != self.logits.device or tensor.dtype != buf.dtype
+                for tensor, buf in (
+                    (candidates, self.candidates),
+                    (logits, self.logits),
+                    (ids, self.ids),
+                    (q, self.q),
+                    (temperatures, self.temps),
+                )
+            )
+        ):
+            return None
+        self.candidates[:bs].copy_(candidates)
+        self.logits[: bs * block].copy_(logits)
+        self.ids[:bs].copy_(ids)
+        self.q[:bs].copy_(q)
+        self.temps[:bs].copy_(temperatures)
+        graph, outputs = self.graphs[bs]
+        graph.replay()
+        if not self._logged_replay:
+            self._logged_replay = True
+            logger.info("DFLASH selector accept graph first replay at bs %d", bs)
+        # The scheduler may retain the bonus as the next draft's input. TP
+        # sync and simulated acceptance can also mutate the returned tensors.
+        return tuple(tensor.clone() for tensor in outputs)
+
+
 class _BoundRuntimeDraftSampler:
     """A bound runtime's draft sampler, which stages its rows from the batch's
     sampling info and reads no slots."""
@@ -656,6 +756,8 @@ class DFlashWorkerV2(BaseSpecWorker):
     _aux_pending: bool = False
     _split_accept_group = None
     _selector_sampler_cls = _SelectorDraftSampler
+    _use_triton_selector_gather = False
+    _selector_accept_graphs: Optional[_SelectorAcceptGraphs] = None
 
     @property
     def has_bound_runtime(self) -> bool:
@@ -903,6 +1005,12 @@ class DFlashWorkerV2(BaseSpecWorker):
                     embed_proj=embed_proj,
                 )
         self._block_verification = get_spec().speculative_use_block_verification
+        self._use_triton_selector_gather = (
+            self._block_verification
+            and self.selector is not None
+            and is_cuda()
+            and is_kimi_k31(self.model_runner.model_config.hf_config)
+        )
         if (
             self._block_verification
             and not self._corrector_sampling_enabled
@@ -1438,6 +1546,51 @@ class DFlashWorkerV2(BaseSpecWorker):
             # After the target decode capture fixes its batch buckets, and before
             # post-capture KV sizing measures the free memory.
             self._init_aux_graph_runner()
+        if (
+            capture_decode_cuda_graph
+            and self._use_triton_selector_gather
+            and envs.SGLANG_OPT_DFLASH_SELECTOR_ACCEPT_GRAPH.get()
+            and self._megakernel_dflash_runtime is None
+            and not target_dp_enabled
+            and get_parallel().pp_size == 1
+        ):
+            self._init_selector_accept_graphs()
+
+    @torch.inference_mode(False)
+    def _init_selector_accept_graphs(self) -> None:
+        # Capture before post-graph KV sizing. At most 80 MiB each of logits
+        # and softmax output, and 70 MiB of dense draft probabilities.
+        self._selector_accept_graphs = None
+        runner = self.model_runner
+        max_bs = min(
+            16,
+            max(runner.decode_cuda_graph_capture_bs, default=0),
+            int(runner.max_running_requests or 16),
+        )
+        if (
+            not max_bs
+            or not 4 <= self.block_size <= 8
+            or self.selector.top_k != 32
+            or runner.model_config.vocab_size != 163840
+            or torch.cuda.get_device_capability(self.device) != (10, 3)
+        ):
+            return
+        if torch.cuda.mem_get_info(self.device)[0] < 2 * 1024**3:
+            logger.warning("Insufficient headroom for DFLASH selector accept graphs")
+            return
+        previous = self._draft_probs_buf
+        self._draft_probs_buf = None
+        try:
+            self._selector_accept_graphs = _SelectorAcceptGraphs(
+                self, max_bs, get_or_create_global_graph_capture_stream()
+            )
+        except torch.OutOfMemoryError:
+            logger.warning("DFLASH selector accept graphs out of memory, using eager")
+            return
+        finally:
+            # An interrupted warmup must not leave dirty q in eager scratch.
+            self._draft_probs_buf = previous
+        logger.info("DFLASH selector accept graphs captured for bs 1..%d", max_bs)
 
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
@@ -2399,6 +2552,23 @@ class DFlashWorkerV2(BaseSpecWorker):
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Scatter the selector's sparse q into a dense one for DSpark's kernel."""
         bs, block = candidates.shape
+        if (
+            self._selector_accept_graphs is not None
+            and cutoff_verify_lens is None
+            and not sampling_info.facts.truncates
+            and not sampling_info.facts.seeded
+        ):
+            # Split accept requires top-p truncation, so this path is local
+            # even when a DP-TP split group exists.
+            result = self._selector_accept_graphs.try_replay(
+                candidates,
+                next_token_logits,
+                candidate_ids,
+                q_rows,
+                sampling_info.temperatures,
+            )
+            if result is not None:
+                return result
         gamma = block - 1
         vocab = int(next_token_logits.shape[-1])
         # A fresh dense q would zero the whole vocabulary to carry top_k per row.
@@ -2412,7 +2582,18 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_probs = buffer[:bs]
         try:
             draft_probs.scatter_(-1, candidate_ids, q_rows.float())
-            num_correct_drafts, bonus_tokens, cap_trim_lens = accept_sampling(
+            # The two paths share the verifier and RNG draws. Fuse the two
+            # indexed reads of the bonus token for dense, full-width batches.
+            sample = (
+                accept_sampling_triton
+                if self._use_triton_selector_gather
+                and candidates.is_cuda
+                and bs > 0
+                and cutoff_verify_lens is None
+                and not sampling_info.facts.truncates
+                else accept_sampling
+            )
+            num_correct_drafts, bonus_tokens, cap_trim_lens = sample(
                 candidates=candidates,
                 target_logits=next_token_logits,
                 draft_probs=draft_probs,
