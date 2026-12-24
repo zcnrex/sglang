@@ -88,6 +88,7 @@ from sglang.srt.layers.quantization.mxfp4 import (
     Mxfp4OnlineMoEMethod,
 )
 from sglang.srt.layers.quantization.unquant import (
+    UnquantizedLinearMethod,
     precompile_splitk_tactics,
     register_sm107_bf16_splitk_tactics,
 )
@@ -126,6 +127,16 @@ class _SeqShard:
         self.padded_tokens = self.rows * group.world_size
         self.first_row = group.rank_in_group * self.rows
         self.num_real_rows = min(max(num_tokens - self.first_row, 0), self.rows)
+        # The fused kernel pays a fixed launch cost and pads each shard to
+        # its M tile. Keep smaller and unaligned batches on GEMM + NCCL.
+        self._fuse_gemm_rs = (
+            envs.SGLANG_OPT_ERGO_GEMM_RS.get()
+            and group.world_size == 8
+            and self.rows >= 768
+            and self.rows % 128 == 0
+            and current_arch().is_sm(10, 3)
+            and not is_deterministic_inference_enabled()
+        )
 
     def shard(self, full: torch.Tensor) -> torch.Tensor:
         return self.pad_rows(full[self.first_row : self.first_row + self.num_real_rows])
@@ -151,7 +162,34 @@ class _SeqShard:
     def row_parallel(
         self, linear: _lin.RowParallelLinear, x: torch.Tensor
     ) -> torch.Tensor:
-        output, _ = linear(self.pad(x), skip_all_reduce=True)
+        x = self.pad(x)
+        if (
+            self._fuse_gemm_rs
+            and x.shape == (self.padded_tokens, 1024)
+            and x.dtype == torch.bfloat16
+            and type(linear) is _lin.RowParallelLinear
+            and type(linear.quant_method) is UnquantizedLinearMethod
+            and linear.input_is_parallel
+            and linear.bias is None
+            and linear.tp_group is self.group
+            and linear.weight.shape == (8192, 1024)
+            and linear.weight.dtype == x.dtype
+            and linear.weight.is_contiguous()
+        ):
+            from sglang.kernels.ops.communication.sp_collective_gemm import (
+                matmul_reduce_scatter,
+            )
+            from sglang.srt.layers.communication.sp_collective_gemm_workspace import (
+                sp_collective_gemm_workspace,
+            )
+
+            return matmul_reduce_scatter(
+                x,
+                linear.weight,
+                self.group.device_group,
+                workspace=sp_collective_gemm_workspace,
+            )
+        output, _ = linear(x, skip_all_reduce=True)
         return self.reduce_scatter(output)
 
     def reduce_scatter(self, partial: torch.Tensor) -> torch.Tensor:

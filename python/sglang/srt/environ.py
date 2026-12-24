@@ -700,6 +700,8 @@ class Envs:
     SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS = EnvInt(36_000_000)
     # Normalize only the requests owned by this rank in split acceptance.
     SGLANG_OPT_DSPARK_SPLIT_DRAFT_SOFTMAX = EnvBool(False)
+    # Skip the unused full-context FlashInfer plan for all-window DSpark drafts.
+    SGLANG_OPT_DSPARK_WINDOW_ONLY = EnvBool(False)
     SGLANG_DSPARK_ENABLE_MULTI_STREAM = EnvBool(True)
     SGLANG_DSPARK_CONFIDENCE_RELAY_LAG_STEPS = EnvInt(2)
     # DSpark static verify: the verify graph scatters new seq lens and the bonus into
@@ -1998,6 +2000,8 @@ class Envs:
     SGLANG_OPT_ERGO_MOE_OVERLAP = EnvBool(False)
     # Read cached FP8 prefixes into BF16 scratch for Ergo global prefill.
     SGLANG_OPT_ERGO_FA4_PREFILL = EnvBool(False)
+    # Fuse large BF16 prefill projections and TP8 reduce-scatter on B300.
+    SGLANG_OPT_ERGO_GEMM_RS = EnvBool(False)
 
     # ===================================================================
     # Top-k kernels

@@ -75,6 +75,7 @@ class TestErgoPrefill(CustomTestCase):
             query_rows=5,
             max_q=3,
             max_kv=5,
+            num_splits=6,
         )
         layer = SimpleNamespace(
             attn_type=AttentionType.DECODER,
@@ -115,8 +116,11 @@ class TestErgoPrefill(CustomTestCase):
             ko[: len(slots)].copy_(kc.float()[slots])
             vo[: len(slots)].copy_(vc.float()[slots])
 
-        def attention(q, k, v, cu_seqlens_q, cu_seqlens_k, causal, **kwargs):
+        def attention(
+            q, k, v, cu_seqlens_q, cu_seqlens_k, causal, num_splits, **kwargs
+        ):
             self.assertTrue(causal)
+            self.assertEqual(num_splits, 6)
             parts = []
             for (start, end), (first, last) in zip(
                 zip(cu_seqlens_q, cu_seqlens_q[1:]),
@@ -152,6 +156,47 @@ class TestErgoPrefill(CustomTestCase):
         torch.testing.assert_close(
             result, expected[:, None, None].expand_as(result), atol=0, rtol=0
         )
+
+    def test_split_selection_and_partial_storage(self):
+        # Preserve auto-selection for small, balanced or large queries. The
+        # split budget applies to *all* query rows, not the longest request.
+        skew = [300000, 100000, 150000]
+        for prefixes, queries, expected in (
+            (skew, [1100, 1024, 1000], 6),
+            (skew, [256] * 3, 0),
+            ([100000] * 3, [1024] * 3, 0),
+            ([500000], [8192], 0),
+            ([100000, 200000], [1024, 1024], 6),
+            ([200000, 100000], [2048, 2048], 6),
+            ([100000, 200000], [1024, 1023], 0),
+            ([100000, 200000], [2048, 2049], 0),
+            ([100000, 199999], [1024, 1024], 0),
+        ):
+            with self.subTest(prefixes=prefixes, queries=queries):
+                total = sum(prefixes) + sum(queries)
+                batch = ForwardBatch(
+                    forward_mode=ForwardMode.EXTEND,
+                    batch_size=len(prefixes),
+                    input_ids=None,
+                    req_pool_indices=None,
+                    seq_lens=None,
+                    out_cache_loc=None,
+                    seq_lens_sum=total,
+                    extend_prefix_lens_cpu=prefixes,
+                    extend_seq_lens_cpu=queries,
+                )
+                plan = ErgoPrefillPlan.prepare(
+                    batch,
+                    torch.empty(sum(prefixes), device="meta", dtype=torch.int32),
+                    torch.empty(
+                        (2, total, 1, 128), device="meta", dtype=torch.bfloat16
+                    ),
+                    torch.tensor([0, *queries]).cumsum(0, dtype=torch.int32),
+                    torch.tensor([0, *prefixes]).cumsum(0, dtype=torch.int32),
+                )
+                self.assertEqual(plan.num_splits, expected)
+                partial_bytes = plan.num_splits * plan.query_rows * 8 * (128 + 1) * 4
+                self.assertLess(partial_bytes, 97 << 20)
 
 
 if __name__ == "__main__":

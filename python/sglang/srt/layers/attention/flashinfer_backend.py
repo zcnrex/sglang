@@ -66,6 +66,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_platform,
+    get_spec,
 )
 from sglang.srt.speculative.eagle_utils import draft_step_writes
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
@@ -185,6 +186,7 @@ class ErgoPrefillPlan:
     query_rows: int
     max_q: int
     max_kv: int
+    num_splits: int = 0
 
     @classmethod
     def prepare(cls, batch, slots, scratch, qo_indptr, prefix_indptr):
@@ -221,6 +223,11 @@ class ErgoPrefillPlan:
 
         spans = tuple(zip(prefix, extend, strict=True))
         cu_q = qo_indptr[: bs + 1]
+        # At TP8, 2K-4K queries occupy roughly 64-128 packed FA4 tiles.
+        # Auto can pick one split here and leave a long tail on skewed KV.
+        # Six splits bound FP32 output + LSE partials to at most
+        # 6 * 4096 * 8 * (128 + 1) * 4 bytes (96.75 MiB) per layer.
+        split_kv = 2048 <= n_q <= 4096 and max(prefix) >= 2 * min(prefix)
         return cls(
             slots[:n_prefix],
             spans,
@@ -230,6 +237,7 @@ class ErgoPrefillPlan:
             n_q,
             max(extend),
             max(p + n for p, n in spans),
+            num_splits=6 if split_kv else 0,
         )
 
     def supports(self, layer, q, k, v, kv_cache):
@@ -290,7 +298,7 @@ class ErgoPrefillPlan:
             max_seqlen_k=self.max_kv,
             softmax_scale=scale,
             causal=True,
-            num_splits=0,
+            num_splits=self.num_splits,
         )
 
 
@@ -484,6 +492,8 @@ def fast_prefill_plan(
 class FlashInferAttnBackend(AttentionBackend):
     """Flashinfer attention kernels."""
 
+    _dspark_window_left: Optional[int] = None
+
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
@@ -577,7 +587,13 @@ class FlashInferAttnBackend(AttentionBackend):
         ), "Sliding window and cross attention are not supported together"
 
         if model_runner.sliding_window_size is not None:
-            self.num_wrappers = 2
+            if self._can_use_dspark_window_only(model_runner):
+                self._dspark_window_left = model_runner.sliding_window_size
+                logger.info(
+                    "DSpark draft uses only the FlashInfer sliding window (window_left=%d).",
+                    self._dspark_window_left,
+                )
+            self.num_wrappers = 1 if self._dspark_window_left is not None else 2
             self.dispatch_reason = WrapperDispatch.SLIDING_WINDOW
         elif model_runner.model_config.is_encoder_decoder:
             self.num_wrappers = 2
@@ -824,6 +840,33 @@ class FlashInferAttnBackend(AttentionBackend):
             List[BatchPrefillWithPagedKVCacheWrapper]
         ] = None
         self.full_cg_prefill_swa_out_cache_loc: Optional[torch.Tensor] = None
+
+    def _can_use_dspark_window_only(self, model_runner: ModelRunner) -> bool:
+        """Only a private draft whose layers all read wrapper 0 can omit wrapper 1."""
+        if not (
+            envs.SGLANG_OPT_DSPARK_WINDOW_ONLY.get()
+            and type(self) is FlashInferAttnBackend
+            and not self.skip_prefill
+            and model_runner.is_draft_worker
+            and model_runner.spec_algorithm.is_dspark()
+            and model_runner.model_config.hf_config.architectures
+            == ["DSparkDraftModel"]
+            and model_runner.model_config.attention_arch == AttentionArch.MHA
+            and model_runner.sliding_window_size > 0
+            and model_runner.dtype == self.flashinfer_kv_cache_dtype == torch.bfloat16
+            and not self.use_sliding_window_kv_pool
+            and not self.runner_ids.is_translating
+            and not get_spec().speculative_dflash_draft_kv_ring
+            and not get_parallel().attn_dp_enabled
+            and get_parallel().attn_cp_size == get_parallel().attn_dcp_size == 1
+            and envs.SGLANG_RAGGED_VERIFY_MODE.get() == "static"
+        ):
+            return False
+        layers = getattr(model_runner.model, "layers", ())
+        return len(layers) == model_runner.model_config.num_hidden_layers > 0 and all(
+            layer.self_attn.attn.sliding_window_size == model_runner.sliding_window_size
+            for layer in layers
+        )
 
     def prefill_cp_unsupported_reason(self) -> Optional[str]:
         """Why zigzag prefill CP cannot run on this backend, or None if it can.
@@ -1088,6 +1131,24 @@ class FlashInferAttnBackend(AttentionBackend):
         encoder_lens = forward_batch.encoder_lens
         forward_mode = forward_batch.forward_mode
         spec_info = forward_batch.spec_info
+
+        # A DSpark draft graph reserves one unmasked window per request.
+        # Check both capture and replay before FlashInfer copies any indices.
+        if self._dspark_window_left is not None and not (
+            forward_mode.is_target_verify()
+            and spec_info is not None
+            and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+            and spec_info.custom_mask is None
+            and spec_info.ragged_verify_layout is None
+            and spec_info.draft_token_num == spec_info.num_tokens_per_req > 0
+            and bs * spec_info.draft_token_num == forward_batch.positions.numel()
+            and bs * (self._dspark_window_left + spec_info.draft_token_num)
+            <= self.cuda_graph_kv_indices[0].numel()
+        ):
+            raise ValueError(
+                "Expected an unmasked, uniform DSpark draft graph within the "
+                "window buffer capacity."
+            )
 
         if (
             forward_batch.ragged_verify_layout is not None
@@ -1468,8 +1529,15 @@ class FlashInferAttnBackend(AttentionBackend):
         self.draft_extend_cuda_graph_metadata = {}
 
         if kv_indices_buf is None:
+            # The draft packs at most window_left cached IDs per request
+            # plus the query block, irrespective of the full prefix length.
+            capacity = (
+                max_bs * self._dspark_window_left + max_num_tokens
+                if self._dspark_window_left is not None
+                else max_num_tokens * self.max_kv_len
+            )
             cuda_graph_kv_indices = torch.zeros(
-                (max_num_tokens * self.max_kv_len,),
+                (capacity,),
                 dtype=torch.int32,
                 device="cuda",
             )
@@ -1502,10 +1570,14 @@ class FlashInferAttnBackend(AttentionBackend):
                 self.cuda_graph_kv_indices[i][0] = 0
 
         if not self.skip_prefill:
-            self.cuda_graph_custom_mask = torch.zeros(
-                (max_num_tokens * self.max_kv_len),
-                dtype=torch.uint8,
-                device="cuda",
+            self.cuda_graph_custom_mask = (
+                None
+                if self._dspark_window_left is not None
+                else torch.zeros(
+                    (max_num_tokens * self.max_kv_len),
+                    dtype=torch.uint8,
+                    device="cuda",
+                )
             )
             self.cuda_graph_qk_indptr = [x.clone() for x in self.kv_indptr]
             self.cuda_graph_qo_indptr = [x.clone() for x in self.kv_indptr]
@@ -2130,7 +2202,7 @@ class FlashInferIndicesUpdaterDecode:
         req_pool_indices: torch.Tensor,
     ):
         assert self.sliding_window_size is not None
-        for wrapper_id in range(2):
+        for wrapper_id, wrapper in enumerate(decode_wrappers):
             if wrapper_id == 0:
                 # Sliding window attention
                 paged_kernel_lens_tmp = torch.clamp(
@@ -2156,7 +2228,7 @@ class FlashInferIndicesUpdaterDecode:
             )
 
             self.call_begin_forward(
-                decode_wrappers[wrapper_id],
+                wrapper,
                 paged_kernel_lens_tmp,
                 paged_kernel_lens_sum_tmp,
                 self.kv_indptr[wrapper_id],
@@ -2517,7 +2589,7 @@ class FlashInferIndicesUpdaterPrefill:
             window=sliding_window_size,
             prefix_only=use_ragged,
         )
-        for wrapper_id in range(2):
+        for wrapper_id, wrapper in enumerate(prefill_wrappers):
             swa_paged_custom_mask = None
             if wrapper_id == 0:
                 paged_kernel_lens = window.lens
@@ -2555,7 +2627,7 @@ class FlashInferIndicesUpdaterPrefill:
 
             kv_indices = self.call_begin_forward(
                 self.prefill_wrappers_ragged[wrapper_id],
-                prefill_wrappers[wrapper_id],
+                wrapper,
                 req_pool_indices,
                 paged_kernel_lens,
                 paged_kernel_lens_sum,
@@ -2573,8 +2645,8 @@ class FlashInferIndicesUpdaterPrefill:
                 window=window if wrapper_id == 0 else None,
                 plan=plan,
             )
-        # Wrapper 1 is the global read. Its packed IDs may be reused for
-        # direct BF16 prefill on long ragged extensions.
+        # With two wrappers the last read is global. Its packed IDs may
+        # be reused for direct BF16 prefill on long ragged extensions.
         return kv_indices
 
     def _build_swa_prefix_custom_mask(
