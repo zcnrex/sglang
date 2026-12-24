@@ -19,6 +19,7 @@ import itertools
 import math
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -180,6 +181,46 @@ class TestPackedDcpGather(CustomTestCase):
                     )
             padding = torch.zeros(-len(expected) % page_size, 4, dtype=torch.uint8)
             torch.testing.assert_close(actual, torch.cat((expected, padding)))
+
+
+class TestDcpTopkPageBound(CustomTestCase):
+    def test_existing_workspace_with_wider_backend(self):
+        from sglang.srt.layers.attention.dsa import dsa_dcp_sharded as dsa
+
+        # Even ranks with no local keys must use the same collective.
+        limit = dsa.DCP_FUSED_TOPK_MAX_PAGES
+        fused = Mock()
+        fused.usable.return_value = True
+        counts = torch.empty(1, dtype=torch.int32)
+        with (
+            patch.object(dsa, "_FUSED_TOPK", fused),
+            patch.object(
+                dsa, "get_platform", return_value=SimpleNamespace(is_gfx95=False)
+            ),
+            patch.object(dsa, "dcp_global_topk") as merge,
+            patch.object(dsa, "dcp_localize_compact") as compact,
+        ):
+            for pages in (2050, limit, limit + 1):
+                for local in (0, 1):
+                    actual = dsa.dcp_local_topk(
+                        torch.empty(1, 4),
+                        torch.tensor([local]),
+                        torch.tensor([1]),
+                        torch.empty(1, pages, dtype=torch.int32),
+                        2048,
+                        64,
+                        None,
+                        counts,
+                    )
+                    self.assertIs(
+                        actual,
+                        fused.return_value
+                        if pages <= limit
+                        else compact.return_value[0],
+                    )
+        self.assertEqual(fused.call_count, 4)
+        self.assertEqual(merge.call_count, 2)
+        self.assertEqual(compact.call_count, 2)
 
 
 class TestAllGatherKvCacheForMhaExtend(CustomTestCase):

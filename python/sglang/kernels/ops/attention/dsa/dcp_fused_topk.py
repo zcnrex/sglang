@@ -15,8 +15,11 @@ if TYPE_CHECKING:
 DCP_FUSED_TOPK_RANKS = 8
 DCP_FUSED_TOPK_K = 2048
 DCP_FUSED_TOPK_PAGE_SIZE = 64
-# the kernel keeps a row's page ids (131072 local keys) in shared memory
-DCP_FUSED_TOPK_MAX_CONTEXT = 1 << 20
+# Match kMaxPages in dcp_fused_topk.cuh, including speculative decode padding.
+DCP_FUSED_TOPK_MAX_PAGES = 2560
+DCP_FUSED_TOPK_MAX_CONTEXT = (
+    DCP_FUSED_TOPK_MAX_PAGES * DCP_FUSED_TOPK_PAGE_SIZE * DCP_FUSED_TOPK_RANKS
+)
 # Local ranks [lo, hi] each rank sends around its expected share k / 8 = 256;
 # measured on real rows: no certificate failure in 1.09M shard-calls.
 DCP_FUSED_TOPK_WINDOW = (176, 336)
@@ -63,10 +66,11 @@ def dcp_fused_topk(
     of local positions 0 .. local_lens[i]-1 (global position p = 8 * local +
     dcp_rank); NaN ranks as -inf. ``local_lens`` / ``global_lens``: [rows] int32,
     read before the kernel's PDL wait, so no kernel still running ahead of it in
-    the stream may write them. Contract: context length <= 1M (local_lens <=
-    131072); the kernel reads only the first 131072 keys of a longer row.
-    ``page_table``: [>= rows, pages] int32 this rank's page ids of 64 local
-    positions. ``out_local``: [rows, 2048] int32 this rank's keys of the global
+    the stream may write them. ``page_table``: [>= rows, pages] int32, this
+    rank's page ids of 64 local positions. Every local length must fit in
+    ``pages * 64``. All ranks must supply at most 2560 pages (1,310,720 global
+    positions including any padding), checked on the host before launch.
+    ``out_local``: [rows, 2048] int32 this rank's keys of the global
     top-k as local KV slots ``page_table[i // 64] * 64 + i % 64``, -1 after
     them; ``out_slots`` the same keys as widened slots ``8 * local + dcp_rank``;
     ``out_len``: [rows] int32 their count. ``buffer``: the int32 symmetric

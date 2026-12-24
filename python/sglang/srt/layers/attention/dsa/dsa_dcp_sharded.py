@@ -42,6 +42,7 @@ from sglang.kernels.ops.attention.dcp_kernels import _gather_candidate_prefix_ke
 from sglang.kernels.ops.attention.dsa.dcp_fused_topk import (
     DCP_FUSED_TOPK_K,
     DCP_FUSED_TOPK_MAX_CONTEXT,
+    DCP_FUSED_TOPK_MAX_PAGES,
     DCP_FUSED_TOPK_PAGE_SIZE,
     DCP_FUSED_TOPK_RANKS,
     dcp_fused_topk,
@@ -522,7 +523,14 @@ def dcp_local_topk(
     to ``out_len`` [rows]. Arguments otherwise as for ``dcp_global_topk``."""
     rows = local_lens.shape[0]
     assert out_len.shape[0] == rows, (out_len.shape, rows)
-    if _FUSED_TOPK is not None and 0 < rows and _FUSED_TOPK.usable(rows):
+    # The workspace is process-global. A later backend can have a wider KV
+    # table. Gate on its rank-uniform shape, never a rank's local lengths.
+    if (
+        _FUSED_TOPK is not None
+        and 0 < rows
+        and _FUSED_TOPK.usable(rows)
+        and (get_platform().is_gfx95 or page_table.shape[1] <= DCP_FUSED_TOPK_MAX_PAGES)
+    ):
         slots = torch.empty((rows, topk), dtype=torch.int32, device=logits.device)
         return _FUSED_TOPK(logits, local_lens, global_lens, page_table, slots, out_len)
     slots = dcp_global_topk(
@@ -687,7 +695,10 @@ def init_dcp_fused_topk(
         _FUSED_TOPK = DcpTopKHip(page_size)
         return True
     if max_kv_len > DCP_FUSED_TOPK_MAX_CONTEXT:
-        print_info_once("DSA DCP fused top-k off: it needs KV length <= 1M")
+        print_info_once(
+            f"DSA DCP fused top-k off: KV width {max_kv_len} exceeds "
+            f"{DCP_FUSED_TOPK_MAX_CONTEXT}"
+        )
         return False
     if not _FUSED_TOPK_CREATED:  # one buffer per process, also when create declined
         _FUSED_TOPK_CREATED = True

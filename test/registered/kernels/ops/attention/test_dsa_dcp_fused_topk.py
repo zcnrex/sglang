@@ -28,7 +28,10 @@ import torch.distributed as dist
 
 import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.utils import cache_once
-from sglang.kernels.ops.attention.dsa.dcp_fused_topk import dcp_fused_topk
+from sglang.kernels.ops.attention.dsa.dcp_fused_topk import (
+    DCP_FUSED_TOPK_MAX_CONTEXT,
+    dcp_fused_topk,
+)
 from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
     DcpFusedTopK,
     _localize_compact_kernel,
@@ -44,6 +47,7 @@ PAGE_SIZE = 64
 WORLD = 8
 MAX_ROWS = 16
 SEEDS = (1234, 1235, 1236)  # inputs the graph alternates between
+CONTEXT = 1 << 20
 
 
 @cache_once
@@ -62,6 +66,14 @@ def _init_once() -> Optional[DcpFusedTopK]:
     return DcpFusedTopK.create(
         ps._WORLD, MAX_ROWS, TOPK, PAGE_SIZE, ps._WORLD.rank_in_group
     )
+
+
+def _tail_row(n: int, seed: int) -> torch.Tensor:
+    """Winners at the first 18-bit local position on each shard and the last key."""
+    x = torch.randn(n, generator=torch.Generator().manual_seed(seed)).clamp_max_(8)
+    x[CONTEXT : CONTEXT + WORLD] = 12
+    x[-1] = 14
+    return x
 
 
 def _rows(kind: str, seed: int) -> list[torch.Tensor]:
@@ -86,7 +98,15 @@ def _rows(kind: str, seed: int) -> list[torch.Tensor]:
         return [
             torch.randint(0, 200, (32768 - 100 * i,), generator=g).float() / 8
             for i in range(3)
-        ] + [torch.full((40000,), 0.5)]
+        ] + [torch.full((40000,), 0.5), _tail_row(CONTEXT + 513, seed).round_()]
+    if kind == "padded":
+        # A width-7 verify, an incomplete DCP page, the padded allocation
+        # (two writes plus page rounding), and the last supported page.
+        span = PAGE_SIZE * WORLD
+        return [
+            _tail_row(CONTEXT + extra, seed)
+            for extra in (1, 7, span - 1, 2 * 7 + span - 1)
+        ] + [_tail_row(DCP_FUSED_TOPK_MAX_CONTEXT, seed)]
     if kind == "zero_nan":
         rows = []
         for n in (65536, 20000):
@@ -143,7 +163,8 @@ class _Case:
             local = x[rank::WORLD]
             self.logits[i, : local.numel()] = local.to(device)
         self.global_lens = torch.tensor(lens, dtype=torch.int32, device=device)
-        pages = (max(max(lens) // WORLD, 1) + PAGE_SIZE - 1) // PAGE_SIZE + 1
+        span = PAGE_SIZE * WORLD
+        pages = (max(lens) + span - 1) // span
         g = torch.Generator().manual_seed(seed + 99)
         self.page_table = torch.stack(
             [torch.randperm(4 * pages, generator=g)[:pages] for _ in range(self.rows)]
@@ -256,7 +277,7 @@ def _fused() -> DcpFusedTopK:
     return fused
 
 
-@pytest.mark.parametrize("kind", ["real_like", "ties", "zero_nan", "short"])
+@pytest.mark.parametrize("kind", ["real_like", "ties", "zero_nan", "short", "padded"])
 @torch.inference_mode()
 def test_dcp_fused_topk(kind: str) -> None:
     fused = _fused()
@@ -271,11 +292,23 @@ def test_dcp_fused_topk_forced_fallback() -> None:
     """A one-rank window fails the certificate: the exact fallback runs."""
     fused = _fused()
     rank = ps._WORLD.rank_in_group
-    case = _Case(_rows("real_like", SEEDS[1]), SEEDS[1], rank)
+    tail = _tail_row(DCP_FUSED_TOPK_MAX_CONTEXT, SEEDS[1])
+    tail[: TOPK * WORLD : WORLD] = 10  # rank 0 alone exceeds the window
+    case = _Case(_rows("real_like", SEEDS[1]) + [tail], SEEDS[1], rank)
     before = fused.fallbacks[: case.rows].clone()
     case.run(fused, window=(256, 256))
     _check(case)
     assert bool((fused.fallbacks[: case.rows] > before).all())
+
+
+@torch.inference_mode()
+def test_dcp_fused_topk_oversized_table() -> None:
+    """Every rank rejects the extra page even if only rank 0 needs it."""
+    fused = _fused()
+    rank = ps._WORLD.rank_in_group
+    case = _Case([_tail_row(DCP_FUSED_TOPK_MAX_CONTEXT + 1, SEEDS[0])], SEEDS[0], rank)
+    with pytest.raises(RuntimeError, match="page_table width"):
+        case.run(fused)
 
 
 @pytest.mark.parametrize("lagging", [False, True])
@@ -311,7 +344,13 @@ def test_dcp_fused_topk_graph() -> None:
     fused = _fused()
     rank = ps._WORLD.rank_in_group
     cases = [
-        _Case(_rows("real_like", seed)[1:4] + _rows("short", seed)[6:9], seed, rank)
+        _Case(
+            _rows("real_like", seed)[1:4]
+            + _rows("short", seed)[6:9]
+            + [_tail_row(CONTEXT + 525, seed)],
+            seed,
+            rank,
+        )
         for seed in SEEDS
     ]
     for case in cases:

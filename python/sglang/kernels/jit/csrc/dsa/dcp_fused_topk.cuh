@@ -27,8 +27,8 @@
 // all-gather rounds of 11 + 11 + 10 key bits through a symmetric buffer, each
 // closed by a release / acquire counter on every rank.
 //
-// Contract: context <= 1M (131072 local keys, whose page ids fit in shared
-// memory once the filter is done); a longer row is cut to its first 131072 keys.
+// The local page table must cover every visible key and fit in shared memory
+// after the filter, including decode-ahead and page rounding for a 1M context.
 //
 // Exchange buffers alternate by the parity of a per-row exchange counter: exchange
 // e zeroes parity (e - 1) & 1 of its row, which peers write again only at
@@ -51,6 +51,7 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cuda_fp16.h>
 
@@ -119,11 +120,15 @@ constexpr uint32_t kSlotKeys = 188;
 constexpr uint32_t kSlotVecs = 48;
 constexpr uint32_t kPollThreads = kRanks * kSlotVecs;
 constexpr uint32_t kCandCap = 4096;   // candidate buffer
-constexpr uint32_t kMaxPages = 2048;  // 131072 local keys (1M context)
+constexpr uint32_t kMaxPages = 2560;  // 5 loads per thread, 163840 local keys
 constexpr uint32_t kCoarseBins = 4096;
 constexpr uint32_t kRadixBins = 2048;  // an 11-bit round of the slow decision and of the fallback
 // with the pad words of hist_index
 constexpr uint32_t kCoarseWords = kCoarseBins + kCoarseBins / 4;
+// Once the filter finishes, the poll needs two uint4 arrays and the page ids
+// occupy the rest. Only the histogram prefix needs zeroing during the filter.
+constexpr uint32_t kPageIdsOffset = 2 * 4 * kPollThreads;
+constexpr uint32_t kStorageWords = std::max(kCoarseWords, kPageIdsOffset + kMaxPages);
 constexpr uint32_t kRadixWords = kRadixBins + kRadixBins / 2;
 constexpr uint32_t kWinBins = 512;  // 512 never overflowed a slot on real rows, 256 did in 0.9 %
 constexpr uint32_t kDecBins = 512;
@@ -218,10 +223,10 @@ struct Broadcast {
 struct alignas(16) Smem {
   // sampled coarse histogram; the decision's bins; the slow decision's two radix histograms
   alignas(16) uint32_t hist_sample[2 * kRadixWords];
-  alignas(16) uint32_t hist_coarse[kCoarseWords];  // exact coarse histogram; the landed keys during the poll
-  alignas(16) uint32_t hist_win[kRadixWords];      // window bins; the fallback's radix bins
-  uint32_t group_totals[2][32];                    // group totals (64 bins each) of the slow decision's histograms
-  uint2 cand[kCandCap];                            // {local position | window bin << kPosBits, key}
+  alignas(16) uint32_t hist_coarse[kStorageWords];  // exact coarse histogram, then landed keys, bins and page ids
+  alignas(16) uint32_t hist_win[kRadixWords];       // window bins; the fallback's radix bins
+  uint32_t group_totals[2][32];                     // group totals (64 bins each) of the slow decision's histograms
+  uint2 cand[kCandCap];                             // {local position | window bin << kPosBits, key}
   alignas(16) uint32_t msg[kSlotWords];
   uint32_t win_cand[kSlotWords];             // candidate index of window key msg[4 + j]
   uint32_t win_bin[kSlotWords];              // its window bin
@@ -765,7 +770,7 @@ SGL_DEVICE uint32_t* row_slots(uint32_t* buf, const Params& p, uint32_t parity, 
 }
 
 // Candidate word: the local position in the low kPosBits bits, its window bin above.
-constexpr uint32_t kPosBits = 17;
+constexpr uint32_t kPosBits = 18;
 static_assert(kMaxPages * kPageSize <= (1u << kPosBits) && kWinBins <= (1u << (32 - kPosBits)));
 
 SGL_DEVICE uint32_t cand_word(uint32_t pos, uint32_t bin) {
@@ -782,8 +787,7 @@ SGL_DEVICE uint32_t cand_bin(uint32_t word) {
 
 // The row's page ids, stored after the filter into the tail of hist_coarse: the
 // filter's rare paths are its last full users, the poll and the fallback stay below.
-constexpr uint32_t kPageIdsOffset = 2 * 4 * kPollThreads;
-static_assert(kPageIdsOffset + kMaxPages <= kCoarseWords);
+static_assert(kFallbackWords <= kPageIdsOffset && kPageIdsOffset + kMaxPages <= kStorageWords);
 
 SGL_DEVICE int32_t* page_ids(Smem& smem) {
   return reinterpret_cast<int32_t*>(smem.hist_coarse + kPageIdsOffset);
@@ -1705,7 +1709,7 @@ __global__ void __launch_bounds__(kThreads, 1) fused_topk_kernel(const Params p)
   const uint32_t tid = threadIdx.x, lane_id = tid % 32, row_id = blockIdx.x;
 
   // before the PDL wait: nothing the producer writes
-  // contract: context <= 1M; a longer row is cut to its first kMaxPages pages
+  // The launcher bounds the table width. Valid local lengths fit in that table.
   const auto n = min(static_cast<uint32_t>(p.local_lens[row_id]), kMaxPages * kPageSize);
   const auto global_len = static_cast<uint32_t>(p.global_lens[row_id]);
   const Row row = make_row(p.logits + row_id * p.logits_stride, n);
@@ -1869,6 +1873,8 @@ struct DcpFusedTopKKernel {
     // every CTA of every rank must be resident at once: one CTA per SM
     CHECK_HOST(rows <= max_rows && rows <= runtime::get_sm_count(device_id)) << "dcp_fused_topk: rows " << rows;
     CHECK_HOST(page_table.size(0) >= rows) << "dcp_fused_topk: page_table has " << page_table.size(0) << " rows";
+    CHECK_HOST(page_table.size(1) <= kMaxPages)
+        << "dcp_fused_topk: page_table width " << page_table.size(1) << " exceeds " << kMaxPages;
     CHECK_HOST(0 <= rank && rank < kRanks) << "dcp_fused_topk: rank " << rank;
     CHECK_HOST(buffer.size(0) >= buffer_words(max_rows)) << "dcp_fused_topk: buffer too small";
     // trim_window drops a top bin only while above + size < lo + hi, so the keys
