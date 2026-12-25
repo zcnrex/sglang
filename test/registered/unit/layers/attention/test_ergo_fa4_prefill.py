@@ -62,6 +62,42 @@ class TestErgoPrefill(CustomTestCase):
             with self.subTest(override=override):
                 self.assertIsNone(prepare(replace(batch, **override)))
 
+    def test_prefill_crossover_is_checked_per_request(self):
+        for p, n, selected in (
+            (8191, 8192, False),
+            (8192, 8192, True),
+            (8192, 1024, True),
+            (8192, 1023, False),
+            (32767, 256, False),
+            (32768, 256, True),
+            (65536, 255, False),
+        ):
+            with self.subTest(prefix=p, query=n):
+                # A longer peer cannot make a short request eligible.
+                prefix, query = ([p], [n]) if n == 8192 else ([p, 131072], [n, 512])
+                total = sum(prefix) + sum(query)
+                batch = ForwardBatch(
+                    forward_mode=ForwardMode.EXTEND,
+                    batch_size=len(prefix),
+                    input_ids=None,
+                    req_pool_indices=None,
+                    seq_lens=None,
+                    out_cache_loc=None,
+                    seq_lens_sum=total,
+                    extend_prefix_lens_cpu=prefix,
+                    extend_seq_lens_cpu=query,
+                )
+                plan = ErgoPrefillPlan.prepare(
+                    batch,
+                    torch.empty(sum(prefix), device="meta", dtype=torch.int32),
+                    torch.empty(
+                        (2, total, 1, 128), device="meta", dtype=torch.bfloat16
+                    ),
+                    torch.tensor([0, *query]).cumsum(0, dtype=torch.int32),
+                    torch.tensor([0, *prefix]).cumsum(0, dtype=torch.int32),
+                )
+                self.assertEqual(plan is not None, selected)
+
     def test_current_chunk_keeps_bf16_and_causal_alignment(self):
         # Exercise the same plan on tiny spans with CPU implementations only
         # for the external GPU calls. Each request uses nonsequential slots.

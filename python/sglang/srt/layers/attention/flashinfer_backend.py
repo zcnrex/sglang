@@ -207,10 +207,14 @@ class ErgoPrefillPlan:
             or bs < 1
             or len(prefix) != bs
             or len(extend) != bs
-            or min(prefix) < 90_000
             or min(extend) < 256
             or sum(extend) > 8192
         ):
+            return None
+        # A large query block amortizes the prefix gather even in the
+        # second 8K chunk. Shorter extensions need a longer cached prefix.
+        spans = tuple(zip(prefix, extend, strict=True))
+        if any(p < (8192 if n >= 1024 else 32768) for p, n in spans):
             return None
         n_prefix, n_q = sum(prefix), sum(extend)
         total = n_prefix + n_q
@@ -221,13 +225,16 @@ class ErgoPrefillPlan:
         ):
             return None
 
-        spans = tuple(zip(prefix, extend, strict=True))
         cu_q = qo_indptr[: bs + 1]
         # At TP8, 2K-4K queries occupy roughly 64-128 packed FA4 tiles.
         # Auto can pick one split here and leave a long tail on skewed KV.
         # Six splits bound FP32 output + LSE partials to at most
         # 6 * 4096 * 8 * (128 + 1) * 4 bytes (96.75 MiB) per layer.
-        split_kv = 2048 <= n_q <= 4096 and max(prefix) >= 2 * min(prefix)
+        split_kv = (
+            2048 <= n_q <= 4096
+            and min(prefix) >= 90_000
+            and max(prefix) >= 2 * min(prefix)
+        )
         return cls(
             slots[:n_prefix],
             spans,
