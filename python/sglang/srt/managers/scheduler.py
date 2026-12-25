@@ -5138,6 +5138,17 @@ class Scheduler(
     def stash_chunked_request(self, req: Req):
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             self.checkpoint_disagg_prefill(req)
+        elif (
+            envs.SGLANG_OPT_ERGO_SPARSE_CHECKPOINTS.get()
+            and envs.SGLANG_OPT_ERGO_UNIFIED_KV.get()
+            and self.disaggregation_mode == DisaggregationMode.NULL
+            and self.spec_algorithm.is_dspark()
+            and self.model_config.hf_config.model_type == "ergo"
+            and type(self.tree_cache) is UnifiedRadixCache
+            and self.tree_cache.can_defer_window_checkpoint(req)
+        ):
+            self.tree_cache.advance_unpublished_req(req)
+            req.prefix_len = req.extend_end
         else:
             checkpoint_kv_cache(req, self.tree_cache)
 

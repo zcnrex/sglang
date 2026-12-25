@@ -2218,6 +2218,35 @@ class UnifiedRadixCache(BasePrefixCache):
         req.kv.record_insert(len(state_key))
         return len(state_key), state_result.last_device_node
 
+    def can_defer_window_checkpoint(self, req: Req) -> bool:
+        """Keep a partial prefill private while retiring both windows normally.
+
+        Publishing chunks shorter than the longer window pins every draft row
+        in the tree. Space checkpoints by four windows, but keep dense coverage
+        near the prompt end for short branch rollbacks. The final prefill and
+        request release still publish through the ordinary checkpoint path.
+        """
+        if (
+            self.disable
+            or self.supports_mamba()
+            or len(self.window_slots()) != 2
+            or self.cache_controller is not None
+            or self.linker is not None
+            or self.enable_session_radix_cache
+            or req.session is not None
+            or req.skip_radix_cache_insert
+            or req.swa_branching_seqlen is not None
+            or req.bidir_prefix_len >= 0
+            or not req.kv.holds_kv
+            or not envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
+        ):
+            return False
+        window = max(size for _, size in self.window_lengths())
+        return (
+            len(req.origin_input_ids) - req.extend_end > (window + 1) // 2
+            and req.extend_end - req.kv.cache_protected_len < 4 * window
+        )
+
     @rank_consensus(same_params=["req.rid"])
     def advance_unpublished_req(self, req: Req) -> None:
         assert not self.supports_mamba()

@@ -1544,6 +1544,51 @@ class TestDeclaredParts(CustomTestCase):
                 plan.sub_pool("mamba").spec.entry_bytes(),
             )
 
+    def test_deferred_window_checkpoint_preserves_both_tails(self):
+        from array import array
+
+        from sglang.srt.managers.req import Req
+        from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        storage, _, _ = _build(window=4, fused_draft=_window_draft(16))
+        cache = _radix_cache(storage, window=4)
+        alloc = storage.allocator
+        prompt = array("q", range(64))
+        req = Req("two-windows", "", prompt, SamplingParams())
+        req.refresh_fill_ids()
+        req.kv.req_pool_idx = 0
+        req.lock = cache.lock(cache.root_node_handle())
+        ids = alloc.alloc(64)
+        storage.requests.write((0, slice(0, 64)), ids)
+        for end in range(4, 65, 4):
+            req.extend_end = end
+            req.kv.kv_committed_len = req.kv.kv_allocated_len = end
+            req.swa_branching_seqlen = end
+            self.assertFalse(cache.can_defer_window_checkpoint(req))
+            req.swa_branching_seqlen = None
+            if end < 56:
+                self.assertTrue(cache.can_defer_window_checkpoint(req))
+                cache.advance_unpublished_req(req)
+                self.assertEqual(req.kv.cache_protected_len, 0)
+            else:
+                self.assertFalse(cache.can_defer_window_checkpoint(req))
+                cache.checkpoint(req, up_to=end)
+                self.assertEqual(req.kv.cache_protected_len, end)
+            req.prefix_len = end
+        cache.unlock(req.lock)
+        for name, window in cache.window_lengths():
+            # One extra page before the checkpoint plus two later chunks.
+            self.assertEqual(cache.window_evictable_size(name), window + 12)
+        for end in (64, 56, 60):
+            hit = cache.match_prefix(MatchPrefixParams(key=RadixKey(prompt[:end])))
+            self.assertEqual(hit.device_prefix_len, end)
+            for name, window in cache.window_lengths():
+                band = alloc.window_allocators[name]
+                self.assertTrue((band.ids.translate(ids[end - window : end]) > 0).all())
+        self.assertEqual(alloc.verify_byte_accounting(), [])
+
     def test_mixed_window_retirement_preserves_draft_and_owner_bytes(self):
         """Retiring a BF16 target window leaves both other logical views intact."""
         from sglang.srt.environ import envs

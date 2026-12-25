@@ -2006,6 +2006,8 @@ class Envs:
     SGLANG_OPT_ERGO_MULTICAST_GATHER = EnvBool(False)
     # Enable separate BF16 target and draft windows in Ergo's unified KV pool.
     SGLANG_OPT_ERGO_UNIFIED_KV = EnvBool(False)
+    # Space out intermediate prefill checkpoints with independent Ergo windows.
+    SGLANG_OPT_ERGO_SPARSE_CHECKPOINTS = EnvBool(False)
 
     # ===================================================================
     # Top-k kernels
