@@ -1720,10 +1720,13 @@ def run_dflash_conv_prepare(
     d1 = _torch.empty((m, 2 * num_groups), dtype=x.dtype, device=x.device)
 
     def _wrap3(t, ld):
-        return _from_dlpack_dynamic(t.unsqueeze(-1), leading_dim=ld, assumed_align=32)
+        # DLPack rejects tensors that require grad (e.g. nn.Parameter slices).
+        return _from_dlpack_dynamic(
+            t.detach().unsqueeze(-1), leading_dim=ld, assumed_align=32
+        )
 
     def _wrap2(t, ld):
-        return _from_dlpack_dynamic(t, leading_dim=ld, assumed_align=32)
+        return _from_dlpack_dynamic(t.detach(), leading_dim=ld, assumed_align=32)
 
     dk = ("dflash_c_dummy", x.device, x.dtype, m, n)
     c_dummy = _SPLITK_COMPILE_CACHE.get(dk)
