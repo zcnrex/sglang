@@ -2395,6 +2395,8 @@ class Envs:
     SGLANG_DEFAULT_THINKING = EnvBool(False)
     # Raw text output for parser-free replay. Keep Ergo's CONTROL prompt encoding.
     SGLANG_ERGO_DISABLE_OUTPUT_PARSERS = EnvBool(False)
+    # Allow up to 16M tokens / 96 MiB per Ergo tokenizer for long chat histories.
+    SGLANG_OPT_ERGO_LARGE_TOKEN_CACHE = EnvBool(False)
 
     # ===================================================================
     # Encoder pipeline and disaggregation

@@ -40,6 +40,8 @@ class _TokenCache(msgspec.Struct):
     tokens: int = 0
     cache_bytes: int = 0
     can_split_newlines: Optional[bool] = None
+    max_total_tokens: int = _TOKEN_CACHE_MAX_TOTAL_TOKENS
+    max_bytes: int = _TOKEN_CACHE_MAX_BYTES
 
 
 _TOKEN_CACHES: weakref.WeakKeyDictionary[ErgoTokenizer, _TokenCache] = (
@@ -104,8 +106,7 @@ def _split_newline_chunks(text: str) -> list[str]:
 
 def _evict_cache(cache: _TokenCache) -> None:
     while cache.entries and (
-        cache.tokens > _TOKEN_CACHE_MAX_TOTAL_TOKENS
-        or cache.cache_bytes > _TOKEN_CACHE_MAX_BYTES
+        cache.tokens > cache.max_total_tokens or cache.cache_bytes > cache.max_bytes
     ):
         _, evicted = cache.entries.popitem(last=False)
         cache.tokens -= len(evicted)
@@ -138,7 +139,7 @@ def _encode_cached_segment(
     if 0 < len(ids) <= _TOKEN_CACHE_MAX_TOKENS:
         arr = array.array("I", ids)
         entry_bytes = len(arr) * arr.itemsize + _TOKEN_CACHE_ENTRY_OVERHEAD
-        if entry_bytes <= _TOKEN_CACHE_MAX_BYTES:
+        if entry_bytes <= cache.max_bytes:
             with _TOKEN_CACHE_LOCK:
                 if key not in cache.entries:
                     cache.entries[key] = arr
@@ -152,7 +153,15 @@ def _encode_text(tokenizer: ErgoTokenizer, text: str) -> list[int]:
     if len(text) < _TOKEN_CACHE_MIN_CHARS:
         return tokenizer.encode(text)
     with _TOKEN_CACHE_LOCK:
-        cache = _TOKEN_CACHES.setdefault(tokenizer, _TokenCache())
+        cache = _TOKEN_CACHES.get(tokenizer)
+        if cache is None:
+            # Resolve the budget once per tokenizer, outside the segment hot path.
+            large = envs.SGLANG_OPT_ERGO_LARGE_TOKEN_CACHE.get()
+            cache = _TokenCache(
+                max_total_tokens=16 << 20 if large else _TOKEN_CACHE_MAX_TOTAL_TOKENS,
+                max_bytes=96 << 20 if large else _TOKEN_CACHE_MAX_BYTES,
+            )
+            _TOKEN_CACHES[tokenizer] = cache
         can_split = cache.can_split_newlines
     if can_split is None:
         can_split = _check_newline_split_safe(tokenizer)
