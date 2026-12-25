@@ -154,6 +154,7 @@ def _build(
     enable_mamba_extra_buffer=False,
     setup=True,
     geometry=None,
+    full_geometry=None,
 ):
     if setup:
         setup_allocator_context()
@@ -181,7 +182,7 @@ def _build(
         )
     decls = kv_layer_decls(
         full_layer_ids=(0,),
-        full_geometry=dense,
+        full_geometry=full_geometry or dense,
         window_layer_ids=()
         if state and not window_with_state
         else (3 if state else 1,),
@@ -1542,6 +1543,48 @@ class TestDeclaredParts(CustomTestCase):
                 tensor.stride(0) * tensor.itemsize,
                 plan.sub_pool("mamba").spec.entry_bytes(),
             )
+
+    def test_mixed_window_retirement_preserves_draft_and_owner_bytes(self):
+        """Retiring a BF16 target window leaves both other logical views intact."""
+        from sglang.srt.environ import envs
+        from sglang.srt.mem_cache.unified_draft_pool import routed_draft_pool
+
+        with envs.SGLANG_OPT_ERGO_UNIFIED_KV.override(True):
+            storage, plan, _ = _build(
+                full_geometry=msgspec.structs.replace(
+                    _mha_geometry(16), kv_cache_dtype=torch.float8_e4m3fn
+                ),
+                fused_draft=_window_draft(32),
+            )
+            alloc = storage.allocator
+            draft = routed_draft_pool(
+                arena=alloc.arena,
+                plan=plan,
+                owner=plan.owner().name,
+                page_size=plan.page_size,
+                lanes_by_host={"draft_swa": {0: 0}},
+            )
+            target = alloc.get_kvcache()
+            ids = alloc.alloc(8)
+            full_ids = alloc.full_attn_allocator.ids.translate(ids).long()
+            window_ids = alloc.swa_attn_allocator.ids.translate(ids).long()
+            draft_ids = alloc.window_allocators["draft_swa"].ids.translate(ids).long()
+            k, v = target.get_kv_buffer(0)
+            wk, wv = target.get_kv_buffer(1)
+            dk, dv = draft.get_kv_buffer(0)
+            self.assertEqual((k.dtype, v.dtype), (torch.float8_e4m3fn,) * 2)
+            self.assertTrue(all(t.dtype == torch.bfloat16 for t in (wk, wv, dk, dv)))
+            for i, t in enumerate((k, v)):
+                t.view(torch.uint8)[full_ids] = 20 + i
+            dk[draft_ids], dv[draft_ids] = 512, 516
+            wk[window_ids], wv[window_ids] = 17, 19
+            alloc.free_swa_segment(ids[:4], start_pos=0)
+            for i, t in enumerate((k, v)):
+                self.assertTrue(torch.all(t.view(torch.uint8)[full_ids] == 20 + i))
+            self.assertTrue(torch.all(dk[draft_ids] == 512))
+            self.assertTrue(torch.all(dv[draft_ids] == 516))
+            alloc.free(ids)
+            self.assertEqual(alloc.verify_byte_accounting(), [])
 
     def test_draft_windows_allocate_and_retire_independently(self):
         from unittest.mock import patch

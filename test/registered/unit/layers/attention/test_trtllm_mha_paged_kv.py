@@ -226,6 +226,27 @@ class TestMixedQueryPrecision(CustomTestCase):
         )
         self.pool.register_mapping(torch.arange(64))
 
+    def test_translated_mixed_kv_uses_window_role(self):
+        from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+        from sglang.srt.mem_cache.kv.router import KVLayerRouter
+
+        pool = SimpleNamespace(dtype=torch.float8_e4m3fn)
+        pool.layer_router = KVLayerRouter.from_layer_maps(
+            pool,
+            [
+                ("global", self.pool.full_kv_pool, {1: 0}),
+                ("window_511", self.pool.swa_kv_pool, {0: 0}),
+            ],
+            roles={IdSpaceKind.SLIDING_WINDOW: "window_511"},
+        )
+        runner = _fake_runner(req_to_token_row_width=64, kv_cache_dtype=pool.dtype)
+        runner.prefill_attention_backend_str = "flashinfer"
+        runner.runner_ids.is_translating = True
+        backend, _ = _construct_backend(runner, pool=pool)
+        self.assertEqual(backend._model_dtype_kv_layer_ids, frozenset({0}))
+        self.assertTrue(backend._keep_bf16_q)
+        self.assertIsNone(backend._swa_full_to_swa_mapping)
+
     def test_mixed_kv_query_precision(self):
         """An FP8 cast in either the KV writer or decode discards BF16 query bits."""
         layer = SimpleNamespace(

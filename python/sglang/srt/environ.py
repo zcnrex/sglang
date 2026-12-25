@@ -2002,6 +2002,10 @@ class Envs:
     SGLANG_OPT_ERGO_FA4_PREFILL = EnvBool(False)
     # Fuse large BF16 prefill projections and TP8 reduce-scatter on B300.
     SGLANG_OPT_ERGO_GEMM_RS = EnvBool(False)
+    # Use a symmetric gather buffer for TP8 Ergo prefill.
+    SGLANG_OPT_ERGO_MULTICAST_GATHER = EnvBool(False)
+    # Enable separate BF16 target and draft windows in Ergo's unified KV pool.
+    SGLANG_OPT_ERGO_UNIFIED_KV = EnvBool(False)
 
     # ===================================================================
     # Top-k kernels

@@ -48,6 +48,14 @@ def resolve_window_kv_pool(model_runner: ModelRunner) -> Optional[KVCache]:
     return None
 
 
+def mixed_window_dtype(pool: Optional[KVCache]) -> Optional[torch.dtype]:
+    """Resolve the dtype override through the runner's own window role."""
+    if pool is None or pool.dtype != torch.float8_e4m3fn:
+        return None
+    window = pool.layer_router.view(IdSpaceKind.SLIDING_WINDOW)
+    return window.dtype if window.dtype != pool.dtype else None
+
+
 def resolve_window_id_space(
     model_runner: ModelRunner, window_pool: Optional[KVCache]
 ) -> Optional[IdSpace]:

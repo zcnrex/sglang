@@ -94,6 +94,43 @@ class TestKVCacheDtypeSkipLayersArgs(CustomTestCase):
             self._make_args(skip_layers=[str(i) for i in _SWA_LAYER_IDS])
         )
 
+    def test_unified_ergo_requires_native_draft_window(self):
+        from sglang.srt.environ import envs
+
+        fields = dict(
+            model_config=_model_config(
+                hf_config=SimpleNamespace(model_type="ergo"), dtype=torch.bfloat16
+            ),
+            tp_size=8,
+            page_size=64,
+            enable_unified_memory=True,
+            prefill_attention_backend="flashinfer",
+            speculative_algorithm="DSPARK",
+            speculative_draft_attention_backend="trtllm_mha",
+            speculative_draft_kv_cache_dtype="bf16",
+        )
+        with envs.SGLANG_OPT_ERGO_UNIFIED_KV.override(False):
+            with self.assertRaisesRegex(ValueError, "enable-unified-memory"):
+                handle_cache_compatibility(self._make_args(**fields))
+        with (
+            envs.SGLANG_OPT_ERGO_UNIFIED_KV.override(True),
+            envs.SGLANG_RAGGED_VERIFY_MODE.override("static"),
+        ):
+            handle_cache_compatibility(self._make_args(**fields))
+            for override in (
+                dict(speculative_draft_kv_cache_dtype="fp8_e4m3"),
+                dict(speculative_draft_attention_backend="flashinfer"),
+                dict(speculative_draft_window_size=512),
+                dict(speculative_dflash_draft_kv_ring=True),
+                dict(tp_size=4),
+                dict(cpu_offload_gb=1),
+            ):
+                with (
+                    self.subTest(override=override),
+                    self.assertRaisesRegex(ValueError, "enable-unified-memory"),
+                ):
+                    handle_cache_compatibility(self._make_args(**(fields | override)))
+
     def test_other_layer_indices_rejected(self):
         with self.assertRaisesRegex(ValueError, "exactly the model's sliding-window"):
             handle_cache_compatibility(self._make_args(skip_layers=["0", "3"]))

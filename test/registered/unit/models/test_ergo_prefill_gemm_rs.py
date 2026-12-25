@@ -11,11 +11,12 @@ from sglang.srt.environ import envs
 from sglang.srt.layers import linear
 from sglang.srt.models import ergo
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
-class TestErgoGemmRS(unittest.TestCase):
+class TestErgoGemmRS(CustomTestCase):
     def setUp(self):
         self.group = SimpleNamespace(
             world_size=8, rank_in_group=7, device_group=object()
@@ -57,6 +58,30 @@ class TestErgoGemmRS(unittest.TestCase):
         self.assertFalse(self.shard(deterministic=True)._fuse_gemm_rs)
         self.group.world_size = 4
         self.assertFalse(self.shard()._fuse_gemm_rs)
+
+    def test_shard_padding_and_output_ownership(self):
+        # Simulate a rank-major gather. The final rank has five padded rows.
+        # Hidden and auxiliary output must survive subsequent gathers intact.
+        def gather(out, local):
+            for rank, block in enumerate(out.chunk(self.group.world_size)):
+                block.copy_(local + rank)
+
+        self.group.all_gather_into_tensor = gather
+        with envs.SGLANG_OPT_ERGO_MULTICAST_GATHER.override(True):
+            shard = self.shard(3139)
+        x = torch.arange(shard.rows, dtype=torch.bfloat16).view(-1, 1)
+        hidden, aux = shard.gather_outputs(x, [x + 1, x + 2])
+        borrowed = shard.borrow_layer_input(x)
+        expected = torch.cat([x + rank for rank in range(8)])
+        torch.testing.assert_close(borrowed, expected, atol=0, rtol=0)
+        borrowed.zero_()
+        torch.testing.assert_close(hidden, expected[:3139], atol=0, rtol=0)
+        expected_aux = torch.cat([x + 1, x + 2], dim=1)
+        expected_aux = torch.cat([expected_aux + rank for rank in range(8)])
+        torch.testing.assert_close(aux, expected_aux[:3139], atol=0, rtol=0)
+        last = shard.shard(hidden)
+        torch.testing.assert_close(last[:-5], hidden[-388:], atol=0, rtol=0)
+        self.assertEqual(last[-5:].count_nonzero().item(), 0)
 
     def test_padded_rows_and_group(self):
         x = self.linear.weight.new_empty((8189, 1024))

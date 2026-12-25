@@ -33,6 +33,7 @@ from sglang.kernels.ops.attention.utils import canonicalize_stride
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     SharedReadEnds,
+    mixed_window_dtype,
     resolve_window_kv_pool,
 )
 from sglang.srt.layers.attention.flashinfer_backend import (
@@ -68,7 +69,6 @@ from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKVPool,
     window_write_locs,
 )
-from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -427,11 +427,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         self._model_dtype_kv_layer_ids = frozenset()
         if (
             not model_runner.is_draft_worker
-            and isinstance(self._swa_kv_pool, SWAKVPool)
-            and self._swa_kv_pool.swa_dtype != self._swa_kv_pool.dtype
+            and mixed_window_dtype(self._swa_kv_pool) is not None
         ):
             self._model_dtype_kv_layer_ids = frozenset(
-                self._swa_kv_pool.swa_kv_pool.model_layer_ids
+                self._swa_kv_pool.layer_router.sub_pool(
+                    IdSpaceKind.SLIDING_WINDOW
+                ).layer_ids
             )
             # Mixed SWA precision with FlashInfer prefill keeps BF16 queries
             # end to end. GenMHA supports BF16 Q + FP8 KV only in decode.

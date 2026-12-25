@@ -14,6 +14,8 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import INDEX_K_PART
 from sglang.srt.mem_cache.kv.memory.arena import KVArena
 from sglang.srt.mem_cache.kv.router import KVLayerRouter
@@ -76,6 +78,16 @@ class RoutedKVCache(KVCache):
         self.store_dtype = self._owner_view.store_dtype
         for name, view, indices in self._layer_maps:
             if not indices:
+                continue
+            # The mixed target stores its sliding-window layers in model
+            # precision. Other routes still share the owner's storage dtype.
+            if (
+                envs.SGLANG_OPT_ERGO_UNIFIED_KV.get()
+                and name == self._roles.get(IdSpaceKind.SLIDING_WINDOW)
+                and self.dtype == torch.float8_e4m3fn
+                and self.store_dtype == torch.uint8
+                and view.dtype == view.store_dtype == torch.bfloat16
+            ):
                 continue
             assert (view.dtype, view.store_dtype) == (self.dtype, self.store_dtype), (
                 f"sub-pool {name!r} stores {view.store_dtype} for {view.dtype}; the "

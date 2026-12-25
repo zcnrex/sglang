@@ -548,6 +548,39 @@ def _swa_shares_full_kv_geometry(model_config: Any) -> bool:
     )
 
 
+def _validate_unified_mixed_kv(server_args: Any) -> None:
+    """Require the mixed-precision target and a separately retained draft window."""
+    import torch
+
+    cfg = resolving_view(server_args)
+    model = model_config_of(server_args)
+    if not (
+        getattr(model.hf_config, "model_type", None) == "ergo"
+        and model.dtype == torch.bfloat16
+        and cfg.tp_size == 8
+        and cfg.pp_size == cfg.dp_size == 1
+        and cfg.attn_dp_size == cfg.attn_cp_size == cfg.dcp_size == 1
+        and cfg.page_size == 64
+        and not cfg.cpu_offload_gb
+        and cfg.offload_group_size <= 0
+        and cfg.speculative_algorithm == "DSPARK"
+        and cfg.speculative_draft_attention_backend == "trtllm_mha"
+        and cfg.speculative_draft_kv_cache_dtype in ("bf16", "bfloat16")
+        and cfg.speculative_draft_window_size is None
+        and not cfg.speculative_dflash_draft_kv_ring
+        and envs.SGLANG_RAGGED_VERIFY_MODE.get() == "static"
+        and attention_backends_of(resolved_view(server_args))
+        == ("flashinfer", "trtllm_mha")
+    ):
+        raise ValueError(
+            "--kv-cache-dtype-skip-layers with --enable-unified-memory requires "
+            "SGLANG_OPT_ERGO_UNIFIED_KV=1, BF16 Ergo TP8 without offload, page size "
+            "64, FlashInfer prefill, TRT-LLM MHA decode and a static BF16 DSPARK "
+            "draft with --speculative-draft-attention-backend trtllm_mha and its "
+            "native attention window."
+        )
+
+
 def _validate_kv_cache_dtype_skip_layers(server_args: Any) -> None:
     cfg = resolving_view(server_args)
     skip_layers = cfg.kv_cache_dtype_skip_layers
@@ -579,7 +612,9 @@ def _validate_kv_cache_dtype_skip_layers(server_args: Any) -> None:
             "--disable-hybrid-swa-memory."
         )
     if cfg.enable_unified_memory:
-        raise ValueError(f"{flag} does not support --enable-unified-memory.")
+        if not envs.SGLANG_OPT_ERGO_UNIFIED_KV.get():
+            raise ValueError(f"{flag} does not support --enable-unified-memory.")
+        _validate_unified_mixed_kv(server_args)
     if cfg.enable_hierarchical_cache:
         raise ValueError(f"{flag} does not support --enable-hierarchical-cache.")
     if cfg.disaggregation_mode != "null":

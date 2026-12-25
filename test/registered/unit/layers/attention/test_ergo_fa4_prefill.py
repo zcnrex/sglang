@@ -137,6 +137,15 @@ class TestErgoPrefill(CustomTestCase):
             .to(torch.float8_e4m3fn),
         )
         self.assertTrue(plan.supports(layer, q, k, v, cache))
+        arena = torch.empty(7, 1, 4096, dtype=cache[0].dtype)
+        pitched = arena[:, :, :128], arena[:, :, 128:256]
+        self.assertTrue(plan.supports(layer, q, k, v, pitched))
+        self.assertFalse(
+            plan.supports(layer, q, k, v, (pitched[0], arena[:, :, :256:2]))
+        )
+        self.assertFalse(
+            plan.supports(layer, q, k, v, (cache[0], cache[1][:1].expand_as(cache[1])))
+        )
         for kwargs in (
             dict(sliding_window_size=511),
             dict(k_scale_float=0.75),

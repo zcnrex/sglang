@@ -1309,13 +1309,20 @@ class KVCacheConfigurator:
         window = {}
         if has_window:
             geometry = self._unified_swa_head_geometry()
+            # Size the target window by its own element width. The draft's
+            # longer window is declared independently by the placement below.
+            swa_dtype = (
+                self._kv_cache_dtype_skip_layers_swa_dtype()
+                if self._uses_ergo_unified_kv()
+                else None
+            )
             window = dict(
                 window_layer_ids=self.layer_info.swa_attention_layer_ids,
                 window_geometry=MHAGeometry(
                     head_num=geometry.swa_head_num,
                     head_dim=geometry.swa_head_dim,
                     v_head_dim=geometry.swa_v_head_dim,
-                    kv_cache_dtype=self.kv_cache_dtype,
+                    kv_cache_dtype=swa_dtype or self.kv_cache_dtype,
                     is_mxfp8=self.kv_cache_dtype_str == "mxfp8",
                 ),
                 # The window the layers attend over, as the runner resolved it.
@@ -1510,6 +1517,15 @@ class KVCacheConfigurator:
         model_cls, _ = get_model_architecture(draft_model_config)
         return resolve_sliding_layer_window_size(model_cls, draft_model_config)
 
+    def _uses_ergo_unified_kv(self) -> bool:
+        return (
+            envs.SGLANG_OPT_ERGO_UNIFIED_KV.get()
+            and not self.is_draft_worker
+            and self.spec_algorithm.is_dspark()
+            and getattr(self.model_config.hf_config, "model_type", None) == "ergo"
+            and bool(get_model().kv_cache_dtype_skip_layers)
+        )
+
     def _all_window_dflash_miss(self, draft_model_config, *, draft_backend):
         from sglang.srt.mem_cache.layout.fused_draft import WindowMiss
         from sglang.srt.speculative.dflash_utils import get_dflash_layer_types
@@ -1519,7 +1535,22 @@ class KVCacheConfigurator:
         parallel = get_parallel()
         if not get_platform().is_cuda:
             return WindowMiss(reason="window placement needs CUDA")
-        if not self.spec_algorithm.is_dflash():
+        if self._uses_ergo_unified_kv():
+            if not (
+                draft_backend == "trtllm_mha"
+                and self.draft_attn_tp_size == 8
+                and mc.hf_config.architectures == ["DSparkDraftModel"]
+                and mc.dtype == torch.bfloat16
+                and mc.num_hidden_layers
+                == self.spec_aux_config.draft_kv_num_layers
+                == 5
+                and mc.get_num_kv_heads(1) == 8
+                and mc.head_dim == mc.v_head_dim == 128
+            ):
+                return WindowMiss(
+                    reason="expected the five-layer BF16 Ergo DSpark draft on TP8"
+                )
+        elif not self.spec_algorithm.is_dflash():
             return WindowMiss(reason="window placement needs DFLASH")
         if not self._unified_window_and_state()[0]:
             return WindowMiss(reason="the target has no sliding-window sub-pool")
@@ -1594,7 +1625,7 @@ class KVCacheConfigurator:
         )
 
         swa_ids = draft_swa_layer_ids(draft_model_config)
-        if swa_ids:
+        if swa_ids and not self._uses_ergo_unified_kv():
             return (
                 swa_ids,
                 self._draft_sliding_layer_window(draft_model_config),
@@ -1696,6 +1727,15 @@ class KVCacheConfigurator:
         window_layer_ids, window, window_miss = self._draft_window_layers(
             aux.draft_model_config, draft_backend=draft_backend
         )
+        # A full cache fallback or sharing the target's short window would
+        # defeat the storage contract. Reject a mismatched draft at startup.
+        if self._uses_ergo_unified_kv():
+            if window_miss is not None:
+                return FusedDraftDecision(declined=window_miss.reason)
+            if window != 32767 or self.sliding_window_size != 511:
+                return FusedDraftDecision(
+                    declined="Ergo requires separate 512-token target and 32768-token draft windows"
+                )
         profile = draft_kv_profile(
             aux.draft_model_config,
             num_layers=int(aux.draft_kv_num_layers),
@@ -1754,6 +1794,15 @@ class KVCacheConfigurator:
 
         if decision.placement is None:
             return decision
+        if self._uses_ergo_unified_kv():
+            from sglang.srt.mem_cache.kv.decl import window_sub_pool_name
+
+            if region_kv_dtype != torch.bfloat16 or decision.placement.hosts() != (
+                window_sub_pool_name(window),
+            ):
+                return FusedDraftDecision(
+                    declined="Ergo requires all draft KV in its own BF16 window"
+                )
         # PD transfer of a fused draft is validated only for drafts riding in
         # the target's window sub-pools.
         refusal = (

@@ -109,7 +109,7 @@ from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_m
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
-from sglang.srt.runtime_context import get_forward, get_parallel, get_stream
+from sglang.srt.runtime_context import get_buffer, get_forward, get_parallel, get_stream
 from sglang.srt.utils import is_gfx95_supported
 
 _is_gfx95 = is_gfx95_supported()
@@ -117,6 +117,61 @@ _is_gfx95 = is_gfx95_supported()
 logger = logging.getLogger(__name__)
 
 _ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS = 2048
+_MULTICAST_MAX_ROWS = 8192
+_MULTICAST_WIDTH = 8192
+
+
+class _MulticastGather:
+    """One symmetric buffer for serial, eager prefill layer inputs."""
+
+    @torch.inference_mode(False)
+    def __init__(self, tp_group, device):
+        import torch.distributed._symmetric_memory as symm_mem
+
+        from sglang.srt.distributed.device_communicators.symm_workspace import (
+            is_multicast_supported,
+        )
+
+        self.handle = None
+        if not is_multicast_supported(tp_group.cpu_group, device):
+            return
+        group = tp_group.device_group
+        storage = symm_mem.empty(
+            (_MULTICAST_MAX_ROWS, _MULTICAST_WIDTH), dtype=torch.bfloat16, device=device
+        )
+        handle = symm_mem.rendezvous(storage, group)
+        # A probe mapping can succeed while this larger allocation fails.
+        # All peers must agree before switching away from the normal gather.
+        available = torch.tensor(
+            int(handle is not None and bool(handle.multicast_ptr)),
+            dtype=torch.int32,
+            device=device,
+        )
+        torch.distributed.all_reduce(
+            available, op=torch.distributed.ReduceOp.MIN, group=group
+        )
+        if available.item():
+            self.storage = storage
+            self.handle = handle
+            self.stream = torch.cuda.current_stream(device)
+            self.group_name = group.group_name
+
+    def borrow(self, local, rows):
+        if self.handle is None:
+            return None
+        # The prior layer consumes this view on its caller's stream. Order
+        # stream changes locally, then wait for all peers' readers before
+        # allowing a rank to write its slice into every peer's output.
+        stream = torch.cuda.current_stream(local.device)
+        if stream != self.stream:
+            stream.wait_stream(self.stream)
+            self.stream = stream
+        self.handle.barrier(channel=0)
+        output = self.storage[:rows]
+        torch.ops.symm_mem.multimem_all_gather_out(
+            local.contiguous(), self.group_name, output
+        )
+        return output
 
 
 class _SeqShard:
@@ -127,6 +182,16 @@ class _SeqShard:
         self.padded_tokens = self.rows * group.world_size
         self.first_row = group.rank_in_group * self.rows
         self.num_real_rows = min(max(num_tokens - self.first_row, 0), self.rows)
+        self._multicast = (
+            envs.SGLANG_OPT_ERGO_MULTICAST_GATHER.get()
+            and group.world_size == 8
+            and _ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS
+            <= num_tokens
+            <= _MULTICAST_MAX_ROWS
+            and current_arch().is_sm(10, 3)
+            and not is_deterministic_inference_enabled()
+            and hasattr(torch.ops.symm_mem, "multimem_all_gather_out")
+        )
         # The fused kernel pays a fixed launch cost and pads each shard to
         # its M tile. Keep smaller and unaligned batches on GEMM + NCCL.
         self._fuse_gemm_rs = (
@@ -156,7 +221,25 @@ class _SeqShard:
         padded[full.shape[0] :].zero_()
         return padded
 
-    def gather(self, local: torch.Tensor) -> torch.Tensor:
+    def borrow_layer_input(self, local: torch.Tensor) -> torch.Tensor:
+        """Consume on this stream before the next layer input is gathered.
+
+        The exit gathers in gather_outputs must retain independent storage.
+        """
+        if (
+            self._multicast
+            and local.is_cuda
+            and local.dtype == torch.bfloat16
+            and local.shape == (self.rows, _MULTICAST_WIDTH)
+        ):
+            group = self.group.device_group
+            workspaces = get_buffer("ergo_multicast_gathers", dict)
+            key = (group, local.device)
+            if key not in workspaces:
+                workspaces[key] = _MulticastGather(self.group, local.device)
+            gathered = workspaces[key].borrow(local, self.padded_tokens)
+            if gathered is not None:
+                return gathered
         return layernorm_sp.all_gather_token_rows(local, group=self.group)
 
     def row_parallel(
@@ -587,7 +670,9 @@ class ErgoAttention(nn.Module):
         seq_shard: Optional[_SeqShard] = None,
     ) -> torch.Tensor:
         if seq_shard is not None:
-            hidden_states = seq_shard.gather(hidden_states)[: seq_shard.num_tokens]
+            hidden_states = seq_shard.borrow_layer_input(hidden_states)[
+                : seq_shard.num_tokens
+            ]
         # Idle DP ranks run empty batches, which RoPE cannot reshape.
         if hidden_states.shape[0] == 0:
             return hidden_states
@@ -736,7 +821,7 @@ class ErgoDenseFeedForward(nn.Module):
         seq_shard: Optional[_SeqShard] = None,
     ) -> torch.Tensor:
         if seq_shard is not None:
-            hidden_states = seq_shard.gather(hidden_states)
+            hidden_states = seq_shard.borrow_layer_input(hidden_states)
         if hidden_states.shape[0] == 0:
             return hidden_states
         if self._gated:
@@ -1038,7 +1123,7 @@ class ErgoMoEFeedForward(nn.Module):
         seq_shard: _SeqShard,
     ) -> torch.Tensor:
         all_rows = (
-            seq_shard.gather(hidden_states)
+            seq_shard.borrow_layer_input(hidden_states)
             if self.shard_shared_expert or self.allreduce_ep or self.use_mega_moe
             else None
         )

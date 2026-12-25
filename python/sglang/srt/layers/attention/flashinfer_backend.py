@@ -26,6 +26,7 @@ from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
+    mixed_window_dtype,
     resolve_window_id_space,
     resolve_window_kv_pool,
 )
@@ -47,7 +48,6 @@ from sglang.srt.mem_cache.kv.alloc.id_space import (
 )
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
-from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -270,7 +270,8 @@ class ErgoPrefillPlan:
             and all(
                 t.dtype == torch.float8_e4m3fn
                 and t.shape[1:] == (1, 128)
-                and t.is_contiguous()
+                and t.stride(-1) == 1
+                and t.stride(0) >= 128
                 for t in kv_cache
             )
         )
@@ -2450,6 +2451,7 @@ class FlashInferIndicesUpdaterPrefill:
         self.kv_last_page_len = attn_backend.kv_last_page_len
         self.qo_indptr = attn_backend.qo_indptr
         self._swa_kv_pool = attn_backend._swa_kv_pool
+        self._window_dtype = mixed_window_dtype(self._swa_kv_pool) or self.data_type
         self._swa_space = attn_backend._swa_space
         self.prefill_wrappers_ragged = (
             attn_backend.prefill_wrappers_ragged
@@ -2963,13 +2965,9 @@ class FlashInferIndicesUpdaterPrefill:
             self.head_dim,
             1,
             q_data_type=self.q_data_type,
-            kv_data_type=(
-                self._swa_kv_pool.swa_dtype
-                if use_sliding_window_kv_pool
-                and isinstance(self._swa_kv_pool, SWAKVPool)
-                and self._swa_kv_pool.swa_dtype != self._swa_kv_pool.dtype
-                else self.data_type
-            ),
+            kv_data_type=self._window_dtype
+            if use_sliding_window_kv_pool
+            else self.data_type,
             custom_mask=use_custom_mask,
             non_blocking=True,
             fixed_split_size=fixed_split_size,
