@@ -916,6 +916,34 @@ class DFlashGroupedConv(nn.Module):
         ):
             hip = current_arch().hip
             self.fused_any_num_groups = hip is not None and hip.gcn_arch == "gfx950"
+        self._sm100_conv_prepare = (
+            _is_cuda
+            and current_arch().is_sm(10)
+            and self.taps == 2
+            and self.group_size == 16
+            and self.num_groups % 16 == 0
+            and hidden_size % 256 == 0
+        )
+        self._sm100_grouped_weight: Optional[torch.Tensor] = None
+        self._sm100_weight_version: int = -1
+
+    def _get_sm100_grouped_weight(self) -> torch.Tensor:
+        weight = self.kernel_projection.weight
+        if (
+            self._sm100_grouped_weight is None
+            or self._sm100_weight_version != weight._version
+        ):
+            # Reorder [side=2, tap=2, group, hidden] -> [group, side=2, tap=2, hidden]
+            # so each cta_m=64 tile holds all four coefficients for 16 contiguous groups.
+            self._sm100_grouped_weight = (
+                weight.detach()
+                .view(2, 2, self.num_groups, -1)
+                .permute(2, 0, 1, 3)
+                .reshape(weight.shape)
+                .contiguous()
+            )
+            self._sm100_weight_version = weight._version
+        return self._sm100_grouped_weight
 
     def _fused_applies(self, hidden_states: torch.Tensor) -> bool:
         return muse_gfx95_like and conv_applies(
@@ -967,6 +995,28 @@ class DFlashGroupedConv(nn.Module):
                 taps=self.taps,
                 num_groups=self.num_groups,
             )
+        if self._sm100_conv_prepare and hidden_states.is_cuda:
+            from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_epilogue import (
+                dflash_conv_prepare_applies,
+                run_dflash_conv_prepare,
+            )
+
+            base0 = self.base_kernel[0]
+            if dflash_conv_prepare_applies(
+                hidden_states,
+                self.kernel_projection.weight,
+                base0,
+                block_size=self.block_size,
+                taps=self.taps,
+                num_groups=self.num_groups,
+            ):
+                return run_dflash_conv_prepare(
+                    self._get_sm100_grouped_weight(),
+                    hidden_states,
+                    base0,
+                    block_size=self.block_size,
+                    num_groups=self.num_groups,
+                )
         coefficients = self.kernel_projection(hidden_states)[0].reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
@@ -1103,7 +1153,7 @@ class DFlashDecoderLayer(nn.Module):
             return self.post_feedforward_layernorm(hidden_states), residual, None
         if mlp_kernel is None:
             return hidden_states, residual, None
-        if self.mlp_conv.fused:
+        if muse_gfx95_like:
             return hidden_states, residual, (self.mlp_conv, mlp_kernel)
         return self.mlp_conv.finish(hidden_states, mlp_kernel), residual, None
 
