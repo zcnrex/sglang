@@ -119,10 +119,14 @@ logger = logging.getLogger(__name__)
 _ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS = 2048
 _MULTICAST_MAX_ROWS = 8192
 _MULTICAST_WIDTH = 8192
+_PULL_RS_MAX_ROWS = 4096
+_PULL_RS_BLOCKS = 96
 
 
-class _MulticastGather:
-    """One symmetric buffer for serial, eager prefill layer inputs."""
+class _PrefillMulticastBuffer:
+    """Symmetric scratch owned by one eager prefill operation and TP group."""
+
+    capacity = _MULTICAST_MAX_ROWS
 
     @torch.inference_mode(False)
     def __init__(self, tp_group, device):
@@ -137,11 +141,11 @@ class _MulticastGather:
             return
         group = tp_group.device_group
         storage = symm_mem.empty(
-            (_MULTICAST_MAX_ROWS, _MULTICAST_WIDTH), dtype=torch.bfloat16, device=device
+            (self.capacity, _MULTICAST_WIDTH), dtype=torch.bfloat16, device=device
         )
         handle = symm_mem.rendezvous(storage, group)
         # A probe mapping can succeed while this larger allocation fails.
-        # All peers must agree before switching away from the normal gather.
+        # All peers must agree before switching away from the normal collective.
         available = torch.tensor(
             int(handle is not None and bool(handle.multicast_ptr)),
             dtype=torch.int32,
@@ -156,20 +160,79 @@ class _MulticastGather:
             self.stream = torch.cuda.current_stream(device)
             self.group_name = group.group_name
 
-    def borrow(self, local, rows):
-        if self.handle is None:
-            return None
-        # The prior layer consumes this view on its caller's stream. Order
-        # stream changes locally, then wait for all peers' readers before
-        # allowing a rank to write its slice into every peer's output.
-        stream = torch.cuda.current_stream(local.device)
+    def _acquire(self, rows):
+        # Order local stream changes, then fence all peers' outstanding
+        # reads before any rank starts overwriting this buffer.
+        stream = torch.cuda.current_stream(self.storage.device)
         if stream != self.stream:
             stream.wait_stream(self.stream)
             self.stream = stream
         self.handle.barrier(channel=0)
-        output = self.storage[:rows]
+        return self.storage[:rows]
+
+
+class _MulticastGather(_PrefillMulticastBuffer):
+    def borrow(self, local, rows):
+        if self.handle is None:
+            return None
+        output = self._acquire(rows)
         torch.ops.symm_mem.multimem_all_gather_out(
             local.contiguous(), self.group_name, output
+        )
+        return output
+
+
+class _PullReduceScatter(_PrefillMulticastBuffer):
+    # Reserve the last row for private 128-byte CTA semaphores. The gathered
+    # input can still be live during the shared expert's down projection.
+    capacity = _PULL_RS_MAX_ROWS + 1
+
+    @torch.inference_mode(False)
+    def __init__(self, tp_group, device):
+        super().__init__(tp_group, device)
+        if self.handle is None:
+            return
+        from sglang.kernels.ops.communication import sp_collective
+        from sglang.kernels.ops.communication.all_reduce import Communicator, PullPlane
+
+        self.storage[-1].zero_()
+        offset = self.storage[:-1].nbytes
+        self.world_size = tp_group.world_size
+        self.mc_ptr = int(self.handle.multicast_ptr)
+        semaphores = [
+            self.handle.get_buffer(rank, [self.storage.nbytes], torch.uint8)[
+                offset:
+            ].view(-1, 128)
+            for rank in range(tp_group.world_size)
+        ]
+        self.comm = Communicator(
+            pull=PullPlane(
+                tp_group.rank_in_group,
+                tp_group.world_size,
+                semaphores=semaphores,
+                mc_semaphore=self.mc_ptr + offset,
+                default_blocks=_PULL_RS_BLOCKS,
+            )
+        )
+        # Bind our own communicator without changing the process-wide SP
+        # registry or sharing barriers with overlapping routed experts.
+        self.reduce = sp_collective._jit_module(tp_group.world_size).reduce_scatter_pull
+
+    def project(self, x, weight):
+        assert x.shape[0] <= _PULL_RS_MAX_ROWS
+        partial = self._acquire(x.shape[0])
+        torch.mm(x, weight.T, out=partial)
+        output = x.new_empty((x.shape[0] // self.world_size, _MULTICAST_WIDTH))
+        # This pull kernel uses multimem.ld_reduce.add.acc::f32 for BF16.
+        self.reduce(
+            self.comm,
+            partial.view(-1),
+            output.view(-1),
+            None,
+            False,
+            self.mc_ptr,
+            _PULL_RS_BLOCKS,
+            1024,
         )
         return output
 
@@ -192,12 +255,20 @@ class _SeqShard:
             and not is_deterministic_inference_enabled()
             and hasattr(torch.ops.symm_mem, "multimem_all_gather_out")
         )
-        # The fused kernel pays a fixed launch cost and pads each shard to
-        # its M tile. Keep smaller and unaligned batches on GEMM + NCCL.
+        self._pull_rs = (
+            envs.SGLANG_OPT_ERGO_PULL_RS.get()
+            and group.world_size == 8
+            and _ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS <= num_tokens <= _PULL_RS_MAX_ROWS
+            and current_arch().is_sm(10, 3)
+            and not is_deterministic_inference_enabled()
+        )
+        # Reusing descriptors lowers the launch cost for aligned 4K batches.
+        # Prefer that kernel over the pull path when both are enabled.
+        self._cache_rs = envs.SGLANG_OPT_ERGO_CACHE_RS_DESCRIPTORS.get()
         self._fuse_gemm_rs = (
             envs.SGLANG_OPT_ERGO_GEMM_RS.get()
             and group.world_size == 8
-            and self.rows >= 768
+            and (self.rows >= 768 or (self._cache_rs and self.rows == 512))
             and self.rows % 128 == 0
             and current_arch().is_sm(10, 3)
             and not is_deterministic_inference_enabled()
@@ -247,7 +318,7 @@ class _SeqShard:
     ) -> torch.Tensor:
         x = self.pad(x)
         if (
-            self._fuse_gemm_rs
+            (self._fuse_gemm_rs or self._pull_rs)
             and x.shape == (self.padded_tokens, 1024)
             and x.dtype == torch.bfloat16
             and type(linear) is _lin.RowParallelLinear
@@ -259,19 +330,33 @@ class _SeqShard:
             and linear.weight.dtype == x.dtype
             and linear.weight.is_contiguous()
         ):
-            from sglang.kernels.ops.communication.sp_collective_gemm import (
-                matmul_reduce_scatter,
-            )
-            from sglang.srt.layers.communication.sp_collective_gemm_workspace import (
-                sp_collective_gemm_workspace,
-            )
+            if self._fuse_gemm_rs:
+                from sglang.kernels.ops.communication.sp_collective_gemm import (
+                    matmul_reduce_scatter,
+                )
+                from sglang.srt.layers.communication.sp_collective_gemm_workspace import (
+                    sp_collective_gemm_workspace,
+                )
 
-            return matmul_reduce_scatter(
-                x,
-                linear.weight,
-                self.group.device_group,
-                workspace=sp_collective_gemm_workspace,
-            )
+                return matmul_reduce_scatter(
+                    x,
+                    linear.weight,
+                    self.group.device_group,
+                    workspace=sp_collective_gemm_workspace,
+                    cache_workspace_descriptors=self._cache_rs,
+                )
+            if (
+                x.is_cuda
+                and x.device == linear.weight.device
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                workspaces = get_buffer("ergo_pull_rs", dict)
+                key = (self.group.device_group, x.device)
+                if key not in workspaces:
+                    workspaces[key] = _PullReduceScatter(self.group, x.device)
+                workspace = workspaces[key]
+                if workspace.handle is not None:
+                    return workspace.project(x, linear.weight)
         output, _ = linear(x, skip_all_reduce=True)
         return self.reduce_scatter(output)
 

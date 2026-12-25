@@ -71,9 +71,12 @@ class TestErgoPrefill(CustomTestCase):
             (32767, 256, False),
             (32768, 256, True),
             (65536, 255, False),
+            (90000, 63, False),
+            (89999, 128, False),
+            (90000, 128, True),
         ):
             with self.subTest(prefix=p, query=n):
-                # A longer peer cannot make a short request eligible.
+                # Check the lower bound even when a long peer is present.
                 prefix, query = ([p], [n]) if n == 8192 else ([p, 131072], [n, 512])
                 total = sum(prefix) + sum(query)
                 batch = ForwardBatch(
@@ -97,6 +100,47 @@ class TestErgoPrefill(CustomTestCase):
                     torch.tensor([0, *prefix]).cumsum(0, dtype=torch.int32),
                 )
                 self.assertEqual(plan is not None, selected)
+
+    def test_mixed_prefix_dispatch(self):
+        for prefixes, queries, selected in (
+            ([131072], [128], False),
+            ([131072, 131072], [64, 64], False),
+            ([131072, 131072], [128, 64], True),
+            ([131072, 262144, 131072], [1024, 1024, 128], True),
+            ([131072, 262144, 131072], [64, 1024, 64], False),
+            ([131072, 262144, 131072], [1024, 1024, 127], False),
+            ([131072, 262144, 131072], [512, 1024, 128], False),
+            ([131072, 262144, 4096], [1024, 1024, 6144], True),
+            ([131072, 4095], [1024, 6144], False),
+            ([131072, 4096], [1024, 4095], False),
+            ([131072, 0], [1024, 6144], False),
+            ([131072] * 4, [128] * 4, False),
+        ):
+            with self.subTest(prefixes=prefixes, queries=queries):
+                total = sum(prefixes) + sum(queries)
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.EXTEND,
+                    batch_size=len(prefixes),
+                    extend_prefix_lens_cpu=prefixes,
+                    extend_seq_lens_cpu=queries,
+                    seq_lens_sum=total,
+                    cross_attention_custom_mask=None,
+                    tbo_children=None,
+                    tbo_parent_token_range=None,
+                )
+                plan = ErgoPrefillPlan.prepare(
+                    batch,
+                    torch.empty(sum(prefixes), device="meta", dtype=torch.int32),
+                    torch.empty(
+                        (2, total, 1, 128), device="meta", dtype=torch.bfloat16
+                    ),
+                    torch.tensor([0, *queries]).cumsum(0, dtype=torch.int32),
+                    torch.tensor([0, *prefixes]).cumsum(0, dtype=torch.int32),
+                )
+                self.assertEqual(plan is not None, selected)
+                if selected:
+                    self.assertEqual(plan.num_splits, 0)
+                    self.assertEqual(plan.cu_kv[-1], total)
 
     def test_current_chunk_keeps_bf16_and_causal_alignment(self):
         # Exercise the same plan on tiny spans with CPU implementations only

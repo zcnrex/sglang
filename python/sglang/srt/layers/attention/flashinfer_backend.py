@@ -207,16 +207,30 @@ class ErgoPrefillPlan:
             or bs < 1
             or len(prefix) != bs
             or len(extend) != bs
-            or min(extend) < 256
+            or min(extend) < 64
             or sum(extend) > 8192
         ):
             return None
         # A large query block amortizes the prefix gather even in the
         # second 8K chunk. Shorter extensions need a longer cached prefix.
         spans = tuple(zip(prefix, extend, strict=True))
-        if any(p < (8192 if n >= 1024 else 32768) for p, n in spans):
-            return None
         n_prefix, n_q = sum(prefix), sum(extend)
+        # A short suffix in a packed batch otherwise sends the entire batch
+        # through paged attention. Only widen dispatch with long-context peers.
+        packed = 2 <= bs <= 3 and max(prefix) >= 90_000
+        if min(extend) < 256:
+            if not (packed and min(prefix) >= 90_000 and n_q >= 192):
+                return None
+            # A single long query with two tiny peers wastes FA4 tiles.
+            if bs == 3 and (min(extend) < 128 or n_q < 2048):
+                return None
+        elif any(p < (8192 if n >= 1024 else 32768) for p, n in spans):
+            if not (
+                packed
+                and min(extend) >= 1024
+                and all(p >= 8192 or (p >= 4096 and n >= 4096) for p, n in spans)
+            ):
+                return None
         total = n_prefix + n_q
         if (
             total != batch.seq_lens_sum
@@ -232,6 +246,7 @@ class ErgoPrefillPlan:
         # 6 * 4096 * 8 * (128 + 1) * 4 bytes (96.75 MiB) per layer.
         split_kv = (
             2048 <= n_q <= 4096
+            and min(extend) >= 256
             and min(prefix) >= 90_000
             and max(prefix) >= 2 * min(prefix)
         )

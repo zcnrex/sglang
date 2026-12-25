@@ -34,9 +34,12 @@ class TestErgoGemmRS(CustomTestCase):
                 use_dp_attention_reduce=True,
             )
 
-    def shard(self, n=8192, *, enabled=True, deterministic=False, sm103=True):
+    def shard(
+        self, n=8192, *, enabled=True, pull=False, deterministic=False, sm103=True
+    ):
         with (
             envs.SGLANG_OPT_ERGO_GEMM_RS.override(enabled),
+            envs.SGLANG_OPT_ERGO_PULL_RS.override(pull),
             patch.object(
                 ergo,
                 "current_arch",
@@ -58,6 +61,59 @@ class TestErgoGemmRS(CustomTestCase):
         self.assertFalse(self.shard(deterministic=True)._fuse_gemm_rs)
         self.group.world_size = 4
         self.assertFalse(self.shard()._fuse_gemm_rs)
+
+    def test_cached_dispatch(self):
+        with envs.SGLANG_OPT_ERGO_CACHE_RS_DESCRIPTORS.override(True):
+            for n in (4096, 4091, 6144, 8192):
+                shard = self.shard(n, pull=True)
+                self.assertTrue(shard._fuse_gemm_rs)
+                x = self.linear.weight.new_empty((n, 1024))
+                with patch.object(sp_collective_gemm, "matmul_reduce_scatter") as fused:
+                    self.assertIs(
+                        shard.row_parallel(self.linear, x), fused.return_value
+                    )
+                    self.assertTrue(
+                        fused.call_args.kwargs["cache_workspace_descriptors"]
+                    )
+            for n in (3139, 4088, 4097, 5120):
+                self.assertFalse(self.shard(n)._fuse_gemm_rs)
+            self.assertFalse(self.shard(4096, enabled=False)._fuse_gemm_rs)
+
+    def test_pull_policy(self):
+        for n in (2048, 3139, 4096):
+            shard = self.shard(n, pull=True)
+            self.assertTrue(shard._pull_rs)
+            self.assertFalse(shard._fuse_gemm_rs)
+        for n in (2047, 4097, 6144, 8192):
+            self.assertFalse(self.shard(n, pull=True)._pull_rs)
+        self.assertTrue(self.shard(6144, pull=True)._fuse_gemm_rs)
+        self.assertTrue(self.shard(3139, enabled=False, pull=True)._pull_rs)
+        self.assertFalse(self.shard(3139)._pull_rs)
+        self.assertFalse(self.shard(3139, pull=True, sm103=False)._pull_rs)
+        self.assertFalse(self.shard(3139, pull=True, deterministic=True)._pull_rs)
+        self.group.world_size = 4
+        self.assertFalse(self.shard(3139, pull=True)._pull_rs)
+
+    def test_pull_non_cuda_fallback(self):
+        shard = self.shard(3139, pull=True)
+        x = torch.ones((3139, 1024), dtype=torch.bfloat16)
+
+        # A local identity projection lets us inspect each padding row at
+        # the ordinary collective boundary, including a pre-padded input.
+        def identity(padded, *, skip_all_reduce):
+            self.assertTrue(skip_all_reduce)
+            return padded, None
+
+        def scatter(out, full):
+            out.copy_(full.chunk(8)[7])
+
+        self.group.reduce_scatter_tensor = scatter
+        with patch.object(self.linear, "forward", identity):
+            for batch in (x, shard.pad(x)):
+                actual = shard.row_parallel(self.linear, batch)
+                self.assertEqual(actual.shape, (393, 1024))
+                self.assertTrue(torch.equal(actual[:388], x[-388:]))
+                self.assertEqual(actual[388:].count_nonzero().item(), 0)
 
     def test_shard_padding_and_output_ownership(self):
         # Simulate a rank-major gather. The final rank has five padded rows.

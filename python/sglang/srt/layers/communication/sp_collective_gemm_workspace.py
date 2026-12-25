@@ -42,6 +42,8 @@ class SPCollectiveGemmWorkspace:
             self.flags = torch.zeros(self.world, dtype=torch.int32, device=device)
             self.copy_stream = torch.cuda.Stream(device=device)
         else:
+            # Shape-specific descriptors must retire with these exact mappings.
+            self.rs_descriptors = {}
             if not self.handle.multicast_ptr:
                 raise RuntimeError(
                     "CUTLASS GEMM-RS requires NVSwitch multicast mapping"
