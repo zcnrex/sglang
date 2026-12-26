@@ -228,5 +228,76 @@ def test_hc_mix_sinkhorn_sm103_direct_packed_fallback():
     torch.testing.assert_close(comb, comb_ref, rtol=1e-4, atol=1e-4)
 
 
+def test_hc_mix_sinkhorn_sm103_unaligned_weight_and_model_dispatch():
+    from unittest.mock import patch
+
+    from sglang.kernels.ops.layernorm import mhc_mix_sinkhorn_sm103 as sm103
+    from sglang.kernels.ops.layernorm.mhc import split_bf16_hc_weight
+    from sglang.srt.models import deepseek_v4_mhc as model_mhc
+
+    x, w, scale, base = _hc_mix_inputs(2048, large_logits=False, seed=91)
+    parts = split_bf16_hc_weight(w)
+    w_packed = sm103.pack_hc_weight_sm103(parts[0], parts[1])
+
+    # Unaligned contiguous weight view (offset by 1 bf16 element = 2 bytes) falls back cleanly.
+    raw = torch.empty(parts[0].numel() + 1, dtype=torch.bfloat16, device="cuda")
+    w0_unaligned = raw[1:].view_as(parts[0]).copy_(parts[0])
+    assert w0_unaligned.is_contiguous() and w0_unaligned.data_ptr() % 16 != 0
+    with patch.object(
+        sm103, "_hc_mix_stats_sinkhorn_sm103_umma", side_effect=AssertionError("umma")
+    ):
+        pre_u, post_u, comb_u = sm103.hc_mix_stats_sinkhorn_sm103(
+            x[:256],
+            w_packed,
+            scale,
+            base,
+            EPS,
+            EPS,
+            weight_parts=(w0_unaligned, parts[1], parts[2]),
+        )
+    pre_ref, post_ref, comb_ref = _hc_mix_fp32_ref(x[:256], w, scale, base)
+    torch.testing.assert_close(pre_u, pre_ref, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(post_u, post_ref, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(comb_u, comb_ref, rtol=1e-4, atol=1e-4)
+
+    # Model-level dispatch hits UMMA at M=2048 and exits SM103 fast path at M=2049.
+    cfg = model_mhc.HcConfig(
+        mult=4,
+        sinkhorn_iters=20,
+        eps=EPS,
+        rms_eps=EPS,
+        hidden=5120,
+        pre_from_prev=False,
+        cp_prefill=False,
+    )
+    hc = model_mhc.HcSubLayer(
+        cfg=cfg,
+        fn=w,
+        scale=scale,
+        base=base,
+        norm=None,
+        tf32_parts=None,
+        bf16_parts=parts,
+        sm103_packed=w_packed,
+    )
+    with patch.object(
+        sm103,
+        "_hc_mix_stats_sinkhorn_sm103_umma",
+        wraps=sm103._hc_mix_stats_sinkhorn_sm103_umma,
+    ) as spy_umma:
+        actual = model_mhc.mix_stats(hc, x.view(2048, 4, 5120))
+    spy_umma.assert_called_once()
+    pre_2048, post_2048, comb_2048 = _hc_mix_fp32_ref(x, w, scale, base)
+    torch.testing.assert_close(actual[0], pre_2048, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(actual[1], post_2048, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(actual[2], comb_2048, rtol=1e-4, atol=1e-4)
+
+    x_2049, _, _, _ = _hc_mix_inputs(2049, large_logits=False, seed=92)
+    with patch.object(
+        sm103, "_hc_mix_stats_sinkhorn_sm103_umma", side_effect=AssertionError("umma")
+    ):
+        model_mhc.mix_stats(hc, x_2049.view(2049, 4, 5120))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

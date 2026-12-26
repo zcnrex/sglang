@@ -1020,8 +1020,14 @@ struct MhcMixSinkhornSm103 {
 
     TensorMatcher({-1, k_splits, 32}).with_dtype<float>().with_device(dev).verify(part_buf);
     RuntimeCheck(part_buf.size(0) >= m64, "part_buf must have at least num_tokens rows");
-    for (void const* const ptr :
-         {x.data_ptr(), w_packed.data_ptr(), pre_out.data_ptr(), post_out.data_ptr(), comb_out.data_ptr()}) {
+    for (void const* const ptr : {
+             x.data_ptr(),
+             w_packed.data_ptr(),
+             part_buf.data_ptr(),
+             pre_out.data_ptr(),
+             post_out.data_ptr(),
+             comb_out.data_ptr(),
+         }) {
       CHECK_HOST(reinterpret_cast<uintptr_t>(ptr) % 16 == 0) << "tensor pointers must be 16-byte aligned";
     }
 
@@ -1109,6 +1115,7 @@ struct MhcMixSinkhornSm103 {
              w_hi.data_ptr(),
              w_mid.data_ptr(),
              w_lo.data_ptr(),
+             part_buf.data_ptr(),
              pre_out.data_ptr(),
              post_out.data_ptr(),
              comb_out.data_ptr(),
