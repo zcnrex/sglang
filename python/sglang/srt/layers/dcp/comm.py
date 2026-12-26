@@ -164,7 +164,7 @@ def cp_lse_ag_out_rs_mla_npu(
     return merged.view(batch_size, local_heads, head_dim).to(cp_attn_out.dtype)
 
 
-def _all_gather_dcp_kv_cache(kv_a: torch.Tensor):
+def _all_gather_dcp_kv_cache(kv_a: torch.Tensor, *, packed_rows: bool = False):
     parallel = get_parallel()
     dcp_world_size = parallel.dcp_size
     # not use symmetric_memory unless torch mem_pool updated, see https://github.com/pytorch/pytorch/issues/178138
@@ -189,10 +189,18 @@ def _all_gather_dcp_kv_cache(kv_a: torch.Tensor):
     if (
         get_platform().is_sm100
         and kv_a.dtype == torch.uint8
-        and gathered_kv_a.numel() >= 64 * 1024 * 1024
         and kv_a.shape[-1] % 4 == 0
     ):
-        reorder_dtype = torch.int64 if kv_a.shape[-1] % 8 == 0 else torch.int32
+        # Packed DSA KV and index rows benefit below 64 MiB at DCP8.
+        # For smaller gathers the extra views can cost more than they save.
+        use_words = gathered_kv_a.numel() >= 64 * 1024 * 1024
+        if packed_rows and dcp_world_size == 8 and kv_a.ndim == 2:
+            rows, width = gathered_kv_a.shape
+            use_words |= (width == 656 and rows >= 32768) or (
+                width == 132 and rows >= 262144
+            )
+        if use_words:
+            reorder_dtype = torch.int64 if kv_a.shape[-1] % 8 == 0 else torch.int32
     row_shape = kv_a.shape
     if reorder_dtype is not None:
         # The destination is freshly allocated, contiguous and aligned, even
@@ -376,7 +384,9 @@ def gather_dcp_packed_rows(
             pad = send_rows - local_rows.shape[0]
             if pad:
                 local_rows = torch.nn.functional.pad(local_rows, (0, 0, 0, pad))
-            return _all_gather_dcp_kv_cache(local_rows.contiguous())[:total]
+            return _all_gather_dcp_kv_cache(local_rows.contiguous(), packed_rows=True)[
+                :total
+            ]
     rows = all_gather_kv_cache_for_dcp(local_rows, local_rows[:, :0], seq_lens_cpu)
     pad = -rows.shape[0] % page_size
     return torch.nn.functional.pad(rows, (0, 0, 0, pad)) if pad else rows

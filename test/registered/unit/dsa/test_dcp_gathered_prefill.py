@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from sglang.srt.layers.attention.dsa.dsa_dcp import (
     dcp_gathered_prefill_crossover,
@@ -130,6 +131,63 @@ class _ByteOnlyGroup:
 
 
 class TestDCPGatherFp8Prefix(CustomTestCase):
+    def test_dcp8_packed_rows_preserve_wire_bytes_and_rank_order(self):
+        class TrackReorder(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if func == torch.ops.aten.transpose.int:
+                    self.dtype = args[0].dtype
+                return func(*args, **(kwargs or {}))
+
+        world = 8
+        for width, word, total in (
+            (132, torch.int32, 262144),
+            (656, torch.int64, 32768),
+        ):
+            boundary = total // world
+            for rows in (boundary - 1, boundary, boundary + 1):
+                # Use a misaligned send to catch reinterpretation before gather.
+                data = torch.arange(rows * width + 1, dtype=torch.uint8)
+                local = data[1:].view(rows, width)
+                peers = torch.stack([local + rank for rank in range(world)])
+
+                def gather(output, source):
+                    self.assertEqual(source.dtype, torch.uint8)
+                    self.assertEqual(output.dtype, torch.uint8)
+                    self.assertEqual(source.data_ptr(), local.data_ptr())
+                    output.copy_(peers.view(-1, width))
+
+                group = SimpleNamespace(all_gather_into_tensor=gather)
+                parallel = SimpleNamespace(
+                    dcp_size=world, dcp_group=group, dcp_enabled=True, dcp_rank=0
+                )
+                with (
+                    self.subTest(width=width, rows=rows),
+                    mock.patch.object(comm, "get_parallel", return_value=parallel),
+                    mock.patch.object(
+                        comm,
+                        "get_platform",
+                        return_value=SimpleNamespace(is_sm100=True),
+                    ),
+                ):
+                    with TrackReorder() as reorder:
+                        actual = comm.gather_dcp_packed_rows(
+                            local, torch.tensor([world * rows])
+                        )
+                    self.assertEqual(
+                        reorder.dtype, word if rows >= boundary else torch.uint8
+                    )
+                    expected = torch.empty((world * rows, width), dtype=torch.uint8)
+                    for rank in range(world):
+                        expected[rank::world].copy_(peers[rank])
+                    self.assertEqual(actual.dtype, expected.dtype)
+                    self.assertTrue(actual.is_contiguous())
+                    self.assertTrue(torch.equal(actual, expected))
+                    if rows == boundary:
+                        # Generic callers keep the original 64 MiB limit.
+                        with TrackReorder() as generic:
+                            comm._all_gather_dcp_kv_cache(local)
+                        self.assertEqual(generic.dtype, torch.uint8)
+
     def test_fp8_prefix_crosses_as_bytes(self):
         parallel = SimpleNamespace(dcp_size=4, dcp_group=_ByteOnlyGroup(4))
         platform = SimpleNamespace(is_sm100=False)
