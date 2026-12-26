@@ -46,6 +46,7 @@ def _make_backend(runner):
     )
     backend._reuse_output_buffer = False
     backend._output_buffer = None
+    backend._warmed_up_bucket = False
     backend._memory_saver_adapter = None
     backend._cuda_graph_runner = runner
     backend._device_module = runner.device_module
@@ -95,7 +96,7 @@ class TestFullCudaGraphBackendCaptureOne(CustomTestCase):
                 torch.ones((4, 2)),
                 torch.ones((4, 2)),
                 torch.ones((4, 2)),
-                torch.ones((2, 2)),
+                # Subsequent bucket runs 1 warmup + 1 capture.
                 torch.ones((2, 2)),
                 torch.ones((2, 2)),
             ]
@@ -122,7 +123,8 @@ class TestFullCudaGraphBackendCaptureOne(CustomTestCase):
         large_out = (torch.ones((4, 2)), torch.ones((4, 3)))
         small_out = (torch.full((2, 2), 2.0), torch.full((2, 3), 3.0))
         plain_out = torch.full((1, 2), 7.0)
-        outputs = iter([large_out] * 3 + [small_out] * 3 + [plain_out] * 3)
+        # First bucket runs 2 warmups + 1 capture; subsequent buckets run 1 + 1.
+        outputs = iter([large_out] * 3 + [small_out] * 2 + [plain_out] * 2)
         with mock.patch("torch.cuda.CUDAGraph", side_effect=["G4", "G2", "G1"]):
             backend.capture_one(ShapeKey(size=4), lambda: next(outputs))
             backend.capture_one(ShapeKey(size=2), lambda: next(outputs))

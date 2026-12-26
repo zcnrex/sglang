@@ -146,8 +146,16 @@ def _rewrite_small_memset_nodes(raw_graph: int, device_index: int) -> int:
         err, nodes, num_nodes = cuda_rt.cudaGraphGetNodes(raw_graph, num_nodes)
         if err != cuda_rt.cudaError_t.cudaSuccess:
             return 0
+        tracked_groups = SKIPPABLE._nodes.get(int(raw_graph))
+        tracked_nodes = (
+            {int(n) for group in tracked_groups.values() for n in group}
+            if tracked_groups
+            else set()
+        )
         rewritten = 0
         for node in nodes:
+            if int(node) in tracked_nodes:
+                continue
             err, ntype = cuda_rt.cudaGraphNodeGetType(node)
             if (
                 err != cuda_rt.cudaError_t.cudaSuccess
@@ -224,15 +232,17 @@ def _rewrite_small_memset_nodes(raw_graph: int, device_index: int) -> int:
             if err != cuda_drv.CUresult.CUDA_SUCCESS:
                 continue
             if ndn > 0:
-                checkCudaErrors(
-                    cuda_rt.cudaGraphAddDependencies(
-                        raw_graph,
-                        [cuda_rt.cudaGraphNode_t(int(knode))] * ndn,
-                        dnodes,
-                        edge_out,
-                        ndn,
-                    )
+                dep_err = cuda_rt.cudaGraphAddDependencies(
+                    raw_graph,
+                    [cuda_rt.cudaGraphNode_t(int(knode))] * ndn,
+                    dnodes,
+                    edge_out,
+                    ndn,
                 )
+                if dep_err[0] != cuda_rt.cudaError_t.cudaSuccess:
+                    # Roll back the new kernel node so the graph stays untouched.
+                    cuda_rt.cudaGraphDestroyNode(cuda_rt.cudaGraphNode_t(int(knode)))
+                    checkCudaErrors(dep_err)
             checkCudaErrors(cuda_rt.cudaGraphDestroyNode(node))
             rewritten += 1
         return rewritten
@@ -458,11 +468,11 @@ class FullCudaGraphBackend(BaseGraphBackend):
                 if shared_output is not None:
                     out = shared_output
 
-        if rewrite_memset:
+        if rewrite_memset and isinstance(graph, _TORCH_CUDA_GRAPH):
             _rewrite_small_memset_nodes(
                 graph.raw_cuda_graph(), torch.cuda.current_device()
             )
-        if keep_graph:
+        if keep_graph and isinstance(graph, _TORCH_CUDA_GRAPH):
             graph.instantiate()
         _upload_cuda_graph(graph, self._capture_stream)
 
