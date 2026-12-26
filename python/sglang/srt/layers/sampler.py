@@ -64,20 +64,20 @@ if is_cuda():
 
 _FI_BI_SM_OK: Dict[int, bool] = {}
 _FI_BI_API_OK: Optional[bool] = None
+_FI_BI_UNSUPPORTED: set[tuple[int, int, torch.dtype, bool]] = set()
+_FI_BI_UNSUPPORTED_ERR: Optional[type[BaseException]] = None
 
 
 def _fi_batch_invariant_logits_supported(
     logits: torch.Tensor,
     sampling_info: SamplingBatchInfo,
     simple_sampling_case: bool,
-    return_logprob: bool,
     return_sampling_mask: bool,
 ) -> bool:
-    """True when FlashInfer's SM100/SM103/SM107 batch-invariant logits kernel can replace seeded softmax+torch sampling."""
-    global _FI_BI_API_OK
+    """True when FlashInfer's SM100/SM103/SM107 batch-invariant logits kernel can run."""
+    global _FI_BI_API_OK, _FI_BI_UNSUPPORTED_ERR
     if (
         not is_cuda()
-        or return_logprob
         or return_sampling_mask
         or sampling_info.sampling_seeds is None
         or sampling_info.temperatures is None
@@ -90,6 +90,13 @@ def _fi_batch_invariant_logits_supported(
     ):
         return False
     dev_idx = logits.device.index or 0
+    if (
+        dev_idx,
+        logits.shape[1],
+        logits.dtype,
+        simple_sampling_case,
+    ) in _FI_BI_UNSUPPORTED:
+        return False
     sm_ok = _FI_BI_SM_OK.get(dev_idx)
     if sm_ok is None:
         sm_ok = torch.cuda.get_device_capability(dev_idx) in (
@@ -112,6 +119,10 @@ def _fi_batch_invariant_logits_supported(
                     _fi_top_k_top_p_sampling_from_logits._load()
                 ).parameters
             )
+            if _FI_BI_API_OK:
+                from flashinfer.batch_invariant import BatchInvariantUnsupportedError
+
+                _FI_BI_UNSUPPORTED_ERR = BatchInvariantUnsupportedError
         except (ImportError, AttributeError, ValueError, TypeError):
             _FI_BI_API_OK = False
     if not _FI_BI_API_OK:
@@ -121,6 +132,60 @@ def _fi_batch_invariant_logits_supported(
     ):
         return False
     return True
+
+
+def _run_fi_batch_invariant_logits(
+    logits: torch.Tensor,
+    sampling_info: SamplingBatchInfo,
+    positions: torch.Tensor,
+    simple_sampling_case: bool,
+) -> Optional[torch.Tensor]:
+    """Run FlashInfer batch-invariant logits sampling, returning None if unsupported."""
+    dev_idx = logits.device.index or 0
+    shape_key = (dev_idx, logits.shape[1], logits.dtype, simple_sampling_case)
+    logits_c = logits.contiguous()
+    temps = sampling_info.temperatures.view(-1)
+    seeds = sampling_info.sampling_seeds.to(torch.int64)
+    offsets = positions.to(torch.int64)
+    try:
+        if simple_sampling_case:
+            tokens = _fi_sampling_from_logits(
+                logits_c,
+                seed=seeds,
+                offset=offsets,
+                batch_invariant=True,
+                temperature=temps,
+            )
+        else:
+            tokens = _fi_top_k_top_p_sampling_from_logits(
+                logits_c,
+                sampling_info.top_ks,
+                sampling_info.top_ps,
+                filter_apply_order="joint",
+                seed=seeds,
+                offset=offsets,
+                batch_invariant=True,
+                temperature=temps,
+            )
+    except Exception as exc:
+        if _FI_BI_UNSUPPORTED_ERR is not None and isinstance(
+            exc, _FI_BI_UNSUPPORTED_ERR
+        ):
+            _FI_BI_UNSUPPORTED.add(shape_key)
+            return None
+        raise
+    # Replace FlashInfer's -1 sentinel for all-(-inf)/NaN rows before overlap relay.
+    tokens = tokens.clamp_min(0)
+    if (
+        sampling_info.facts.any_greedy
+        and sampling_info.top_ks is not None
+        and not simple_sampling_case
+    ):
+        # Preserve exact lowest-index argmax on greedy rows in mixed batches
+        # (FlashInfer keeps all ties at the top-k cutoff).
+        greedy_tokens = sampler_argmax(logits_c).to(tokens.dtype)
+        tokens = torch.where(sampling_info.top_ks == 1, greedy_tokens, tokens)
+    return tokens
 
 
 if is_musa() or is_xpu():
@@ -346,39 +411,38 @@ class Sampler(nn.Module):
                         logprobs=logprobs_via_logsoftmax_kernel,
                     )
                 )
-            elif _fi_batch_invariant_logits_supported(
-                logits,
-                sampling_info,
-                simple_sampling_case,
-                return_logprob,
-                return_sampling_mask,
+            elif (
+                _fi_batch_invariant_logits_supported(
+                    logits,
+                    sampling_info,
+                    simple_sampling_case,
+                    return_sampling_mask,
+                )
+                and (
+                    fi_tokens := _run_fi_batch_invariant_logits(
+                        logits,
+                        sampling_info,
+                        positions,
+                        simple_sampling_case,
+                    )
+                )
+                is not None
             ):
-                # FlashInfer 0.7.7+ SM100/SM103/SM107 batch-invariant logits kernels
-                # key each row by (seed, offset) so draws are slot-independent while
-                # fusing temperature scaling and skipping softmax/full-vocab Gumbel.
-                logits_c = logits.contiguous()
-                temps = sampling_info.temperatures.view(-1)
-                seeds = sampling_info.sampling_seeds.to(torch.int64)
-                offsets = positions.to(torch.int64)
-                if simple_sampling_case:
-                    batch_next_token_ids = _fi_sampling_from_logits(
-                        logits_c,
-                        seed=seeds,
-                        offset=offsets,
-                        batch_invariant=True,
-                        temperature=temps,
-                    )
-                else:
-                    batch_next_token_ids = _fi_top_k_top_p_sampling_from_logits(
-                        logits_c,
-                        sampling_info.top_ks,
-                        sampling_info.top_ps,
-                        filter_apply_order="joint",
-                        seed=seeds,
-                        offset=offsets,
-                        batch_invariant=True,
-                        temperature=temps,
-                    )
+                # Keep return_logprob on the exact F.log_softmax path so a
+                # batchmate requesting logprobs never switches seeded draws.
+                if (
+                    return_logprob
+                    and not SGLANG_RETURN_ORIGINAL_LOGPROB
+                    and target_logprobs is None
+                ):
+                    if logprobs_via_logsoftmax_kernel is None:
+                        logprobs_via_logsoftmax_kernel = (
+                            torch.nn.functional.log_softmax(
+                                logits / sampling_info.temperatures, dim=-1
+                            )
+                        )
+                    logprobs = logprobs_via_logsoftmax_kernel
+                batch_next_token_ids = fi_tokens
             else:
                 # Standard path: do softmax and sample from probs.
                 need_log_softmax = (
