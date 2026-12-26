@@ -76,26 +76,28 @@ class RobertaEmbedding(nn.Module):
 
         # Adapted from vllm: https://github.com/vllm-project/vllm/commit/4a18fd14ba4a349291c798a16bf62fa8a9af0b6b/vllm/model_executor/models/roberta.py
 
-        pos_list = []
-        token_list = []
-        offset = 0
-        for seq_len in seq_lens:
-            pos_list.append(position_ids[offset : offset + seq_len])
-            token_list.append(input_ids[offset : offset + seq_len])
-            offset += seq_len
-
-        new_pos_list = []
-        for positions, tokens in zip(pos_list, token_list):
-            # Verify assumption that incoming position are
-            # always a sequence from 0 to N.
-            expected_pos = torch.arange(
-                positions.size()[0], dtype=torch.long, device=inputs_embeds.device
+        # Vectorized per-sequence position IDs (no per-sequence torch.equal syncs).
+        if input_ids.shape[0] == 0:
+            position_ids = input_ids.new_empty(0, dtype=torch.long)
+        else:
+            seq_lens_i64 = seq_lens.to(device=input_ids.device, dtype=torch.int64)
+            mask = input_ids.ne(self.padding_idx).to(torch.int64)
+            prefix_sum = torch.cumsum(mask, dim=0)
+            starts = torch.zeros_like(seq_lens_i64)
+            if seq_lens_i64.numel() > 1:
+                starts[1:] = torch.cumsum(seq_lens_i64[:-1], dim=0)
+            safe_starts = starts.clamp(max=input_ids.shape[0] - 1)
+            seq_prefix_offset = prefix_sum[safe_starts] - mask[safe_starts]
+            seq_ids = torch.repeat_interleave(
+                torch.arange(
+                    seq_lens_i64.numel(), device=input_ids.device, dtype=torch.int64
+                ),
+                seq_lens_i64,
+                output_size=input_ids.shape[0],
             )
-            assert torch.equal(positions, expected_pos)
-            new_pos_list.append(
-                create_position_ids_from_input_ids(tokens, self.padding_idx)
+            position_ids = (prefix_sum - seq_prefix_offset[seq_ids]) * mask + (
+                self.padding_idx
             )
-        position_ids = torch.cat(new_pos_list)
 
         # Position embeddings.
         position_embeddings = self.position_embeddings(position_ids)

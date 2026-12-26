@@ -116,10 +116,28 @@ class BertEncoder(nn.Module):
         )
 
     def forward(
-        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        cls_only_last_ffn: bool = False,
     ) -> torch.Tensor:
-        for layer in self.layer:
-            hidden_states = layer(hidden_states, forward_batch)
+        last_idx = len(self.layer) - 1
+        for i, layer in enumerate(self.layer):
+            if (
+                cls_only_last_ffn
+                and i == last_idx
+                and forward_batch.extend_start_loc is not None
+                and forward_batch.extend_start_loc.numel() > 0
+                and forward_batch.extend_start_loc.numel() < hidden_states.shape[0]
+            ):
+                active_indices = forward_batch.extend_start_loc.to(
+                    device=hidden_states.device, dtype=torch.int64
+                )
+                hidden_states = layer(
+                    hidden_states, forward_batch, active_ffn_indices=active_indices
+                )
+            else:
+                hidden_states = layer(hidden_states, forward_batch)
         return hidden_states
 
 
@@ -160,8 +178,19 @@ class BertLayer(nn.Module):
             prefix=f"{prefix}.output",
         )
 
-    def forward(self, hidden_states: torch.Tensor, forward_batch: ForwardBatch):
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        active_ffn_indices: Optional[torch.Tensor] = None,
+    ):
         attn_output = self.attention(hidden_states, forward_batch)
+        if active_ffn_indices is not None:
+            cls_hidden = attn_output.index_select(0, active_ffn_indices)
+            intermediate_output = self.intermediate(cls_hidden)
+            cls_output = self.output(intermediate_output, cls_hidden)
+            attn_output.index_copy_(0, active_ffn_indices, cls_output)
+            return attn_output
         intermediate_output = self.intermediate(attn_output)
         output = self.output(intermediate_output, attn_output)
 
@@ -380,7 +409,16 @@ class BertModel(nn.Module):
             forward_batch=forward_batch,
         )
 
-        hidden_states = self.encoder(hidden_states, forward_batch=forward_batch)
+        cls_only_last_ffn = (
+            not self.use_bert_pooler
+            and self.pooler.pooling_type == PoolingType.CLS
+            and forward_batch.forward_mode.is_extend()
+        )
+        hidden_states = self.encoder(
+            hidden_states,
+            forward_batch=forward_batch,
+            cls_only_last_ffn=cls_only_last_ffn,
+        )
 
         if not self.use_bert_pooler:
             hidden_states = self.pooler(hidden_states, forward_batch)
