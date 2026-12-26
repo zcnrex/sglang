@@ -309,7 +309,16 @@ class MegaMoeTunedForward:
             context.lookup(profile_key) if self.bootstrap.rank == 0 else None
         )
         if not _valid_knobs(knobs):
-            profile_inputs = make_inputs()
+            err: Exception | None = None
+            profile_inputs = None
+            try:
+                profile_inputs = make_inputs()
+            except Exception as exc:
+                err = exc
+            if not self._all_ranks_ok(err is None):
+                raise err or RuntimeError(
+                    "MegaMoE profile input allocation failed on another EP rank"
+                )
             knobs = self._tune(profile_inputs, capacity)
             del profile_inputs
             if self.bootstrap.rank == 0:
@@ -329,9 +338,14 @@ class MegaMoeTunedForward:
 
         if not dist.is_initialized():
             return local_ok
-        states = [None] * self.bootstrap.world_size
-        dist.all_gather_object(states, local_ok, group=self.bootstrap.process_group)
-        return all(states)
+        from sglang.srt.runtime_context import get_parallel
+
+        # Use the CPU EP group so status exchange requires zero CUDA allocation
+        # even when a rank just hit GPU OOM in _profile_inputs().
+        cpu_group = get_parallel().moe_ep_group.cpu_group
+        flag = torch.tensor([1 if local_ok else 0], dtype=torch.int32)
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=cpu_group)
+        return bool(flag.item() == 1)
 
     def _prepare_profiles(self, mega, tensors, capacities: list[int]) -> None:
         num_experts = self.fleet_params.num_experts
