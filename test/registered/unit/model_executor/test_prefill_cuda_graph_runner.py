@@ -253,6 +253,7 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         runner.max_bs = 4
         runner._prefill_static_buffers = None
         runner.buffer_registry = registry
+        runner.buffers = SimpleNamespace(aux_hidden_states=None)
         runner.require_mlp_tp_gather = False
         runner.require_attn_tp_gather = False
         runner._capture_lora = False

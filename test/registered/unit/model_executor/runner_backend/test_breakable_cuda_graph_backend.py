@@ -40,6 +40,7 @@ def _make_backend():
         device_module=SimpleNamespace(synchronize=mock.Mock()),
         cuda_graph_output_capacity_rows=lambda output: None,
         cuda_graph_output_rows=lambda output: None,
+        cuda_graph_preallocated_output_buffer=lambda output: None,
     )
     parallel = SimpleNamespace(tp_group=SimpleNamespace(barrier=mock.Mock()))
     precarve = SimpleNamespace(measure=contextlib.nullcontext, mint=mock.Mock())

@@ -39,6 +39,7 @@ class TestMLUGraphBackend(CustomTestCase):
             _profiler=None,
             cuda_graph_output_capacity_rows=lambda output: None,
             cuda_graph_output_rows=lambda output: None,
+            cuda_graph_preallocated_output_buffer=lambda output: None,
         )
 
     def _capture(self, backend_cls, forward):

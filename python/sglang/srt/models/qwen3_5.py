@@ -2104,13 +2104,7 @@ class Qwen3_5ForCausalLM(nn.Module):
                 pp_proxy_tensors, forward_batch
             )
 
-        num_captures = getattr(self, "_num_local_layers_to_capture", None)
-        if num_captures is None:
-            num_captures = sum(
-                1
-                for layer_idx in range(self.start_layer, self.end_layer)
-                if getattr(self.layers[layer_idx], "_is_layer_to_capture", False)
-            )
+        num_captures = self._num_local_layers_to_capture
         aux_hidden_states = (
             AuxHiddenStatePacker.for_batch(forward_batch, num_captures)
             if num_captures > 0

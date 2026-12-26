@@ -85,6 +85,7 @@ def stub_model(cls, **attrs):
         pp_group=SimpleNamespace(is_first_rank=True, is_last_rank=True),
         layers=layers,
         layers_to_capture=[],
+        _num_local_layers_to_capture=0,
         hidden_size=HIDDEN,
         norm=SumNorm(),
     )
