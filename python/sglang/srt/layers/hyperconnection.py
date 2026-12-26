@@ -555,8 +555,15 @@ class GatedResidual(nn.Module):
                 self._sm100_w_up_interleaved is not None
                 and pad_lowrank(w_up.shape[1]) == w_up.shape[1]
             ):
-                self._mix_up_weight_padded = self._sm100_w_up_interleaved
-                self._mix_up_weight_padded_key = weight_cache_key(w_up, w_up)
+                if self._mix_up_weight_padded is None:
+                    self._mix_up_weight_padded = self._sm100_w_up_interleaved
+                    self._mix_up_weight_padded_key = weight_cache_key(w_up, w_up)
+                elif self._mix_up_weight_padded is self._sm100_w_up_interleaved:
+                    self._mix_up_weight_padded_key = weight_cache_key(w_up, w_up)
+                else:
+                    # Keep independently allocated split-K buffers valid for
+                    # captured CUDA graphs by refreshing them in place.
+                    self._get_mix_up_weight_padded(force_refresh=True)
             elif (
                 w_up.is_cuda
                 and w_up.dtype in (torch.bfloat16, torch.float16)

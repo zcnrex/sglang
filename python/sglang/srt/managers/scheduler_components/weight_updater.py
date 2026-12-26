@@ -367,18 +367,41 @@ class SchedulerWeightUpdaterManager:
                 recv_req.serialized_named_tensors
             )
             runners = self._select_runners(recv_req.selector)
-            if recv_req.load_format == "direct":
+            load_format = recv_req.load_format
+            # Decide participation uniformly across ranks (including PP stages
+            # with no selected runners) so control_request_all_gather_object
+            # cannot hang if only active ranks have packed HC weights.
+            target_loaders = (
+                self.tp_worker.model_runner.weight_updater.custom_weight_loaders
+            )
+            check_direct = load_format == "direct" or (
+                load_format is not None and load_format in target_loaders
+            )
+            if check_direct:
                 from sglang.srt.model_executor.model_runner_components.weight_updater import (
                     _direct_weight_update_error,
+                    _is_direct_weight_loader,
                 )
 
+                direct_error: Optional[str] = None
                 for _, runner in runners:
-                    if error := _direct_weight_update_error(
-                        runner.weight_updater.get_model()
+                    if _is_direct_weight_loader(
+                        load_format, runner.weight_updater.custom_weight_loaders
                     ):
-                        return UpdateWeightsFromTensorReqOutput(
-                            success=False, message=error
-                        )
+                        if err := _direct_weight_update_error(
+                            runner.weight_updater.get_model()
+                        ):
+                            direct_error = err
+                            break
+                errors = [
+                    e
+                    for e in control_request_all_gather_object(direct_error)
+                    if e is not None
+                ]
+                if errors:
+                    return UpdateWeightsFromTensorReqOutput(
+                        success=False, message=errors[0]
+                    )
             if error := self._derived_copy_write_error(
                 runners, named_tensors, recv_req.load_format, recv_req.selector
             ):
