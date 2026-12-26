@@ -73,6 +73,11 @@ class _WorkspaceNamespace(enum.IntEnum):
     SP_PREFILL = 2
 
 
+# Above this token count per EP rank, the round-trip BF16/FP16 <-> FP32 cast
+# outweighs FlashInfer's zero-fence sentinel speedup on 4xB300 NVLink.
+_SENTINEL_CAST_MAX_TOKENS = 128
+
+
 def _max_tokens_per_scattered_source(
     dp_global_num_tokens: list[int], attn_tp_size: int
 ) -> int:
@@ -387,6 +392,7 @@ class FlashinferDispatcher(BaseDispatcher):
         # FlashInfer NVLinkOneSidedAlltoAll's expert-ID ABI is int32. This
         # dispatcher is only selected for moe_a2a_backend="flashinfer_nvlink_one_sided".
         topk_ids = topk_output.topk_ids.to(torch.int32)
+        orig_weights_dtype = topk_output.topk_weights.dtype
         topk_weights = topk_output.topk_weights
 
         if dispatch_type == FlashinferA2ADispatchType.NVFP4:
@@ -488,6 +494,17 @@ class FlashinferDispatcher(BaseDispatcher):
         # so any rank below max leaves padding slots; FlashInfer sanitizes their
         # expert ids to MoEEpCommParams.invalid_expert_id so that downstream MoE
         # compute skips them.
+        # FlashInfer's zero-fence sentinel fast path requires 4-byte
+        # topk_weights and BF16 unquantized payloads; cast small/decode batches
+        # to FP32 and restore orig_weights_dtype on return.
+        if (
+            orig_weights_dtype in (torch.bfloat16, torch.float16)
+            and x.dtype == torch.bfloat16
+            and x_sf is None
+            and 0 < runtime_max_tokens_per_rank <= _SENTINEL_CAST_MAX_TOKENS
+        ):
+            topk_weights = topk_weights.to(torch.float32)
+
         self._start_a2a(sp_prefill=is_sp_prefill)
         try:
             received = self.active_moe_a2a.dispatch(
@@ -511,11 +528,14 @@ class FlashinferDispatcher(BaseDispatcher):
             moe_output = None
             if self.payload_in_workspace:
                 moe_output = self.active_moe_a2a.get_combine_input_buffer(output_dtype)
+            recv_weights = received.topk_weights
+            if recv_weights is not None and recv_weights.dtype != orig_weights_dtype:
+                recv_weights = recv_weights.to(orig_weights_dtype)
             return FlashinferDispatchOutput(
                 x,
                 x_sf,
                 StandardTopKOutput(
-                    received.topk_weights, received.topk_ids, topk_output.router_logits
+                    recv_weights, received.topk_ids, topk_output.router_logits
                 ),
                 moe_output,
                 output_dtype,
