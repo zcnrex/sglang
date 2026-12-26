@@ -132,3 +132,196 @@ def murmur_hash32(seed, positions, col_indices):
         seed, positions, col_indices, hashed, n, m, BLOCK_SIZE=BLOCK_SIZE
     )
     return hashed
+
+
+@triton.jit
+def _gumbel_f64_from_seed_pos_col(
+    seed: tl.uint64, pos: tl.uint32, col: tl.uint32
+) -> tl.float64:
+    """Bit-identical FP64 Gumbel noise matching sampler.multinomial_with_seed."""
+    h: tl.uint32 = 0
+    h = murmur3_mix(h, (seed & 0xFFFFFFFF).to(tl.uint32))
+    h = murmur3_mix(h, ((seed >> 32) & 0xFFFFFFFF).to(tl.uint32))
+    h = murmur3_mix(h, pos)
+    h = murmur3_mix(h, col)
+    h ^= 16
+    h = fmix32(h)
+    x = h.to(tl.float64) / 4294967295.0
+    log_x = tl.extra.cuda.libdevice.log(x)
+    log_x = tl.maximum(log_x, -1.7976931348623157e308)
+    log_x = tl.minimum(log_x, -(2.0**-32))
+    return -tl.extra.cuda.libdevice.log(-log_x)
+
+
+@triton.jit
+def _seeded_topp_cand_gumbel_kernel(
+    top_vals_ptr,
+    top_idx_ptr,
+    top_ps_ptr,
+    seeds_ptr,
+    positions_ptr,
+    out_ptr,
+    fallback_ptr,
+    top_stride,
+    K_CAND: tl.constexpr,
+):
+    """Evaluate top-1025 candidate set for seeded pure top-p sampling.
+
+    Writes the sampled token id when the surviving nucleus fits strictly inside
+    K_CAND with no ties and no FP32 cumsum boundary ambiguity; otherwise sets
+    fallback_ptr[row] = 1 so the caller runs exact full-sort sampling for it.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, K_CAND)
+    base = row * top_stride
+    vals = tl.load(top_vals_ptr + base + col).to(tl.float32)
+    next_vals = tl.load(top_vals_ptr + base + col + 1).to(tl.float32)
+    top_p = tl.load(top_ps_ptr + row).to(tl.float32)
+
+    csum = tl.cumsum(vals, axis=0)
+    prefix = csum - vals
+    alive = prefix <= top_p
+    total_cand = tl.sum(tl.where(col == (K_CAND - 1), csum, 0.0), axis=0)
+    mass_ok = total_cand > (top_p + 1e-6)
+    no_tie = tl.sum((alive & (vals <= next_vals)).to(tl.int32), axis=0) == 0
+    bnd_ok = (
+        tl.sum(((vals > 0.0) & (tl.abs(prefix - top_p) <= 1e-6)).to(tl.int32), axis=0)
+        == 0
+    )
+    ok = mass_ok & no_tie & bnd_ok
+    tl.store(fallback_ptr + row, tl.where(ok, 0, 1).to(tl.uint8))
+
+    seed = tl.load(seeds_ptr + row).to(tl.uint64)
+    pos = tl.load(positions_ptr + row).to(tl.uint32)
+    gumbel = _gumbel_f64_from_seed_pos_col(seed, pos, col.to(tl.uint32))
+    lp = tl.extra.cuda.libdevice.log(vals.to(tl.float64))
+    score = tl.where(alive, gumbel + lp, -float("inf"))
+    best_rank = tl.argmax(score, axis=0)
+    token_id = tl.load(top_idx_ptr + base + best_rank).to(tl.int32)
+    tl.store(out_ptr + row, tl.where(ok, token_id, -1))
+
+
+@triton.jit
+def _seeded_multinomial_f64_kernel(
+    probs_ptr,
+    seeds_ptr,
+    positions_ptr,
+    partial_score_ptr,
+    partial_idx_ptr,
+    row_stride,
+    num_cols,
+    num_splits,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Fused 2D-split FP64 Gumbel-max matching multinomial_with_seed(log(probs))."""
+    row = tl.program_id(0).to(tl.int64)
+    split = tl.program_id(1).to(tl.int64)
+    seed = tl.load(seeds_ptr + row).to(tl.uint64)
+    pos = tl.load(positions_ptr + row).to(tl.uint32)
+    base = row * row_stride
+
+    tiles_total = tl.cdiv(num_cols, BLOCK_SIZE)
+    tiles_per_split = tl.cdiv(tiles_total, num_splits)
+    t_start = split * tiles_per_split
+    t_end = tl.minimum(t_start + tiles_per_split, tiles_total)
+
+    best_score = tl.full((), -float("inf"), tl.float64)
+    best_col = tl.full((), 0, tl.int64)
+    offs = tl.arange(0, BLOCK_SIZE)
+    for tile in tl.range(t_start, t_end):
+        start = tile * BLOCK_SIZE
+        col = start + offs
+        mask = col < num_cols
+        p = tl.load(probs_ptr + base + col, mask=mask, other=0.0).to(tl.float64)
+        gumbel = _gumbel_f64_from_seed_pos_col(seed, pos, col.to(tl.uint32))
+        lp = tl.extra.cuda.libdevice.log(p)
+        score = tl.where(mask, gumbel + lp, -float("inf"))
+        tile_idx = tl.argmax(score, axis=0)
+        tile_score = tl.max(score, axis=0)
+        better = tile_score > best_score
+        best_score = tl.where(better, tile_score, best_score)
+        best_col = tl.where(better, start + tile_idx.to(tl.int64), best_col)
+    out_off = row * num_splits + split
+    tl.store(partial_score_ptr + out_off, best_score)
+    tl.store(partial_idx_ptr + out_off, best_col)
+
+
+def seeded_multinomial_f64(
+    probs: torch.Tensor, seeds: torch.Tensor, positions: torch.Tensor
+) -> torch.Tensor:
+    """Fused CUDA FP64 Gumbel-max over filtered non-negative probabilities."""
+    batch_size, num_cols = probs.shape
+    block_size = 1024
+    num_tiles = triton.cdiv(num_cols, block_size)
+    # Use enough splits to keep SMs busy for small fallback counts (1..4 rows).
+    num_splits = min(num_tiles, 32 if batch_size <= 8 else 16)
+    partial_score = torch.empty(
+        (batch_size, num_splits), dtype=torch.float64, device=probs.device
+    )
+    partial_idx = torch.empty(
+        (batch_size, num_splits), dtype=torch.int64, device=probs.device
+    )
+    _seeded_multinomial_f64_kernel[(batch_size, num_splits)](
+        probs,
+        seeds,
+        positions,
+        partial_score,
+        partial_idx,
+        probs.stride(0),
+        num_cols,
+        num_splits,
+        BLOCK_SIZE=block_size,
+        num_warps=4,
+    )
+    if num_splits == 1:
+        return partial_idx
+    best_split = torch.argmax(partial_score, dim=1, keepdim=True)
+    return torch.gather(partial_idx, dim=1, index=best_split)
+
+
+def seeded_top_p_sampling_cuda(
+    probs: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    min_ps: torch.Tensor,
+    seeds: torch.Tensor,
+    positions: torch.Tensor,
+    fallback_filter_fn,
+) -> torch.Tensor:
+    """Fast-path seeded pure top-p sampling via top-1025 sort + exact fallback."""
+    batch_size = probs.shape[0]
+    top_vals, top_idx = torch.topk(probs, k=1025, dim=-1, sorted=True)
+    out = torch.empty(batch_size, dtype=torch.int32, device=probs.device)
+    fallback = torch.empty(batch_size, dtype=torch.uint8, device=probs.device)
+    _seeded_topp_cand_gumbel_kernel[(batch_size,)](
+        top_vals,
+        top_idx,
+        top_ps,
+        seeds,
+        positions,
+        out,
+        fallback,
+        top_vals.stride(0),
+        K_CAND=1024,
+        num_warps=4,
+    )
+    fb_rows = fallback.nonzero(as_tuple=True)[0]
+    if fb_rows.numel() > 0:
+        probs_fb = probs.index_select(0, fb_rows)
+        probs_sort, probs_idx = probs_fb.sort(dim=-1, descending=True)
+        fallback_filter_fn(
+            probs_sort,
+            top_ks.index_select(0, fb_rows),
+            top_ps.index_select(0, fb_rows),
+            min_ps.index_select(0, fb_rows),
+            False,
+        )
+        sampled_index = seeded_multinomial_f64(
+            probs_sort,
+            seeds.index_select(0, fb_rows),
+            positions.index_select(0, fb_rows),
+        )
+        out[fb_rows] = (
+            torch.gather(probs_idx, dim=1, index=sampled_index).view(-1).to(torch.int32)
+        )
+    return out

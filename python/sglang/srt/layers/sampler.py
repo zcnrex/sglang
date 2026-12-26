@@ -9,7 +9,10 @@ from torch import nn
 from sglang._lazy_import import LazyImport
 from sglang.kernels.ops.sampling import argmax as sampler_argmax
 from sglang.kernels.ops.sampling import softmax as sampler_softmax
-from sglang.kernels.ops.sampling.murmur_hash import murmur_hash32
+from sglang.kernels.ops.sampling.murmur_hash import (
+    murmur_hash32,
+    seeded_top_p_sampling_cuda,
+)
 from sglang.srt.arg_groups.choices import BUILT_IN_SAMPLING_BACKENDS
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
@@ -514,6 +517,13 @@ class Sampler(nn.Module):
                     positions,
                     return_filtered_probs=return_sampling_mask,
                     max_top_k=sampling_info.facts.max_top_k,
+                    pure_top_p=(
+                        sampling_info.facts.need_top_p
+                        and not sampling_info.facts.need_top_k
+                        and not sampling_info.facts.need_min_p
+                        and not sampling_info.facts.watermark
+                        and not sampling_info.facts.grammar
+                    ),
                 )
                 if return_sampling_mask:
                     (
@@ -963,6 +973,7 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
     *,
     return_filtered_probs: bool = False,
     max_top_k: Optional[int] = None,
+    pure_top_p: bool = False,
 ):
     """
     A top-k, top-p and min-p sampling implementation with native pytorch operations.
@@ -974,6 +985,25 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
 
     max_top_k, when given, must be >= every value in top_ks.
     """
+    if (
+        pure_top_p
+        and sampling_seeds is not None
+        and not need_min_p_sampling
+        and not return_filtered_probs
+        and probs.is_cuda
+        and probs.dtype == torch.float32
+        and probs.ndim == 2
+        and probs.shape[-1] > 1025
+    ):
+        return seeded_top_p_sampling_cuda(
+            probs,
+            top_ks,
+            top_ps,
+            min_ps,
+            sampling_seeds,
+            positions,
+            top_k_top_p_min_p_filter_sorted_probs_torch,
+        )
     # The top-k mask below zeroes every column at rank >= top_k, so the max_top_k
     # leading columns carry all the mass that survives and sorting only those is
     # exact. The seeded path keeps the full sort because the order of tied
