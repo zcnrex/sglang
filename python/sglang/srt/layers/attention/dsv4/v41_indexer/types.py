@@ -110,10 +110,25 @@ class PrefillInputs(msgspec.Struct, frozen=True, kw_only=True):
     # Rows in pool index order, ending at each request's newest position.
     rows_grouped: bool = False
 
-    def reset_outputs(self) -> None:
-        self.out_raw_indices.fill_(-1)
-        if self.out_page_indices is not None:
-            self.out_page_indices.fill_(-1)
+    def reset_outputs(
+        self, start_row: int = 0, *, written_cols: Optional[int] = None
+    ) -> None:
+        raw = self.out_raw_indices
+        if start_row < raw.shape[0]:
+            raw[start_row:].fill_(-1)
+        if written_cols is not None and written_cols < raw.shape[1] and start_row > 0:
+            raw[:start_row, written_cols:].fill_(-1)
+        pages = self.out_page_indices
+        if pages is not None:
+            if start_row < pages.shape[0]:
+                pages[start_row:].fill_(-1)
+            page_written = (
+                raw.shape[1]
+                if written_cols is None
+                else min(written_cols, raw.shape[1])
+            )
+            if page_written < pages.shape[1] and start_row > 0:
+                pages[:start_row, page_written:].fill_(-1)
 
 
 class DecodeInputs(msgspec.Struct, frozen=True, kw_only=True):

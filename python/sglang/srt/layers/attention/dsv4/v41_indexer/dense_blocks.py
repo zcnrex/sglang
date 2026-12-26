@@ -231,9 +231,9 @@ class DenseBlocksBackend:
     # ---------- DeepGEMM: flattened-K scores ----------
 
     def _deep_gemm_publish_prefill(self, inputs: PrefillInputs):
-        inputs.reset_outputs()
         data = get_deep_gemm_prefill_data(inputs)
         if data is None:
+            inputs.reset_outputs()
             return None
         selected, blocks = _publish_prefill_blocks(
             data=data,
@@ -247,6 +247,7 @@ class DenseBlocksBackend:
             fast_block_topk=self.use_sm90_deep_gemm_consume,
         )
         data.write_selection(selected, inputs)
+        inputs.reset_outputs(selected.shape[0], written_cols=selected.shape[1])
         return BlockIds(blocks=blocks, rows_per_request=data.rows_per_request)
 
     def _deep_gemm_consume_prefill(
@@ -254,9 +255,9 @@ class DenseBlocksBackend:
         inputs: PrefillInputs,
         published: Optional[BlockIds],
     ) -> None:
-        inputs.reset_outputs()
         data = get_deep_gemm_prefill_data(inputs)
         if data is None:
+            inputs.reset_outputs()
             return
         assert published is not None
         selected = _consume_prefill_blocks(
@@ -270,13 +271,14 @@ class DenseBlocksBackend:
             topk_op=self.selector.dense,
         )
         data.write_selection(selected, inputs)
+        inputs.reset_outputs(selected.shape[0], written_cols=selected.shape[1])
 
     def _sm90_consume_prefill(
         self, inputs: PrefillInputs, published: BlockIds, *, compact: bool
     ) -> None:
-        inputs.reset_outputs()
         data = get_deep_gemm_prefill_data(inputs)
         if data is None:
+            inputs.reset_outputs()
             return
         blocks = published.blocks[: data.num_rows]
         if compact:
@@ -309,6 +311,7 @@ class DenseBlocksBackend:
                     selector=self.selector,
                 )
             data.write_selection(selected, inputs)
+            inputs.reset_outputs(selected.shape[0], written_cols=selected.shape[1])
             return
 
         kv = self.token_to_kv_pool.get_low_ratio_index_k_fp4(
@@ -323,6 +326,7 @@ class DenseBlocksBackend:
                 selector=self.selector,
             )
             data.write_page_indices(inputs)
+            inputs.reset_outputs(data.num_rows)
             return
         selected = data.empty_selection(inputs.indexer.index_topk)
         for tile, logits in score_tiles(data, kv):
@@ -339,6 +343,7 @@ class DenseBlocksBackend:
                 selector=self.selector,
             )
         data.write_selection(selected, inputs)
+        inputs.reset_outputs(selected.shape[0], written_cols=selected.shape[1])
 
     # ---------- torch: per-request scores ----------
 

@@ -130,9 +130,9 @@ class SparseTableBackend:
         self._graph_tables: dict = {}
 
     def publish_prefill(self, inputs: PrefillInputs):
-        inputs.reset_outputs()
         data = get_deep_gemm_prefill_data(inputs)
         if data is None:
+            inputs.reset_outputs()
             return None
         index_page_size = self.token_to_kv_pool.get_index_k_page_size(
             inputs.compress_ratio
@@ -155,6 +155,7 @@ class SparseTableBackend:
             row_shard=inputs.row_shard,
         )
         data.write_page_indices(inputs)
+        inputs.reset_outputs(data.num_rows)
         return table
 
     def consume_prefill(
@@ -162,9 +163,9 @@ class SparseTableBackend:
         inputs: PrefillInputs,
         published: Optional[_SparsePrefillTable],
     ) -> None:
-        inputs.reset_outputs()
         data = get_deep_gemm_prefill_data(inputs)
         if data is None:
+            inputs.reset_outputs()
             return
         assert published is not None
         select_prefill_table(
@@ -181,6 +182,7 @@ class SparseTableBackend:
             selector=self.selector,
         )
         data.write_page_indices(inputs)
+        inputs.reset_outputs(data.num_rows)
 
     def consume_prefill_captured(
         self, inputs: CapturedPrefillInputs, published: Optional[_SparseTable]
