@@ -78,6 +78,12 @@ register_op(
     frozenset({spec.CapabilityRequirement.cuda(min_sm=(10, 7), max_sm=(10, 7))}),
 )
 
+register_op(
+    "communication.fused_parallel_qknorm_rope",
+    KernelBackend.JIT,
+    spec.CUDA_ONLY,
+    module="all_reduce",
+)
 register_op("communication.engram_gather_peer", KernelBackend.TRITON)
 
 
