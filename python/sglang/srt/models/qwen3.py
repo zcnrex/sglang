@@ -333,8 +333,8 @@ class Qwen3Attention(nn.Module):
             and quant_config is None
             and attn_tp_size == 1
             and self.head_dim == 128
-            and current_arch().is_sm(9)
-            and attention_backends()[0] in ("fa3", "flashinfer")
+            and (current_arch().is_sm(9) or current_arch().is_sm(10))
+            and attention_backends()[0] in ("fa3", "flashinfer", "trtllm_mha")
             and get_spec().speculative_algorithm is None
             and self.rotary_emb.is_neox_style
             and self.rotary_emb.rotary_dim == self.head_dim
