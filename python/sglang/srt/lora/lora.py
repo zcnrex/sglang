@@ -305,13 +305,40 @@ class LoRAAdapter(nn.Module):
         if len(target_module) == 0:
             return
 
+        cfg = self.base_hf_config
+        if hasattr(cfg, "get_text_config"):
+            cfg = cfg.get_text_config()
+        model_type = str(getattr(cfg, "model_type", "")).lower()
+        root_model_type = str(getattr(self.base_hf_config, "model_type", "")).lower()
+        is_gemma3n = "gemma3n" in model_type or "gemma3n" in root_model_type
+        num_kv_shared = getattr(cfg, "num_kv_shared_layers", 0) or 0
+        first_kv_shared_layer_idx = (
+            cfg.num_hidden_layers - num_kv_shared
+            if is_gemma3n and num_kv_shared > 0
+            else None
+        )
+
         for weight_name in weight_names:
+            layer_id = get_layer_id(weight_name)
+            is_shared_kv_layer = (
+                first_kv_shared_layer_idx is not None
+                and layer_id is not None
+                and layer_id >= first_kv_shared_layer_idx
+            )
+            if is_shared_kv_layer and (
+                "k_proj" in weight_name or "v_proj" in weight_name
+            ):
+                weights.pop(weight_name, None)
+                continue
             # We assume every lora adaptor should contain lora modules for q_proj
             if "q_proj" in weight_name:
                 q_name = weight_name
                 k_name = weight_name.replace("q_proj", "k_proj")
                 v_name = weight_name.replace("q_proj", "v_proj")
                 qkv_name = weight_name.replace("q_proj", "qkv_proj")
+                # Shared-KV layers keep a standalone Q-only projection.
+                if is_shared_kv_layer or v_name not in weights:
+                    continue
 
                 # If k_proj doesn't have lora, initialize it to zero
                 k_proj_weight = (

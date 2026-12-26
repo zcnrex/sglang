@@ -325,23 +325,6 @@ class Gemma3nAttention(nn.Module):
         # self.scaling = config.query_rescale_scalar / config.query_pre_attn_scalar
         self.scaling = 1.0
 
-        self.qkv_proj = QKVParallelLinear(
-            hidden_size,
-            self.head_dim,
-            self.total_num_heads,
-            self.total_num_kv_heads,
-            bias=config.attention_bias,
-            quant_config=quant_config,
-            prefix=add_prefix("qkv_proj", prefix),
-        )
-        self.o_proj = RowParallelLinear(
-            self.total_num_heads * self.head_dim,
-            hidden_size,
-            bias=config.attention_bias,
-            quant_config=quant_config,
-            prefix=add_prefix("o_proj", prefix),
-        )
-
         # Determine if layer uses sliding window based on pattern
         self.is_sliding = config.layer_types[layer_id] == "sliding_attention"
 
@@ -358,6 +341,34 @@ class Gemma3nAttention(nn.Module):
             self.kv_shared_layer_index = first_kv_shared_layer_idx - 2
         else:
             self.kv_shared_layer_index = first_kv_shared_layer_idx - 1
+
+        if self.is_kv_shared_layer:
+            self.q_proj = ColumnParallelLinear(
+                hidden_size,
+                self.total_num_heads * self.head_dim,
+                bias=config.attention_bias,
+                quant_config=quant_config,
+                prefix=add_prefix("q_proj", prefix),
+            )
+            self.qkv_proj = None
+        else:
+            self.qkv_proj = QKVParallelLinear(
+                hidden_size,
+                self.head_dim,
+                self.total_num_heads,
+                self.total_num_kv_heads,
+                bias=config.attention_bias,
+                quant_config=quant_config,
+                prefix=add_prefix("qkv_proj", prefix),
+            )
+            self.q_proj = None
+        self.o_proj = RowParallelLinear(
+            self.total_num_heads * self.head_dim,
+            hidden_size,
+            bias=config.attention_bias,
+            quant_config=quant_config,
+            prefix=add_prefix("o_proj", prefix),
+        )
 
         if self.is_sliding:
             self.rotary_emb = get_rope(
@@ -397,20 +408,24 @@ class Gemma3nAttention(nn.Module):
             prefix=add_prefix("attn", prefix),
         )
 
-        # Gemma3n adds normalization for q, k, v
+        # Gemma3n adds normalization for q, k, v; shared-KV layers only project Q.
         self.q_norm = Gemma3nRMSNorm(
             dim=config.head_dim,
             eps=config.rms_norm_eps,
         )
-        self.k_norm = Gemma3nRMSNorm(
-            dim=config.head_dim,
-            eps=config.rms_norm_eps,
-        )
-        self.v_norm = Gemma3nRMSNorm(
-            dim=config.head_dim,
-            eps=config.rms_norm_eps,
-            with_scale=False,
-        )
+        if self.is_kv_shared_layer:
+            self.k_norm = None
+            self.v_norm = None
+        else:
+            self.k_norm = Gemma3nRMSNorm(
+                dim=config.head_dim,
+                eps=config.rms_norm_eps,
+            )
+            self.v_norm = Gemma3nRMSNorm(
+                dim=config.head_dim,
+                eps=config.rms_norm_eps,
+                with_scale=False,
+            )
 
     def forward(
         self,
@@ -419,26 +434,19 @@ class Gemma3nAttention(nn.Module):
         forward_batch: ForwardBatch,
         **kwargs,
     ) -> torch.Tensor:
-
-        qkv, _ = self.qkv_proj(hidden_states)
-        # TODO: for first 20 layers, we use QKVParallelLinear
-        #       for others, we only calc Q.
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-
-        # Apply normalization to q, k, v
-        q = q.unflatten(-1, (self.num_heads, self.head_dim))
-        q = self.q_norm(q)
-
-        # Check if we should use shared KV cache
-        if self.is_kv_shared_layer and self.kv_shared_layer_index is not None:
-            # For KV shared layers, we skip K/V computation and normalization
-            # The RadixAttention will handle retrieving shared KV from cache
+        if self.is_kv_shared_layer:
+            q, _ = self.q_proj(hidden_states)
+            q = q.unflatten(-1, (self.num_heads, self.head_dim))
+            q = self.q_norm(q)
             k = None
             v = None
         else:
+            qkv, _ = self.qkv_proj(hidden_states)
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            q = q.unflatten(-1, (self.num_heads, self.head_dim))
+            q = self.q_norm(q)
             k = k.unflatten(-1, (self.num_kv_heads, self.head_dim))
             k = self.k_norm(k)
-
             v = v.unflatten(-1, (self.num_kv_heads, self.head_dim))
             v = self.v_norm(v)
 
@@ -869,6 +877,7 @@ class Gemma3nForCausalLM(PreTrainedModel):
     # LoRA specific attributes
     supported_lora_modules = [
         ".qkv_proj",
+        ".q_proj",
         ".o_proj",
         ".gate_up_proj",
         ".down_proj",
@@ -947,19 +956,39 @@ class Gemma3nForCausalLM(PreTrainedModel):
 
         for name, loaded_weight in weights:
             name = name.replace("model.language_model.", "model.")
+            # Shared-KV layers expose a Q-only ColumnParallelLinear (q_proj) and
+            # drop K/V projections and norms.
+            if ".q_proj." in name and name in params_dict:
+                param = params_dict[name]
+                weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                weight_loader(param, loaded_weight)
+                loaded_params.add(name)
+                continue
+            if ".qkv_proj." in name and name not in params_dict:
+                q_name = name.replace(".qkv_proj.", ".q_proj.")
+                if q_name in params_dict:
+                    q_size = self.config.num_attention_heads * self.config.head_dim
+                    param = params_dict[q_name]
+                    weight_loader = getattr(
+                        param, "weight_loader", default_weight_loader
+                    )
+                    weight_loader(param, loaded_weight[:q_size])
+                    loaded_params.add(q_name)
+                    continue
             for param_name, shard_name, shard_id in stacked_params_mapping:
                 if shard_name not in name:
                     continue
-                name = name.replace(shard_name, param_name)
-                # Skip loading extra bias for GPTQ models
-                if name.endswith(".bias") and name not in params_dict:
-                    continue
-                if name not in params_dict:
-                    # Skip loading weights that are not in the model
-                    continue
+                mapped_name = name.replace(shard_name, param_name)
+                if mapped_name.endswith(".bias") and mapped_name not in params_dict:
+                    break
+                if mapped_name not in params_dict:
+                    # Skip K/V weights on shared-KV layers and other absent params.
+                    break
+                name = mapped_name
                 param = params_dict[name]
                 weight_loader = param.weight_loader
                 weight_loader(param, loaded_weight, shard_id)
+                loaded_params.add(name)
                 break
             else:
                 # lm_head is not used in vllm as it is tied with embed_token
@@ -979,7 +1008,7 @@ class Gemma3nForCausalLM(PreTrainedModel):
                 param = params_dict[name]
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
-            loaded_params.add(name)
+                loaded_params.add(name)
         return loaded_params
 
 

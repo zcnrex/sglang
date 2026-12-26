@@ -3402,7 +3402,10 @@ class BitsAndBytesModelLoader(BaseModelLoader):
                     and "visual" in quant_param_name
                 ):
                     break
-                if shard_name in quant_param_name:
+                if (
+                    shard_name in quant_param_name
+                    and quant_param_name not in param_dict
+                ):
                     shard_index = index
                     quant_param_name = quant_param_name.replace(shard_name, weight_name)
                     break
