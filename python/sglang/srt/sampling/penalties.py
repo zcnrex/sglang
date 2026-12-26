@@ -416,11 +416,11 @@ class PenaltyRows:
 
     def apply(self, logits: torch.Tensor) -> None:
         if (
-            self._logit_penalties is None
-            and _is_cuda
+            _is_cuda
             and logits.is_cuda
             and logits.ndim == 2
             and logits.stride(1) == 1
+            and self._logit_penalties is None
         ):
             tables = self.pool.live_tables()
             if tables is None:

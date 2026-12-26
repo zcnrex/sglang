@@ -92,6 +92,31 @@ def _apply_fused_penalties_kernel(
     tl.store(logits_ptrs, x.to(x_orig.dtype), mask=mask)
 
 
+def _validate_rows_and_logits(
+    logits: torch.Tensor,
+    rows: torch.Tensor,
+    penalty_indices: torch.Tensor,
+) -> int:
+    if not logits.is_cuda or logits.ndim != 2 or logits.stride(1) != 1:
+        raise ValueError(
+            "logits must be a 2D CUDA tensor with contiguous last dim, "
+            f"got shape={tuple(logits.shape)} stride={logits.stride()}"
+        )
+    if (
+        rows.ndim != 1
+        or rows.stride(0) != 1
+        or penalty_indices.ndim != 1
+        or penalty_indices.stride(0) != 1
+    ):
+        raise ValueError("rows and penalty_indices must be contiguous 1D tensors")
+    num_penalized = rows.numel()
+    if num_penalized != penalty_indices.numel():
+        raise ValueError(
+            f"rows ({num_penalized}) and penalty_indices ({penalty_indices.numel()}) must have equal length"
+        )
+    return num_penalized
+
+
 def apply_min_new_tokens_penalty(
     logits: torch.Tensor,
     rows: torch.Tensor,
@@ -101,7 +126,15 @@ def apply_min_new_tokens_penalty(
     stop_token_ids: torch.Tensor,
 ) -> None:
     """Scatter -inf into valid stop tokens for penalized rows with len < min_new_tokens."""
-    num_penalized = rows.numel()
+    num_penalized = _validate_rows_and_logits(logits, rows, penalty_indices)
+    if lens.ndim != 1 or lens.stride(0) != 1:
+        raise ValueError("lens must be a contiguous 1D tensor")
+    if min_new_tokens.ndim != 1 or min_new_tokens.stride(0) != 1:
+        raise ValueError("min_new_tokens must be a contiguous 1D tensor")
+    if stop_token_ids.ndim != 2 or stop_token_ids.stride(1) != 1:
+        raise ValueError("stop_token_ids must be a 2D tensor with contiguous last dim")
+    if not (lens.shape[0] == min_new_tokens.shape[0] == stop_token_ids.shape[0]):
+        raise ValueError("lens, min_new_tokens, and stop_token_ids must share dim 0")
     if num_penalized == 0:
         return
     vocab_size = logits.shape[1]
@@ -138,7 +171,24 @@ def apply_fused_penalties(
     stop_token_ids: Optional[torch.Tensor],
 ) -> None:
     """Apply frequency, presence, repetition, and min_new_tokens penalties in place."""
-    num_penalized = rows.numel()
+    num_penalized = _validate_rows_and_logits(logits, rows, penalty_indices)
+    if counts.ndim != 2 or counts.stride(1) != 1:
+        raise ValueError("counts must be a 2D tensor with contiguous last dim")
+    if counts.shape[1] != logits.shape[1]:
+        raise ValueError(
+            f"counts vocab dim ({counts.shape[1]}) must match logits vocab dim ({logits.shape[1]})"
+        )
+    for name, param in (
+        ("frequency", frequency),
+        ("presence", presence),
+        ("repetition", repetition),
+    ):
+        if param is not None and (
+            param.ndim != 1 or param.stride(0) != 1 or param.shape[0] != counts.shape[0]
+        ):
+            raise ValueError(
+                f"{name} must be a contiguous 1D tensor matching counts dim 0"
+            )
     if num_penalized == 0:
         return
     vocab_size = logits.shape[1]
