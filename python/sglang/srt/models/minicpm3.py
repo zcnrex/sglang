@@ -83,6 +83,27 @@ def input_to_float8(x, dtype=torch.float8_e4m3fn):
     return x_scl_sat.to(dtype).contiguous(), scale.float().reciprocal()
 
 
+def _should_fuse_qkv_a_proj(
+    quant_config: Optional[QuantizationConfig],
+    prefix: str,
+    q_lora_rank: int,
+    kv_total_dim: int,
+) -> bool:
+    if quant_config is None:
+        return True
+    block_size = getattr(quant_config, "weight_block_size", None)
+    if block_size:
+        block_h = block_size[0]
+        if q_lora_rank % block_h != 0 or kv_total_dim % block_h != 0:
+            return False
+    q_prefix = add_prefix("q_a_proj", prefix)
+    kv_prefix = add_prefix("kv_a_proj_with_mqa", prefix)
+    is_skipped = getattr(quant_config, "is_layer_skipped", None)
+    if callable(is_skipped) and is_skipped(q_prefix) != is_skipped(kv_prefix):
+        return False
+    return True
+
+
 class MiniCPM3AttentionMLA(nn.Module):
     def __init__(
         self,
@@ -118,10 +139,17 @@ class MiniCPM3AttentionMLA(nn.Module):
         self.rope_theta = rope_theta
         self.max_position_embeddings = max_position_embeddings
 
-        if self.q_lora_rank is not None:
+        kv_total_dim = self.kv_lora_rank + self.qk_rope_head_dim
+        self._fuse_qkv_a_proj = (
+            self.q_lora_rank is not None
+            and _should_fuse_qkv_a_proj(
+                quant_config, prefix, self.q_lora_rank, kv_total_dim
+            )
+        )
+        if self._fuse_qkv_a_proj:
             self.fused_qkv_a_proj_with_mqa = MergedColumnParallelLinear(
                 self.hidden_size,
-                [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
+                [self.q_lora_rank, kv_total_dim],
                 bias=False,
                 quant_config=quant_config,
                 parallel_group="replicated",
@@ -135,6 +163,29 @@ class MiniCPM3AttentionMLA(nn.Module):
                 quant_config=quant_config,
                 prefix=add_prefix("q_b_proj", prefix),
             )
+        elif self.q_lora_rank is not None:
+            self.q_a_proj = ReplicatedLinear(
+                self.hidden_size,
+                self.q_lora_rank,
+                bias=False,
+                quant_config=quant_config,
+                prefix=add_prefix("q_a_proj", prefix),
+            )
+            self.q_a_layernorm = RMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
+            self.q_b_proj = ColumnParallelLinear(
+                q_lora_rank,
+                self.num_heads * self.qk_head_dim,
+                bias=False,
+                quant_config=quant_config,
+                prefix=add_prefix("q_b_proj", prefix),
+            )
+            self.kv_a_proj_with_mqa = ReplicatedLinear(
+                self.hidden_size,
+                kv_total_dim,
+                bias=False,
+                quant_config=quant_config,
+                prefix=add_prefix("kv_a_proj_with_mqa", prefix),
+            )
         else:
             self.q_proj = ColumnParallelLinear(
                 self.hidden_size,
@@ -145,7 +196,7 @@ class MiniCPM3AttentionMLA(nn.Module):
             )
             self.kv_a_proj_with_mqa = ReplicatedLinear(
                 self.hidden_size,
-                self.kv_lora_rank + self.qk_rope_head_dim,
+                kv_total_dim,
                 bias=False,
                 quant_config=quant_config,
                 prefix=add_prefix("kv_a_proj_with_mqa", prefix),
@@ -199,7 +250,7 @@ class MiniCPM3AttentionMLA(nn.Module):
         q_input = hidden_states.new_empty(
             q_len, self.num_local_heads, self.kv_lora_rank + self.qk_rope_head_dim
         )
-        if self.q_lora_rank is not None:
+        if self._fuse_qkv_a_proj:
             qkv_a = self.fused_qkv_a_proj_with_mqa(hidden_states)[0]
             q, latent_cache = qkv_a.split(
                 [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
@@ -207,6 +258,11 @@ class MiniCPM3AttentionMLA(nn.Module):
             )
             q = self.q_a_layernorm(q.contiguous())
             q = self.q_b_proj(q)[0].view(-1, self.num_local_heads, self.qk_head_dim)
+        elif self.q_lora_rank is not None:
+            q = self.q_a_proj(hidden_states)[0]
+            q = self.q_a_layernorm(q)
+            q = self.q_b_proj(q)[0].view(-1, self.num_local_heads, self.qk_head_dim)
+            latent_cache = self.kv_a_proj_with_mqa(hidden_states)[0]
         else:
             q = self.q_proj(hidden_states)[0].view(
                 -1, self.num_local_heads, self.qk_head_dim
@@ -393,6 +449,11 @@ class MiniCPM3Model(nn.Module):
 
 
 class MiniCPM3ForCausalLM(nn.Module):
+    packed_modules_mapping = {
+        "gate_up_proj": ["gate_proj", "up_proj"],
+        "fused_qkv_a_proj_with_mqa": ["q_a_proj", "kv_a_proj_with_mqa"],
+    }
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -475,7 +536,14 @@ class MiniCPM3ForCausalLM(nn.Module):
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
                     continue
-                name = name.replace(weight_name, param_name)
+                mapped_name = name.replace(weight_name, param_name)
+                # Leave unfused q_a_proj / kv_a_proj_with_mqa on layers where fusion was skipped.
+                if (
+                    param_name == "fused_qkv_a_proj_with_mqa"
+                    and mapped_name not in params_dict
+                ):
+                    continue
+                name = mapped_name
                 # Skip loading extra bias for GPTQ models.
                 if name.endswith(".bias") and name not in params_dict:
                     continue

@@ -97,6 +97,7 @@ class Olmo2Attention(nn.Module):
             # the KV heads across multiple tensor parallel GPUs.
             assert self.tp_size % self.total_num_kv_heads == 0
         self.num_kv_heads = max(1, self.total_num_kv_heads // self.tp_size)
+        self.num_kv_head_replicas = max(1, self.tp_size // self.total_num_kv_heads)
 
         self.head_dim = self.hidden_size // self.total_num_heads
         self.q_size = self.num_heads * self.head_dim
@@ -185,11 +186,12 @@ class Olmo2Attention(nn.Module):
                 + self.q_norm.variance_epsilon
             )
             k_inv_rms = torch.rsqrt(
-                sq_sums[..., 1:2] / self.k_norm.weight.numel()
+                sq_sums[..., 1:2]
+                / (self.k_norm.weight.numel() * self.num_kv_head_replicas)
                 + self.k_norm.variance_epsilon
             )
             q_start = self.tp_rank * q.shape[-1]
-            k_start = self.tp_rank * k.shape[-1]
+            k_start = (self.tp_rank // self.num_kv_head_replicas) * k.shape[-1]
             q_weight = self.q_norm.weight[q_start : q_start + q.shape[-1]].float()
             k_weight = self.k_norm.weight[k_start : k_start + k.shape[-1]].float()
             return (

@@ -731,7 +731,12 @@ class LlamaForCausalLM(nn.Module):
                 continue
             if self.config.tie_word_embeddings and "lm_head.weight" in name:
                 continue
-            if name.startswith("lm_head.") and not self.pp_group.is_last_rank:
+            pp_group = vars(self).get("pp_group")
+            if (
+                name.startswith("lm_head.")
+                and pp_group is not None
+                and not pp_group.is_last_rank
+            ):
                 continue
             # Handle FP8 kv-scale remapping
             if "scale" in name:

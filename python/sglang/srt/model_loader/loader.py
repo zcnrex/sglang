@@ -853,7 +853,9 @@ class DefaultModelLoader(BaseModelLoader):
                     kept: List[str] = []
                     unindexed: List[str] = []
                     for path in files:
-                        shard_name = os.path.basename(path)
+                        shard_name = os.path.relpath(path, hf_folder).replace(
+                            os.sep, "/"
+                        )
                         if shard_name in shard_to_names:
                             if any(
                                 not source.is_unused_weight(name)
@@ -907,8 +909,7 @@ class DefaultModelLoader(BaseModelLoader):
                     source=source,
                     files=hf_weights_files,
                     hf_folder=hf_folder,
-                    index_file=source.safetensors_index_file
-                    or "model.safetensors.index.json",
+                    index_file=source.safetensors_index_file,
                 )
         else:
             hf_folder = resolved_source.hf_folder
