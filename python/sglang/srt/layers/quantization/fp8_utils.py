@@ -2610,6 +2610,10 @@ def mxfp8_group_quantize(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
 # prefill sizes (wo_b, Engram KV); the two backends are bitwise equal.
 _SM107_CUDNN_MXFP8_NK = ((5120, 8192), (25600, 6144))
 _SM107_CUDNN_MXFP8_MIN_M = 8192
+# On SM103 (GB300/B300), cuDNN matches CuTe-DSL bitwise (max_diff=0, cos=1.0)
+# and beats default CuTe-DSL's 128x128 tile fallback on MiniMax-M3.1 TP4 o_proj.
+_SM103_CUDNN_MXFP8_NK = ((6144, 2048),)
+_SM103_CUDNN_MXFP8_MIN_M = 40
 
 
 @lru_cache(maxsize=None)
@@ -2702,12 +2706,34 @@ def flashinfer_mxfp8_blockscaled_linear(
 
     batch_invariant = _mxfp8_linear_batch_invariant(output_dtype, backend, device_ok)
 
+    nk = (weight.shape[0], k)
     if (
         backend == "cute-dsl"
         and not batch_invariant
-        and input_2d.shape[0] >= _SM107_CUDNN_MXFP8_MIN_M
-        and (weight.shape[0], k) in _SM107_CUDNN_MXFP8_NK
-        and get_platform().device_sm == 107
+        and (
+            (
+                nk in _SM107_CUDNN_MXFP8_NK
+                and input_2d.shape[0] >= _SM107_CUDNN_MXFP8_MIN_M
+            )
+            or (
+                nk in _SM103_CUDNN_MXFP8_NK
+                and input_2d.shape[0] >= _SM103_CUDNN_MXFP8_MIN_M
+                and not get_fp8_gemm_runner_backend().is_flashinfer_cutedsl()
+            )
+        )
+        and (
+            (
+                (device_sm := get_platform().device_sm) == 107
+                and input_2d.shape[0] >= _SM107_CUDNN_MXFP8_MIN_M
+                and nk in _SM107_CUDNN_MXFP8_NK
+            )
+            or (
+                device_sm == 103
+                and input_2d.shape[0] >= _SM103_CUDNN_MXFP8_MIN_M
+                and nk in _SM103_CUDNN_MXFP8_NK
+                and not get_fp8_gemm_runner_backend().is_flashinfer_cutedsl()
+            )
+        )
         and _cudnn_mxfp8_reuses_graphs()
     ):
         backend = "cudnn"
