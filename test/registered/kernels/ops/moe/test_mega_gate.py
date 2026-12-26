@@ -223,6 +223,101 @@ class TestMegaGate(CustomTestCase):
                         )
                         self._assert_routes_close(actual, (ref_w, ref_phys))
 
+    def test_sm103_fast_mega_gate_opt_in_alignment_and_log1p(self):
+        from unittest import mock
+
+        from sglang.kernels.arch import current_arch
+        from sglang.kernels.ops.moe import mega_gate as mg
+        from sglang.srt.environ import envs
+
+        if not current_arch().is_sm(10, 3):
+            raise unittest.SkipTest("fast_mega_gate_sm103 requires SM103")
+
+        torch.manual_seed(7)
+        num_experts, top_k = 384, 6
+        weight = (
+            torch.randn((num_experts, 5120), device="cuda", dtype=torch.bfloat16)
+            * 0.001
+        )
+        bias_buf = (
+            torch.arange(num_experts + 1, device="cuda", dtype=torch.float32) * 0.1
+        )
+        bias_misaligned = bias_buf[1:]
+        assert bias_misaligned.is_contiguous() and bias_misaligned.data_ptr() % 16 != 0
+
+        real_jit = mg._jit_sm103_fast_mega_gate
+        jit_calls = 0
+
+        def _spy():
+            nonlocal jit_calls
+            jit_calls += 1
+            return real_jit()
+
+        with (
+            envs.SGLANG_OPT_SM103_FAST_MEGA_GATE.override(True),
+            mock.patch.object(mg, "_jit_sm103_fast_mega_gate", side_effect=_spy),
+        ):
+            for tokens in (1, 192, 193, 288, 512):
+                x = torch.randn((tokens, 5120), device="cuda", dtype=torch.bfloat16)
+                valid_mask = torch.ones(tokens, device="cuda", dtype=torch.bool)
+                before = jit_calls
+                actual = bf16_mega_gate(
+                    x,
+                    weight,
+                    top_k,
+                    routed_scaling_factor=1.5,
+                    ep_rank=0,
+                    bias=bias_misaligned,
+                    valid_token_mask=valid_mask,
+                )
+                self.assertEqual(jit_calls, before + 1)
+                expected = self._reference(
+                    x, weight, top_k, bias_misaligned, None, None, valid_mask, None
+                )
+                self._assert_routes_close(actual, expected)
+
+            # Out-of-range tokens=1025 must fall back to DeepGEMM.
+            x_big = torch.randn((1025, 5120), device="cuda", dtype=torch.bfloat16)
+            valid_big = torch.ones(1025, device="cuda", dtype=torch.bool)
+            before = jit_calls
+            actual_big = bf16_mega_gate(
+                x_big,
+                weight,
+                top_k,
+                routed_scaling_factor=1.5,
+                ep_rank=0,
+                bias=bias_misaligned,
+                valid_token_mask=valid_big,
+            )
+            self.assertEqual(jit_calls, before)
+            expected_big = self._reference(
+                x_big, weight, top_k, bias_misaligned, None, None, valid_big, None
+            )
+            self._assert_routes_close(actual_big, expected_big)
+
+            # Verify log1p preserves small positive weights for negative logits (~-20).
+            x_neg = torch.full((4, 5120), -1.0, device="cuda", dtype=torch.bfloat16)
+            w_neg = torch.full(
+                (num_experts, 5120), 20.0 / 5120.0, device="cuda", dtype=torch.bfloat16
+            )
+            valid_neg = torch.ones(4, device="cuda", dtype=torch.bool)
+            neg_w, _ = bf16_mega_gate(
+                x_neg,
+                w_neg,
+                top_k,
+                routed_scaling_factor=1.5,
+                ep_rank=0,
+                bias=torch.zeros(num_experts, device="cuda", dtype=torch.float32),
+                valid_token_mask=valid_neg,
+            )
+            self.assertTrue(torch.all(neg_w > 0.0).item())
+            torch.testing.assert_close(
+                neg_w.sum(dim=-1),
+                torch.full((4,), 1.5, device="cuda", dtype=torch.float32),
+                rtol=1e-3,
+                atol=1e-3,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

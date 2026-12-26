@@ -21,8 +21,8 @@ _LOW_M_MAX_TOKENS, _MAX_TOKENS, _HIDDEN_SIZE = 192, 1024, 5120
 _SUPPORTED_EXPERTS = (128, 384)
 _DEFAULT_WORKSPACE_ELEMS = 1024 * 6 * 384
 _SCORE_BARRIER_ELEMS = 32 * 16
-_LOGITS_CACHE: dict[int, torch.Tensor] = {}
-_BARRIER_CACHE: dict[int, torch.Tensor] = {}
+_LOGITS_CACHE: dict[tuple[int, int], torch.Tensor] = {}
+_BARRIER_CACHE: dict[tuple[int, int], torch.Tensor] = {}
 
 
 @cache_once
@@ -54,35 +54,42 @@ def _umma_splits(num_experts: int, num_tokens: int) -> int:
     return 16
 
 
+def _cache_key(device: torch.device) -> tuple[int, int]:
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream_id = torch.cuda.current_stream(dev_idx).cuda_stream
+    return (dev_idx, stream_id)
+
+
 def _get_logits_workspace(
     device: torch.device, num_tokens: int, num_experts: int, is_low_m: bool
 ) -> torch.Tensor:
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = _cache_key(device)
     need = (
         num_tokens * num_experts
         if is_low_m
         else num_tokens * _umma_splits(num_experts, num_tokens) * num_experts
     )
-    buf = _LOGITS_CACHE.get(dev_idx)
+    capturing = torch.cuda.is_current_stream_capturing()
+    buf = None if capturing else _LOGITS_CACHE.get(key)
     if buf is None or buf.numel() < need:
-        capturing = torch.cuda.is_current_stream_capturing()
         elems = need if capturing else max(need, _DEFAULT_WORKSPACE_ELEMS)
         new_buf = torch.empty((elems,), dtype=torch.float32, device=device)
         if capturing:
             return new_buf.view(num_tokens, num_experts) if is_low_m else new_buf
-        buf = _LOGITS_CACHE[dev_idx] = new_buf
+        buf = _LOGITS_CACHE[key] = new_buf
     view = buf[:need]
     return view.view(num_tokens, num_experts) if is_low_m else view
 
 
 def _get_score_barriers(device: torch.device) -> torch.Tensor:
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    buf = _BARRIER_CACHE.get(dev_idx)
+    key = _cache_key(device)
+    capturing = torch.cuda.is_current_stream_capturing()
+    buf = None if capturing else _BARRIER_CACHE.get(key)
     if buf is None:
         new_buf = torch.zeros((_SCORE_BARRIER_ELEMS,), dtype=torch.int64, device=device)
-        if torch.cuda.is_current_stream_capturing():
+        if capturing:
             return new_buf
-        buf = _BARRIER_CACHE[dev_idx] = new_buf
+        buf = _BARRIER_CACHE[key] = new_buf
     return buf
 
 
@@ -90,7 +97,8 @@ def _as_contig_fp32(t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
     if t is not None and (
         t.dtype != torch.float32 or not t.is_contiguous() or t.data_ptr() % 16 != 0
     ):
-        return t.float().contiguous()
+        # clone() forces a fresh aligned allocation even when t is already contiguous fp32.
+        return t.to(dtype=torch.float32, memory_format=torch.contiguous_format).clone()
     return t
 
 
@@ -111,21 +119,10 @@ def _ok(
     )
 
 
-def bf16_mega_gate(
+def _alloc_or_unpack_out(
     hidden_states: torch.Tensor,
-    weight: torch.Tensor,
     top_k: int,
-    *,
-    routed_scaling_factor: float,
-    ep_rank: int,
-    bias: Optional[torch.Tensor] = None,
-    image_bias: Optional[torch.Tensor] = None,
-    image_token_mask: Optional[torch.Tensor] = None,
-    valid_token_mask: Optional[torch.Tensor] = None,
-    hash_topk_ids: Optional[torch.Tensor] = None,
-    to_physical_map: Optional[torch.Tensor] = None,
-    logical_count: Optional[torch.Tensor] = None,
-    out: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+    out: Optional[tuple[torch.Tensor, torch.Tensor]],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if out is None:
         ids = torch.empty(
@@ -134,14 +131,30 @@ def bf16_mega_gate(
             device=hidden_states.device,
         )
         weights = torch.empty_like(ids, dtype=torch.float32)
-    else:
-        ids, weights = out
+        return ids, weights
+    return out
 
+
+def _can_use_sm103_fast_mega_gate(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    top_k: int,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    *,
+    ep_rank: int,
+    bias: Optional[torch.Tensor],
+    image_bias: Optional[torch.Tensor],
+    image_token_mask: Optional[torch.Tensor],
+    valid_token_mask: Optional[torch.Tensor],
+    hash_topk_ids: Optional[torch.Tensor],
+    to_physical_map: Optional[torch.Tensor],
+    logical_count: Optional[torch.Tensor],
+) -> bool:
     dev, pm = hidden_states.device, to_physical_map
     e = weight.shape[0] if weight.dim() == 2 else 0
-    if (
-        envs.SGLANG_OPT_SM103_FAST_MEGA_GATE.get()
-        and current_arch().is_sm(10, 3)
+    return (
+        current_arch().is_sm(10, 3)
         and hash_topk_ids is None
         and ep_rank >= 0
         and e in _SUPPORTED_EXPERTS
@@ -165,11 +178,32 @@ def bf16_mega_gate(
             for t in (bias, image_bias)
         )
         and _ok(pm, dev, (e, -1), (torch.int32, torch.int64))
-    ):
-        is_low_m = e == 384 and m <= _LOW_M_MAX_TOKENS
-        logits = _get_logits_workspace(dev, m, e, is_low_m)
-        score_barriers = None if is_low_m else _get_score_barriers(dev)
-        with device_guard(hidden_states):
+    )
+
+
+def _try_sm103_fast_mega_gate(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    *,
+    routed_scaling_factor: float,
+    ep_rank: int,
+    bias: Optional[torch.Tensor],
+    image_bias: Optional[torch.Tensor],
+    image_token_mask: Optional[torch.Tensor],
+    valid_token_mask: Optional[torch.Tensor],
+    to_physical_map: Optional[torch.Tensor],
+    logical_count: Optional[torch.Tensor],
+) -> bool:
+    dev = hidden_states.device
+    m = hidden_states.shape[0]
+    e = weight.shape[0]
+    is_low_m = e == 384 and m <= _LOW_M_MAX_TOKENS
+    logits = _get_logits_workspace(dev, m, e, is_low_m)
+    score_barriers = None if is_low_m else _get_score_barriers(dev)
+    with device_guard(hidden_states):
+        return bool(
             _jit_sm103_fast_mega_gate().run(
                 hidden_states,
                 weight,
@@ -179,15 +213,88 @@ def bf16_mega_gate(
                 _as_contig_fp32(image_bias),
                 image_token_mask,
                 valid_token_mask,
-                pm,
+                to_physical_map,
                 logical_count,
                 ids,
                 weights,
                 int(ep_rank),
                 float(routed_scaling_factor),
             )
-        return weights, ids
+        )
 
+
+def bf16_mega_gate_sm103_jit(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    top_k: int,
+    *,
+    routed_scaling_factor: float,
+    ep_rank: int,
+    bias: Optional[torch.Tensor] = None,
+    image_bias: Optional[torch.Tensor] = None,
+    image_token_mask: Optional[torch.Tensor] = None,
+    valid_token_mask: Optional[torch.Tensor] = None,
+    hash_topk_ids: Optional[torch.Tensor] = None,
+    to_physical_map: Optional[torch.Tensor] = None,
+    logical_count: Optional[torch.Tensor] = None,
+    out: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Explicit SM103a JIT backend for ``moe.bf16_mega_gate``."""
+    ids, weights = _alloc_or_unpack_out(hidden_states, top_k, out)
+    if not _can_use_sm103_fast_mega_gate(
+        hidden_states,
+        weight,
+        top_k,
+        ids,
+        weights,
+        ep_rank=ep_rank,
+        bias=bias,
+        image_bias=image_bias,
+        image_token_mask=image_token_mask,
+        valid_token_mask=valid_token_mask,
+        hash_topk_ids=hash_topk_ids,
+        to_physical_map=to_physical_map,
+        logical_count=logical_count,
+    ):
+        raise ValueError("Unsupported operands for bf16_mega_gate_sm103_jit")
+    if not _try_sm103_fast_mega_gate(
+        hidden_states,
+        weight,
+        ids,
+        weights,
+        routed_scaling_factor=routed_scaling_factor,
+        ep_rank=ep_rank,
+        bias=bias,
+        image_bias=image_bias,
+        image_token_mask=image_token_mask,
+        valid_token_mask=valid_token_mask,
+        to_physical_map=to_physical_map,
+        logical_count=logical_count,
+    ):
+        raise RuntimeError(
+            "Insufficient SM occupancy for bf16_mega_gate_sm103_jit cooperative launch"
+        )
+    return weights, ids
+
+
+def bf16_mega_gate_deepgemm(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    top_k: int,
+    *,
+    routed_scaling_factor: float,
+    ep_rank: int,
+    bias: Optional[torch.Tensor] = None,
+    image_bias: Optional[torch.Tensor] = None,
+    image_token_mask: Optional[torch.Tensor] = None,
+    valid_token_mask: Optional[torch.Tensor] = None,
+    hash_topk_ids: Optional[torch.Tensor] = None,
+    to_physical_map: Optional[torch.Tensor] = None,
+    logical_count: Optional[torch.Tensor] = None,
+    out: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Explicit DeepGEMM backend for ``moe.bf16_mega_gate``."""
+    ids, weights = _alloc_or_unpack_out(hidden_states, top_k, out)
     import deep_gemm
 
     deep_gemm.bf16_mega_gate(
@@ -214,3 +321,70 @@ def bf16_mega_gate(
         out=(ids, weights),
     )
     return weights, ids
+
+
+def bf16_mega_gate(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    top_k: int,
+    *,
+    routed_scaling_factor: float,
+    ep_rank: int,
+    bias: Optional[torch.Tensor] = None,
+    image_bias: Optional[torch.Tensor] = None,
+    image_token_mask: Optional[torch.Tensor] = None,
+    valid_token_mask: Optional[torch.Tensor] = None,
+    hash_topk_ids: Optional[torch.Tensor] = None,
+    to_physical_map: Optional[torch.Tensor] = None,
+    logical_count: Optional[torch.Tensor] = None,
+    out: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    ids, weights = _alloc_or_unpack_out(hidden_states, top_k, out)
+    if (
+        envs.SGLANG_OPT_SM103_FAST_MEGA_GATE.get()
+        and _can_use_sm103_fast_mega_gate(
+            hidden_states,
+            weight,
+            top_k,
+            ids,
+            weights,
+            ep_rank=ep_rank,
+            bias=bias,
+            image_bias=image_bias,
+            image_token_mask=image_token_mask,
+            valid_token_mask=valid_token_mask,
+            hash_topk_ids=hash_topk_ids,
+            to_physical_map=to_physical_map,
+            logical_count=logical_count,
+        )
+        and _try_sm103_fast_mega_gate(
+            hidden_states,
+            weight,
+            ids,
+            weights,
+            routed_scaling_factor=routed_scaling_factor,
+            ep_rank=ep_rank,
+            bias=bias,
+            image_bias=image_bias,
+            image_token_mask=image_token_mask,
+            valid_token_mask=valid_token_mask,
+            to_physical_map=to_physical_map,
+            logical_count=logical_count,
+        )
+    ):
+        return weights, ids
+    return bf16_mega_gate_deepgemm(
+        hidden_states,
+        weight,
+        top_k,
+        routed_scaling_factor=routed_scaling_factor,
+        ep_rank=ep_rank,
+        bias=bias,
+        image_bias=image_bias,
+        image_token_mask=image_token_mask,
+        valid_token_mask=valid_token_mask,
+        hash_topk_ids=hash_topk_ids,
+        to_physical_map=to_physical_map,
+        logical_count=logical_count,
+        out=(ids, weights),
+    )

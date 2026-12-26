@@ -89,8 +89,8 @@ SGL_DEVICE void red_release_gpu_add_u64(uint64_t* const ptr, uint64_t const val)
 }
 
 SGL_DEVICE float ds_sqrtsoftplus(float const x) {
-  float const sp = (x > 20.0f) ? x : __logf(1.0f + __expf(x));
-  return sqrtf(fmaxf(sp, 0.0f));
+  float const sp = (x > 20.0f) ? x : log1pf(expf(x));
+  return sqrtf(sp);
 }
 
 SGL_DEVICE uint32_t float_to_key(float const v) {
@@ -747,7 +747,7 @@ struct FastMegaGateSM103Kernel {
   }
 
   template <uint32_t kBlockM, uint32_t kStages, uint32_t kPreloadW, uint32_t kSplits, uint32_t kExperts>
-  static void launch_fused_umma(
+  static bool launch_fused_umma(
       DLDevice const device,
       bf16_t const* const x_ptr,
       bf16_t const* const w_ptr,
@@ -793,12 +793,24 @@ struct FastMegaGateSM103Kernel {
     uint32_t const grid_n = kExperts / 128u;
     uint32_t const grid_m = (static_cast<uint32_t>(num_tokens) + kBlockM - 1u) / kBlockM;
 
-    auto const launch = [&]<uint32_t kTopK, typename MapT>() {
+    auto const launch = [&]<uint32_t kTopK, typename MapT>() -> bool {
       constexpr auto fn =
           fast_mega_gate_fused_umma_kernel<kBlockM, kStages, kPreloadW, kSplits, kExperts, kTopK, MapT, kUsePDL>;
       host::runtime::set_max_dynamic_smem_per_device<fn>(device, kSmemBytes);
+      constexpr uint32_t kLogicalCtas = (kExperts / 128u) * kSplits;
+      int max_blocks_per_sm = 0;
+      if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fn, kFusedThreads, kSmemBytes) !=
+          cudaSuccess) {
+        return false;
+      }
+      int64_t const num_sms = static_cast<int64_t>(host::runtime::get_sm_count(device.device_id));
+      int64_t const total_blocks = static_cast<int64_t>(grid_n) * kSplits * grid_m;
+      if (max_blocks_per_sm <= 0 || total_blocks > static_cast<int64_t>(max_blocks_per_sm) * num_sms) {
+        return false;
+      }
       LaunchKernel(dim3(grid_n, kSplits, grid_m), dim3(kFusedThreads), device, kSmemBytes)
-          .config({.use_pdl = kUsePDL})(
+          .config({.use_pdl = kUsePDL})
+          .enable_cooperative(kLogicalCtas > 1u)(
               fn,
               map_w,
               map_x,
@@ -816,31 +828,31 @@ struct FastMegaGateSM103Kernel {
               map_stride,
               ep_rank,
               scale_factor);
+      return true;
     };
 
-    auto const dispatch_topk = [&]<uint32_t kTopK>() {
+    auto const dispatch_topk = [&]<uint32_t kTopK>() -> bool {
       if (map_i64) {
-        launch.template operator()<kTopK, int64_t>();
+        return launch.template operator()<kTopK, int64_t>();
       } else {
-        launch.template operator()<kTopK, int32_t>();
+        return launch.template operator()<kTopK, int32_t>();
       }
     };
     if constexpr (kExperts == kDraftNumExperts) {
       if (topk == 3) {
-        dispatch_topk.template operator()<3u>();
-        return;
+        return dispatch_topk.template operator()<3u>();
       }
     }
     if (topk == 6) {
-      dispatch_topk.template operator()<6u>();
+      return dispatch_topk.template operator()<6u>();
     } else {
       CHECK_HOST(topk == 8) << "fast_mega_gate_sm103 unsupported top_k=" << topk << " for experts=" << kExperts;
-      dispatch_topk.template operator()<8u>();
+      return dispatch_topk.template operator()<8u>();
     }
   }
 
  public:
-  static void
+  static bool
   run(tvm::ffi::TensorView const x,
       tvm::ffi::TensorView const w,
       tvm::ffi::TensorView const logits,
@@ -903,7 +915,7 @@ struct FastMegaGateSM103Kernel {
     auto const valid_mask_ptr = opt_bool_ptr(valid_mask, m_sym, dev_sym);
     auto const log_cnt_ptr = opt_1d_ptr<int32_t>(log_cnt, num_experts, dev_sym);
     if (num_tokens <= 0) {
-      return;
+      return true;
     }
 
     auto const x_ptr = static_cast<bf16_t const*>(x.data_ptr());
@@ -971,7 +983,7 @@ struct FastMegaGateSM103Kernel {
       } else {
         dispatch_topk.template operator()<8u>();
       }
-      return;
+      return true;
     }
 
     CHECK_HOST(num_tokens <= kHighMMaxTokens)
@@ -1007,7 +1019,7 @@ struct FastMegaGateSM103Kernel {
       // Goldilocks 168-196 KB SMEM schedules hide cold HBM latency while allowing Early-PDL co-residency with mhc_post.
       if (num_tokens <= 288) {
         check_ws(48u, 8u);
-        launch_fused_umma<48u, 8u, 4u, 8u, kNumExperts>(
+        return launch_fused_umma<48u, 8u, 4u, 8u, kNumExperts>(
             device,
             x_ptr,
             w_ptr,
@@ -1030,7 +1042,7 @@ struct FastMegaGateSM103Kernel {
             scale_factor);
       } else if (num_tokens <= 384) {
         check_ws(64u, 8u);
-        launch_fused_umma<64u, 7u, 4u, 8u, kNumExperts>(
+        return launch_fused_umma<64u, 7u, 4u, 8u, kNumExperts>(
             device,
             x_ptr,
             w_ptr,
@@ -1053,7 +1065,7 @@ struct FastMegaGateSM103Kernel {
             scale_factor);
       } else if (num_tokens <= 512) {
         check_ws(64u, 6u);
-        launch_fused_umma<64u, 7u, 4u, 6u, kNumExperts>(
+        return launch_fused_umma<64u, 7u, 4u, 6u, kNumExperts>(
             device,
             x_ptr,
             w_ptr,
@@ -1076,7 +1088,7 @@ struct FastMegaGateSM103Kernel {
             scale_factor);
       } else if (num_tokens <= 768) {
         check_ws(128u, 8u);
-        launch_fused_umma<128u, 6u, 4u, 8u, kNumExperts>(
+        return launch_fused_umma<128u, 6u, 4u, 8u, kNumExperts>(
             device,
             x_ptr,
             w_ptr,
@@ -1099,7 +1111,7 @@ struct FastMegaGateSM103Kernel {
             scale_factor);
       } else if (num_tokens <= 960) {
         check_ws(96u, 5u);
-        launch_fused_umma<96u, 7u, 6u, 5u, kNumExperts>(
+        return launch_fused_umma<96u, 7u, 6u, 5u, kNumExperts>(
             device,
             x_ptr,
             w_ptr,
@@ -1122,7 +1134,7 @@ struct FastMegaGateSM103Kernel {
             scale_factor);
       } else {
         check_ws(128u, 6u);
-        launch_fused_umma<128u, 6u, 4u, 6u, kNumExperts>(
+        return launch_fused_umma<128u, 6u, 4u, 6u, kNumExperts>(
             device,
             x_ptr,
             w_ptr,
@@ -1144,13 +1156,12 @@ struct FastMegaGateSM103Kernel {
             ep_rank,
             scale_factor);
       }
-      return;
     }
 
     // Draft (E=128) fused SM103a tcgen05 UMMA schedule.
     if (num_tokens <= 256) {
       check_ws(32u, 10u);
-      launch_fused_umma<32u, 8u, 4u, 10u, kDraftNumExperts>(
+      return launch_fused_umma<32u, 8u, 4u, 10u, kDraftNumExperts>(
           device,
           x_ptr,
           w_ptr,
@@ -1173,7 +1184,7 @@ struct FastMegaGateSM103Kernel {
           scale_factor);
     } else if (num_tokens <= 512) {
       check_ws(64u, 10u);
-      launch_fused_umma<64u, 7u, 4u, 10u, kDraftNumExperts>(
+      return launch_fused_umma<64u, 7u, 4u, 10u, kDraftNumExperts>(
           device,
           x_ptr,
           w_ptr,
@@ -1196,7 +1207,7 @@ struct FastMegaGateSM103Kernel {
           scale_factor);
     } else {
       check_ws(128u, 16u);
-      launch_fused_umma<128u, 6u, 4u, 16u, kDraftNumExperts>(
+      return launch_fused_umma<128u, 6u, 4u, 16u, kDraftNumExperts>(
           device,
           x_ptr,
           w_ptr,

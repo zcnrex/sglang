@@ -34,7 +34,16 @@ register_op(
     target="sglang.kernels.ops.moe.clover_coreset_triton:clover_block_coreset_triton",
 )
 register_op(
-    "moe.bf16_mega_gate", KernelBackend.DEEPGEMM, spec.CUDA_SM10X, module="mega_gate"
+    "moe.bf16_mega_gate",
+    KernelBackend.DEEPGEMM,
+    spec.CUDA_SM10X,
+    target="sglang.kernels.ops.moe.mega_gate:bf16_mega_gate_deepgemm",
+)
+register_op(
+    "moe.bf16_mega_gate",
+    KernelBackend.JIT,
+    spec.CUDA_SM103_ONLY,
+    target="sglang.kernels.ops.moe.mega_gate:bf16_mega_gate_sm103_jit",
 )
 
 for _op in ("moe.prims_ts_token_routes", "moe.expert_rmsnorm_permuted_routes"):
