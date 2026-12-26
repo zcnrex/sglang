@@ -33,13 +33,6 @@ try:
 except ImportError:  # pragma: no cover - non-CUDA builds
     _flashinfer_sampling = None
 
-try:
-    from flashinfer._top_p_renorm_specialized import (
-        top_p_renorm_probs_specialized as _fi_top_p_renorm_specialized,
-    )
-except ImportError:
-    _fi_top_p_renorm_specialized = None
-
 
 def _flashinfer_has_deterministic(name: str) -> bool:
     # top-p has had is_deterministic since 0.6.7; top-k only since
@@ -107,10 +100,6 @@ def _top_p_renorm_prob(
         )
     if deterministic and probs.device.type == "mlu":
         return _platform.top_p_renorm_prob(probs, top_p, deterministic=True)
-    if not deterministic and _fi_top_p_renorm_specialized is not None and probs.is_cuda:
-        specialized = _fi_top_p_renorm_specialized(probs, top_p, is_deterministic=False)
-        if specialized is not None:
-            return specialized
     # The platform's fast kernel: flashinfer's default on CUDA, Triton on HIP,
     # sgl_kernel's single-CTA kernel on MUSA / XPU (fixed-order block
     # reductions, deterministic already).
