@@ -4334,6 +4334,11 @@ class KimiK3LinearForCausalLM(nn.Module):
         self.config = config
         self.quant_config = quant_config
         _register_k3_tgv_m_ranges()
+        self._reuse_situ_tactics = (
+            envs.SGLANG_OPT_K3_PREFILL_MOE_TACTIC.get()
+            and is_kimi_k31(config)
+            and _k3_sm103_node()
+        )
         if quant_config is not None:
             if isinstance(quant_config, ModelSlimConfig):
                 model_mapping = {
@@ -4421,9 +4426,19 @@ class KimiK3LinearForCausalLM(nn.Module):
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> torch.Tensor:
         embeds = input_embeds if input_embeds is not None else inputs_embeds
-        hidden_states = self.model(
-            input_ids, positions, forward_batch, embeds, pp_proxy_tensors
-        )
+        if self._reuse_situ_tactics and self._can_reuse_situ_tactics(forward_batch):
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                reuse_situ_tactics,
+            )
+
+            with reuse_situ_tactics():
+                hidden_states = self.model(
+                    input_ids, positions, forward_batch, embeds, pp_proxy_tensors
+                )
+        else:
+            hidden_states = self.model(
+                input_ids, positions, forward_batch, embeds, pp_proxy_tensors
+            )
         if self.pp_group.is_last_rank:
             aux_hidden_states = None
             if self.capture_aux_hidden_states:
@@ -4448,6 +4463,43 @@ class KimiK3LinearForCausalLM(nn.Module):
                 aux_hidden_states,
             )
         return hidden_states
+
+    def _can_reuse_situ_tactics(self, batch: ForwardBatch) -> bool:
+        if (
+            batch.forward_mode != ForwardMode.EXTEND
+            or batch.logical_forward_mode != ForwardMode.EXTEND
+            or batch.tbo_split_seq_index is not None
+            or batch.attn_tp_sequence_sharded
+            or batch.contains_mm_inputs()
+            or batch.mm_input_embeds is not None
+            or torch.compiler.is_compiling()
+            or get_is_capture_mode()
+            or is_in_prefill_graph_scope()
+            or is_in_tc_piecewise_cuda_graph()
+            or is_in_breakable_cuda_graph()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return False
+        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            situ_routed_moe_autotune_skipped,
+        )
+        from sglang.srt.layers.quantization.mxfp8_input import (
+            batch_invariant_or_deterministic,
+        )
+
+        par = get_parallel()
+        return (
+            par.nnodes == par.dp_size == par.pp_size == par.moe_dp_size == 1
+            and par.tp_size == par.attn_dcp_size == 8
+            and par.moe_ep_size == 2
+            and not par.enable_layernorm_sp
+            and not get_exec().overlap.enable_two_batch_overlap
+            and not get_exec().moe.enable_eplb
+            and get_moe_a2a_backend().is_none()
+            and not get_lora().enable_lora
+            and not batch_invariant_or_deterministic()
+            and not situ_routed_moe_autotune_skipped()
+        )
 
     def prepare_cp_inputs(self, forward_batch: ForwardBatch, **kwargs):
         """Prefill CP under CP-TP group sharing: embed every token on the first

@@ -1461,6 +1461,145 @@ def _situ_routed_moe_kwargs(
     )
 
 
+_situ_tactics: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
+    "situ_tactics", default=None
+)
+
+
+@contextmanager
+def reuse_situ_tactics():
+    """Limit tactic reuse to one eager target forward, including on exceptions."""
+    token = _situ_tactics.set({})
+    try:
+        yield
+    finally:
+        _situ_tactics.reset(token)
+
+
+def _try_run_situ_with_tactic(
+    cache, info, routing, x, scale, output, workspace
+) -> bool:
+    """Run the ordinary one-phase SiTU operation with a per-forward tactic."""
+    if workspace is None or scale is None or not isinstance(routing, tuple):
+        return False
+    m = x.shape[0]
+    if not 292 < m <= 3072 or len(routing) != 2:
+        return False
+    ids, weights = routing
+    if (
+        x.shape != (m, 3584)
+        or x.dtype != torch.float8_e4m3fn
+        or scale.shape != (m, 112)
+        or scale.dtype != x.dtype
+        or ids.shape != (m, 16)
+        or ids.dtype != torch.int32
+        or weights.shape != ids.shape
+        or weights.dtype != torch.float32
+        or output.shape != x.shape
+        or output.dtype != torch.bfloat16
+        or info.hidden_size != 3584
+        or info.global_num_experts != 896
+        or info.local_num_experts != 448
+        or info.local_expert_offset not in (0, 448)
+        or info.intermediate_size_per_partition != 768
+    ):
+        return False
+
+    import flashinfer
+
+    if flashinfer.__version__.split("+")[0] != "0.7.8":
+        return False
+    from flashinfer.autotuner import AutoTuner
+    from flashinfer.fused_moe.core import _enabled_trtllm_da_config
+    from flashinfer.fused_moe.shared.inputs import MoeRunnerInputs
+    from flashinfer.tllm_enums import SfLayout
+
+    tuner = AutoTuner.get()
+    if tuner.is_tuning_mode or _enabled_trtllm_da_config() is not None:
+        return False
+
+    # Construct the runner with the current layer's weights. Never retain
+    # parameters, dynamic routing, the destination or workspace in the cache.
+    runner, params = _trtllm_mxfp4_moe_runner(
+        info,
+        num_tokens=m,
+        hidden_size=info.hidden_size,
+        top_k=ids.shape[1],
+        num_experts=info.global_num_experts,
+        local_expert_offset=info.local_expert_offset,
+        num_local_experts=info.local_num_experts,
+        intermediate_size=info.intermediate_size_per_partition,
+        expert_weights_dtype=weights.dtype,
+    )
+    params.update(
+        workspace_buffer=workspace, localized_weights=[], localized_streams=[]
+    )
+    inputs = MoeRunnerInputs(
+        output=output,
+        routing_logits=None,
+        topk_ids=ids,
+        expert_weights=weights,
+        hidden_states=x,
+        hidden_states_scale=scale,
+        gemm1_lora_delta=None,
+        per_token_scale=None,
+    )
+    # Two lengths with the same power-of-two ceiling can prefer different
+    # tiles. Include the exact live shape, layout and rank-local ownership.
+    key = (
+        info.local_expert_offset,
+        params["enable_pdl"],
+        tuple(
+            (t.device, t.dtype, t.shape, t.stride())
+            for t in (
+                x,
+                scale,
+                ids,
+                weights,
+                output,
+                workspace,
+                info.w13_weight,
+                info.w13_weight_scale,
+                info.w2_weight,
+                info.w2_weight_scale,
+            )
+        ),
+    )
+    reused = key in cache
+    if not reused:
+        config = runner._make_tuning_config(
+            inputs,
+            tune_max_num_tokens=next_power_of_2(m),
+            routing_input_mode=params["routing_input_mode"],
+            hidden_states_scale_layout=SfLayout.layout_linear,
+            use_cold_l2_cache=True,
+            use_cuda_graph=True,
+        )
+        _, choice = tuner.choose_one(
+            _TRTLLM_FP4_MOE_OP, [runner], config, inputs.to_list(), **params
+        )
+        # FlashInfer 0.7.8 uses the scalar -1 for its default tactic.
+        if type(choice) is int and choice == -1:
+            cache[key] = choice
+        elif (
+            isinstance(choice, (list, tuple))
+            and len(choice) == 2
+            and all(type(i) is int and i >= 0 for i in choice)
+        ):
+            cache[key] = tuple(choice)
+        else:
+            cache[key] = None
+    tactic = cache[key]
+    if tactic is None:
+        return False
+    runner.forward(
+        inputs.to_list(), tactic=-1 if tactic == -1 else list(tactic), **params
+    )
+    if reused:
+        print_info_once("Reusing the FlashInfer SiTU tactic within an eager prefill")
+    return True
+
+
 def _dummy_situ_routed_inputs(
     quant_info: FlashInferTrtllmGenMxfp4MoeQuantInfo, *, num_tokens: int, top_k: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1951,6 +2090,22 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
         routed_top_k = _routing_top_k(routing)
 
         defer_finalize = _deferred_finalize_enabled.get()
+        tactics = None if torch.compiler.is_compiling() else _situ_tactics.get()
+        if (
+            tactics is not None
+            and not defer_finalize
+            and prepared_packed_topk is None
+            and _try_run_situ_with_tactic(
+                tactics,
+                quant_info,
+                routing,
+                x_quant,
+                x_scale,
+                symm_output,
+                get_resources().buffers.get(_MXFP4_MOE_WORKSPACE),
+            )
+        ):
+            return StandardCombineInput(hidden_states=symm_output)
         result = trtllm_fp4_block_scale_routed_moe(
             topk_ids=routing,
             hidden_states=x_quant,

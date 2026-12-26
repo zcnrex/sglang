@@ -1728,6 +1728,9 @@ class Envs:
     # Use Kimi K3's SiTU-only prefill warmup on aggregate workers. The
     # full EXTEND warmup above takes precedence if both are requested.
     SGLANG_OPT_K3_PREFILL_MOE_AUTOTUNE = EnvBool(False)
+    # Reuse a tuned FlashInfer SiTU tactic across K3.1 layers within one
+    # short eager prefill. Each layer still supplies its own tensors.
+    SGLANG_OPT_K3_PREFILL_MOE_TACTIC = EnvBool(False)
     # Split the Kimi K3 router and latent projections across TP8 token
     # rows on long prefills. Exchange exact routes and MXFP8 activations.
     SGLANG_OPT_K3_PREFILL_TP_FRONT = EnvBool(False)

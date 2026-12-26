@@ -1,6 +1,6 @@
 import sys
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -16,7 +16,138 @@ from sglang.test.ci.ci_register import register_amd_ci
 
 register_amd_ci(est_time=5, stage="base-b", runner_config="1-gpu-small-amd")
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+requires_gpu = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires a GPU"
+)
+
+
+@pytest.fixture
+def situ_runner():
+    # Initialize quantization first to avoid the compressed_tensors import cycle.
+    # isort: off
+    from sglang.srt.layers.quantization import mxfp4  # noqa: F401
+    from sglang.srt.layers.moe.moe_runner import flashinfer_trtllm
+    # isort: on
+
+    return flashinfer_trtllm
+
+
+def test_situ_tactics_are_local_to_one_forward(situ_runner):
+    tactics = situ_runner._situ_tactics
+    assert tactics.get() is None
+    with situ_runner.reuse_situ_tactics():
+        outer = tactics.get()
+        outer["shape"] = (128, 3)
+        with pytest.raises(RuntimeError, match="nested forward"):
+            with situ_runner.reuse_situ_tactics():
+                assert tactics.get() == {}
+                tactics.get()["shape"] = (64, 2)
+                raise RuntimeError("nested forward")
+        assert tactics.get() is outer
+        assert outer["shape"] == (128, 3)
+    assert tactics.get() is None
+    with situ_runner.reuse_situ_tactics():
+        assert tactics.get() == {}
+        assert tactics.get() is not outer
+
+
+def _situ_inputs(rows):
+    info = SimpleNamespace(
+        hidden_size=3584,
+        global_num_experts=896,
+        local_num_experts=448,
+        local_expert_offset=448,
+        intermediate_size_per_partition=768,
+    )
+    x = torch.empty(rows, 3584, device="meta", dtype=torch.float8_e4m3fn)
+    scale = torch.empty(rows, 112, device="meta", dtype=x.dtype)
+    output = torch.empty_like(x, dtype=torch.bfloat16)
+    ids = torch.empty(rows, 16, device="meta", dtype=torch.int32)
+    weights = torch.empty_like(ids, dtype=torch.float32)
+    workspace = torch.empty(1, device="meta", dtype=torch.uint8)
+    return info, (ids, weights), x, scale, output, workspace
+
+
+def test_situ_tactics_reject_unsupported_inputs_before_flashinfer(situ_runner):
+    info, (ids, weights), x, scale, output, workspace = _situ_inputs(3073)
+    with (
+        situ_runner.reuse_situ_tactics(),
+        patch.dict(sys.modules, {"flashinfer": None}),
+    ):
+        cache = situ_runner._situ_tactics.get()
+        for n, routing, scales, scratch in (
+            (292, (ids[:292], weights[:292]), scale[:292], workspace),
+            (3073, (ids, weights), scale, workspace),
+            (293, (ids[:293], weights[:293]), scale[:293], None),
+            (293, (ids[:293], weights[:293]), None, workspace),
+            (293, ids[:293], scale[:293], workspace),
+            (293, (ids[:293],), scale[:293], workspace),
+            (293, (ids[:293], weights[:292]), scale[:293], workspace),
+            (293, (ids[:293].long(), weights[:293]), scale[:293], workspace),
+            (293, (ids[:293], weights[:293].bfloat16()), scale[:293], workspace),
+        ):
+            assert (
+                situ_runner._try_run_situ_with_tactic(
+                    cache, info, routing, x[:n], scales, output[:n], scratch
+                )
+                is False
+            )
+            assert cache == {}
+
+
+@pytest.mark.parametrize(
+    "choice, accepted", [([64, 2], True), (-1, True), (17, False), ([64], False)]
+)
+def test_situ_tactics_rebind_live_layer_inputs(
+    situ_runner, monkeypatch, choice, accepted
+):
+    # Stub the wheel, keeping both SGLang's runner construction and dispatch.
+    fi = Mock(__version__="0.7.8")
+    for name in (
+        "flashinfer",
+        "flashinfer.autotuner",
+        "flashinfer.fused_moe",
+        "flashinfer.fused_moe.backends.trtllm",
+        "flashinfer.fused_moe.shared.inputs",
+        "flashinfer.tllm_enums",
+    ):
+        monkeypatch.setitem(sys.modules, name, fi)
+    monkeypatch.setitem(sys.modules, "flashinfer.fused_moe.core", fi.core)
+    monkeypatch.setattr(situ_runner, "trtllm_moe_enable_pdl", lambda n: False)
+    fi.core._enabled_trtllm_da_config.return_value = None
+    fi.MoeRunnerInputs.side_effect = lambda **kw: SimpleNamespace(to_list=lambda: kw)
+    tuner = fi.AutoTuner.get.return_value
+    tuner.is_tuning_mode = False
+    tuner.choose_one.return_value = (fi.MoERunner.return_value, choice)
+
+    def launch(inputs, *, tactic, **params):
+        assert type(tactic) is type(choice) and tactic == choice
+        assert inputs["hidden_states"] is x and inputs["hidden_states_scale"] is scale
+        assert inputs["topk_ids"] is routes[0] and inputs["expert_weights"] is routes[1]
+        assert params["workspace_buffer"] is workspace
+        assert params["gemm1_weights_scale"] is info.w13_weight_scale
+        assert params["gemm2_weights_scale"] is info.w2_weight_scale
+        inputs["output"][0, 0] = params["gemm1_weights"] + params["gemm2_weights"]
+
+    fi.MoERunner.return_value.forward.side_effect = launch
+    with situ_runner.reuse_situ_tactics():
+        cache = situ_runner._situ_tactics.get()
+        for layer in (1, 2):
+            info, routes, x, scale, out, workspace = _situ_inputs(293)
+            info.w13_weight = torch.tensor(layer)
+            info.w2_weight = torch.tensor(2 * layer)
+            info.w13_weight_scale = torch.empty_like(workspace)
+            info.w2_weight_scale = torch.empty_like(workspace)
+            info.gemm1_alpha = info.gemm1_clamp_limit = None
+            output = torch.empty_like(out, device="cpu")
+            output[0, 0] = -1
+            ran = situ_runner._try_run_situ_with_tactic(
+                cache, info, routes, x, scale, output, workspace
+            )
+            assert ran is accepted
+            assert output[0, 0].item() == (3 * layer if accepted else -1)
+        if accepted:
+            assert tuner.choose_one.call_count == 1
 
 
 def _make_gathered_experts(quant_info, run):
@@ -58,6 +189,7 @@ def _make_gathered_experts(quant_info, run):
         return experts
 
 
+@requires_gpu
 @pytest.mark.parametrize("gathered", [False, True], ids=["local", "gathered"])
 def test_situ_routed_moe_returns_published_output_buffer(gathered):
     # Import mxfp4 before flashinfer_trtllm to avoid the pre-existing
@@ -186,6 +318,7 @@ def test_situ_routed_moe_returns_published_output_buffer(gathered):
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
+@requires_gpu
 def test_gathered_situ_rejects_invalid_payloads_before_quantization():
     # isort: off
     from sglang.srt.layers.quantization import mxfp4
