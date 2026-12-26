@@ -8,6 +8,8 @@
 
 # ruff: noqa: E501,SIM102
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -16,6 +18,68 @@ from packaging import version
 from .autotune import autotune_cache_kwargs, prune_oversized_tiles
 
 TRITON_22 = version.parse(triton.__version__) >= version.parse("2.2.0")
+
+_BASE_CHUNK_SCAN_PRUNE = prune_oversized_tiles(
+    {
+        "BLOCK_SIZE_M": ("chunk_size",),
+        "BLOCK_SIZE_N": ("hdim",),
+        "BLOCK_SIZE_K": ("chunk_size",),
+    }
+)
+
+
+@functools.lru_cache(maxsize=None)
+def _max_smem_optin(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).shared_memory_per_block_optin
+
+
+def _estimate_chunk_scan_smem(
+    config: triton.Config,
+    dstate: int,
+    elem_bytes: int,
+    state_bytes: int,
+) -> int:
+    bm = config.kwargs["BLOCK_SIZE_M"]
+    bn = config.kwargs["BLOCK_SIZE_N"]
+    bk = config.kwargs["BLOCK_SIZE_K"]
+    return (
+        config.num_stages * (bm * bk + bk * bn) * elem_bytes
+        + (bm * dstate + bn * dstate) * state_bytes
+    )
+
+
+def _prune_ssd_chunk_scan_configs(configs, named_args, **kwargs):
+    kept = _BASE_CHUNK_SCAN_PRUNE(configs, named_args, **kwargs)
+    args = {**kwargs, **named_args}
+    x_ptr = args.get("x_ptr")
+    if x_ptr is None or not x_ptr.is_cuda:
+        return kept
+    max_smem = _max_smem_optin(
+        torch.cuda.current_device()
+        if x_ptr.device.index is None
+        else x_ptr.device.index
+    )
+    if max_smem <= 0:
+        return kept
+    dstate = args.get("BLOCK_SIZE_DSTATE", args.get("dstate", 128))
+    cb_ptr = args.get("cb_ptr")
+    states_ptr = args.get("states_ptr")
+    elem_bytes = max(
+        x_ptr.element_size(),
+        cb_ptr.element_size() if cb_ptr is not None else x_ptr.element_size(),
+    )
+    state_bytes = states_ptr.element_size() if states_ptr is not None else elem_bytes
+    ok = [
+        c
+        for c in kept
+        if _estimate_chunk_scan_smem(c, dstate, elem_bytes, state_bytes) <= max_smem
+    ]
+    return ok or [
+        min(
+            kept,
+            key=lambda c: _estimate_chunk_scan_smem(c, dstate, elem_bytes, state_bytes),
+        )
+    ]
 
 
 @triton.autotune(
@@ -147,15 +211,7 @@ TRITON_22 = version.parse(triton.__version__) >= version.parse("2.2.0")
         ),
     ],
     key=["chunk_size", "hdim", "dstate", "IS_CAUSAL"],
-    prune_configs_by={
-        "early_config_prune": prune_oversized_tiles(
-            {
-                "BLOCK_SIZE_M": ("chunk_size",),
-                "BLOCK_SIZE_N": ("hdim",),
-                "BLOCK_SIZE_K": ("chunk_size",),
-            }
-        )
-    },
+    prune_configs_by={"early_config_prune": _prune_ssd_chunk_scan_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit
