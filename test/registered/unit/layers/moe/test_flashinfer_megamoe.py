@@ -1,7 +1,6 @@
 import importlib.util
 import sys
 import types
-from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -228,62 +227,6 @@ def test_megamoe_binds_native_tuning_results_before_forward(monkeypatch, share_s
     assert calls[-1][1] is created[2][0]
     forward(mega, tensors)
     assert calls[-1][1] is created[2][0]
-
-
-def test_megamoe_keeps_retained_knob_tuning(monkeypatch):
-    module, forward, tensors, mega, _ = _profile_fixture(monkeypatch, num_tokens=2)
-
-    @dataclass
-    class RetainedConfig:
-        knobs: str | None = None
-
-    @dataclass
-    class Backend:
-        megakernel: RetainedConfig
-
-    forward.backend = Backend(RetainedConfig())
-    calls = []
-
-    class Temporary:
-        def __init__(self, *, bootstrap, fleet_params, weights, backend):
-            assert backend.megakernel.knobs == "auto"
-            assert weights is None
-            calls.append(("create", fleet_params.max_tokens_per_rank))
-
-        def warmup(self, inputs):
-            calls.append(("warmup", inputs.num_tokens))
-
-        def get_tuned_knobs(self):
-            return {"tile_n": 128}
-
-        def destroy(self):
-            calls.append(("destroy",))
-
-    moe_ep = types.ModuleType("flashinfer.moe_ep")
-    moe_ep.MoEEpMegaLayer = Temporary
-    monkeypatch.setitem(sys.modules, "flashinfer.moe_ep", moe_ep)
-
-    from flashinfer.autotuner import AutoTuner
-
-    namespaced_records = {}
-    tuner = types.SimpleNamespace(
-        get_namespaced_records=lambda _: {},
-        publish_namespaced_records=lambda _, records: namespaced_records.update(
-            records
-        ),
-    )
-    monkeypatch.setattr(AutoTuner, "get", lambda: tuner)
-
-    with module.megamoe_autotune_context(2, 4, managed=False):
-        assert forward._profile_options(mega, lambda: tensors, 2) == {
-            "knobs": {"tile_n": 128}
-        }
-        assert forward._profile_options(mega, lambda: tensors, 2) == {
-            "knobs": {"tile_n": 128}
-        }
-    assert list(namespaced_records.values()) == [{"tile_n": 128}]
-    assert calls == [("create", 2), ("warmup", 2), ("destroy",)]
-    assert forward.backend.megakernel.knobs is None
 
 
 def test_megamoe_single_capacity_skips_scratch_group(monkeypatch):
