@@ -2544,9 +2544,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             sequence_lens[i] - extend_lens[i] for i in range(len(extend_lens))
         ]
         cu_seqlens_q = F.pad(
-            forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(
-                0, dtype=torch.int32
-            ),
+            forward_batch.extend_seq_lens.to(q.device).cumsum(0, dtype=torch.int64),
             (1, 0),
         ).contiguous()
         fp4_kv = self._fp4_kv(layer.layer_id)
@@ -3874,16 +3872,32 @@ def prewarm_qsa_prefill_kernels(
             )
             runs += 1
         # 2-slot NHD scratch warms paged-prefix without touching/dequantizing full pool.
+        # Under fp4_e4m3_block16, extend packs and dequantizes KV before calling
+        # sparse_gqa_fwd_interface_triton_ck (SLOT_INDICES=False), so warm that too.
         ks = torch.zeros((2, nkv, hd), dtype=kv_dtype, device=device)
         vs = torch.zeros_like(ks)
         st = torch.zeros((2, slot_width), dtype=slot_dtype, device=device)
         sl = torch.ones((2,), dtype=torch.int32, device=device)
         cu_2 = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+        is_fp4_kv = getattr(
+            getattr(pool, "full_kv_pool", pool), "quant_method", None
+        ) is not None and isinstance(
+            pool.full_kv_pool.quant_method, FP4E4M3Block16KVCacheMethod
+        )
         for tq in _unique_qs(ks.element_size() == 1):
             q, idx = _q_and_idx(tq, nq, hd)
-            sparse_gqa_paged_prefill_triton(
-                q, ks, vs, st, idx, cu_2, sl, scale, max_q=1
-            )
+            if is_fp4_kv:
+                pk = torch.zeros((tq, nkv, hd), dtype=kv_dtype, device=device)
+                cu_k = torch.tensor([0, tq], dtype=torch.int32, device=device)
+                cu_q = torch.tensor([0, tq], dtype=torch.int32, device=device)
+                sl_q = torch.tensor([tq], dtype=torch.int32, device=device)
+                sparse_gqa_fwd_interface_triton_ck(
+                    q, pk, torch.zeros_like(pk), idx, cu_q, cu_k, sl_q, scale, max_q=tq
+                )
+            else:
+                sparse_gqa_paged_prefill_triton(
+                    q, ks, vs, st, idx, cu_2, sl, scale, max_q=1
+                )
             runs += 1
 
     if attn_geoms and hasattr(pool, "get_qsa_compressed_k_buffer"):

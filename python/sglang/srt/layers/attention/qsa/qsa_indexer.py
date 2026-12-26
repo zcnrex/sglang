@@ -408,8 +408,8 @@ class QSAIndexer(MultiPlatformOp):
 
         # Boundary-crossing groups for unaligned prefixes (e.g. mixed-chunk decode rows)
         # have their members in the pending ring after the store above.
-        mixed_w = getattr(metadata, "mixed_ring_write_locs", None)
-        mixed_g = getattr(metadata, "mixed_ring_group_locs", None)
+        mixed_w = metadata.mixed_ring_write_locs
+        mixed_g = metadata.mixed_ring_group_locs
         if mixed_w is not None and mixed_w.numel() > 0 and mixed_g is not None:
             self._compress_and_store_groups(pool, mixed_g, mixed_w)
 
@@ -420,7 +420,7 @@ class QSAIndexer(MultiPlatformOp):
             )
         if metadata.write_locs.numel() == 0:
             return
-        write_locs_int32 = getattr(metadata, "write_locs_int32", None)
+        write_locs_int32 = metadata.write_locs_int32
         compressed_locs = (
             write_locs_int32 if write_locs_int32 is not None else metadata.write_locs
         )
@@ -428,7 +428,7 @@ class QSAIndexer(MultiPlatformOp):
             # Extend chunks are group-aligned; each planned group lies in this forward,
             # so read its members from the packed chunk tensors.
             source_keys = token_k
-            prefill_group_locs = getattr(metadata, "prefill_compress_group_locs", None)
+            prefill_group_locs = metadata.prefill_compress_group_locs
             if prefill_group_locs is not None:
                 group_locs = prefill_group_locs
             else:
@@ -1013,9 +1013,7 @@ class QSAIndexer(MultiPlatformOp):
             )
         )
         if layout is None:
-            row_sequence_lengths = getattr(
-                indexer_metadata, "prefill_row_sequence_lengths", None
-            )
+            row_sequence_lengths = indexer_metadata.prefill_row_sequence_lengths
             if row_sequence_lengths is None:
                 row_sequence_lengths = sequence_lengths.index_select(
                     0, request_ids.long()
@@ -1025,7 +1023,7 @@ class QSAIndexer(MultiPlatformOp):
                 if out is not None and out.shape[0] >= num_valid_tokens
                 else None
             )
-            prefill_row_lengths = getattr(indexer_metadata, "prefill_row_lengths", None)
+            prefill_row_lengths = indexer_metadata.prefill_row_lengths
         else:
             row_sequence_lengths = sequence_lengths.index_select(
                 0, query_sequence_ids.long()
