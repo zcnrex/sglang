@@ -52,12 +52,7 @@ def _select_wide_dtype(
 def _can_view_as_wide(tensor: torch.Tensor, wide_dtype: torch.dtype) -> bool:
     wide_size = wide_dtype.itemsize
     ratio = wide_size // tensor.element_size()
-    if tensor.is_contiguous():
-        return (
-            tensor.shape[-1] % ratio == 0
-            and tensor.storage_offset() % ratio == 0
-            and tensor.data_ptr() % wide_size == 0
-        )
+    # Contiguous tensors can still carry unaligned strides on singleton dims.
     return (
         tensor.ndim > 0
         and tensor.stride(-1) == 1
