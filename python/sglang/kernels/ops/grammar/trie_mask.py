@@ -168,3 +168,119 @@ def materialize_sparse_mask(
         num_warps=8,
     )
     return output
+
+
+@triton.jit
+def _gather_sparse_prefix_logits_kernel(
+    logits,
+    prefixes,
+    keys,
+    offsets,
+    values,
+    out_scores,
+    out_codes,
+    fallback,
+    valid_rows,
+    num_keys,
+    codebook_size: tl.constexpr,
+    logits_row_stride: tl.constexpr,
+    logits_column_stride: tl.constexpr,
+    prefix_row_stride: tl.constexpr,
+    prefix_column_stride: tl.constexpr,
+    out_row_stride: tl.constexpr,
+    child_block: tl.constexpr,
+):
+    row = tl.program_id(0)
+    first = tl.load(prefixes + row * prefix_row_stride).to(tl.int64)
+    second = tl.load(prefixes + row * prefix_row_stride + prefix_column_stride).to(
+        tl.int64
+    )
+    key = (first * codebook_size + second).to(keys.dtype.element_ty)
+    low = 0
+    high = num_keys
+    while low < high:
+        middle = (low + high) // 2
+        found = tl.load(keys + middle)
+        less = found < key
+        low = tl.where(less, middle + 1, low)
+        high = tl.where(less, high, middle)
+    safe = tl.minimum(low, num_keys - 1)
+    present = (low < num_keys) & (tl.load(keys + safe) == key)
+    start = tl.load(offsets + safe).to(tl.int64)
+    end = tl.load(offsets + safe + 1).to(tl.int64)
+    first_child = tl.load(values + start).to(tl.int64)
+    positions = tl.arange(0, child_block)
+    in_bounds = present & (positions < end - start)
+    children = tl.load(values + start + positions, mask=in_bounds, other=0).to(tl.int64)
+    prev_mask = in_bounds & (positions > 0)
+    prev_children = tl.load(
+        values + start + positions - 1, mask=prev_mask, other=-1
+    ).to(tl.int64)
+    # Child groups are validated sorted with possible consecutive duplicates.
+    keep = in_bounds & ((positions == 0) | (children != prev_children))
+    scores = tl.load(
+        logits + row * logits_row_stride + children * logits_column_stride,
+        mask=keep,
+        other=-float("inf"),
+    )
+    tl.store(
+        out_scores + row * out_row_stride + positions,
+        tl.where(keep, scores, -float("inf")),
+    )
+    tl.store(
+        out_codes + row * out_row_stride + positions,
+        tl.where(keep, children, first_child),
+    )
+    tl.store(fallback + row, first_child)
+    tl.store(valid_rows + row, present)
+
+
+def gather_sparse_prefix_logits(
+    logits: torch.Tensor,
+    prefixes: torch.Tensor,
+    keys: torch.Tensor,
+    offsets: torch.Tensor,
+    values: torch.Tensor,
+    max_children: int,
+    codebook_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Gather and deduplicate sparse level-2 child logits into compact rows."""
+    if (
+        logits.ndim != 2
+        or logits.shape[1] != codebook_size
+        or prefixes.shape != (logits.shape[0], 2)
+        or not keys.numel()
+        or max_children < 1
+    ):
+        raise ValueError("Sparse trie prefixes and logits do not align")
+    rows = logits.shape[0]
+    width = triton.next_power_of_2(max_children)
+    out_scores = torch.empty((rows, width), dtype=logits.dtype, device=logits.device)
+    out_codes = torch.empty((rows, width), dtype=torch.int64, device=logits.device)
+    fallback = torch.empty((rows, 1), dtype=torch.int64, device=logits.device)
+    valid_rows = torch.empty(rows, dtype=torch.bool, device=logits.device)
+    if rows:
+        _gather_sparse_prefix_logits_kernel[(rows,)](
+            logits,
+            prefixes,
+            keys,
+            offsets,
+            values,
+            out_scores,
+            out_codes,
+            fallback,
+            valid_rows,
+            keys.numel(),
+            codebook_size=codebook_size,
+            logits_row_stride=logits.stride(0),
+            logits_column_stride=logits.stride(1),
+            prefix_row_stride=prefixes.stride(0),
+            prefix_column_stride=prefixes.stride(1),
+            out_row_stride=out_scores.stride(0),
+            child_block=width,
+            num_warps=4 if width <= 128 else 8,
+        )
+        torch._assert_async(
+            torch.all(valid_rows), "Trie prefix contains an unknown AB pair"
+        )
+    return out_scores, out_codes, fallback

@@ -2345,22 +2345,78 @@ class LogitsProcessor(nn.Module):
             chunk_size = processor.logprobs_chunk_size
             if chunk_size <= 0:
                 chunk_size = total
+            # Only beat NVLink all-gather when chunk is large enough to amortize
+            # the two small NCCL all-reduces (B300 TP=2 crossover ~256..512 rows).
+            _tp_sharded_anchors_ok = (
+                not self.do_tensor_parallel_all_gather_dp_attn
+                and get_parallel().tp_size > 1
+                and token_ids
+                and not top
+                and processor.enable_fast_input_logprobs
+                and self.final_logit_softcapping is None
+                and isinstance(lm_head, VocabParallelEmbedding)
+                and lm_head.shard_indices.num_added_elements_padded == 0
+                and hidden_states.is_cuda
+            )
             # LoRA prepares separate routing metadata for each LM head pass.
             use_lora_pass = total > chunk_size and hasattr(lm_head, "set_lm_head_pass")
             for pass_idx, start in enumerate(range(0, total, chunk_size)):
                 chunk = pooled_indices[start : start + chunk_size]
+                use_tp_sharded_anchors = (
+                    _tp_sharded_anchors_ok
+                    and not use_lora_pass
+                    and len(chunk) >= 512
+                    and self._shard_valid_width(
+                        lm_head.shard_indices.org_vocab_start_index,
+                        lm_head.shard_indices.num_org_elements,
+                    )
+                    > 0
+                )
                 if use_lora_pass:
                     lm_head.set_lm_head_pass(pass_idx)
                 try:
-                    logits = self._get_logits(
-                        hidden_states[chunk],
-                        lm_head,
-                        logits_metadata,
-                        use_logits_buffer=total <= chunk_size,
-                    )
+                    if use_tp_sharded_anchors:
+                        logits = self._get_shard_logits(
+                            hidden_states[chunk], lm_head, logits_metadata
+                        )
+                    else:
+                        logits = self._get_logits(
+                            hidden_states[chunk],
+                            lm_head,
+                            logits_metadata,
+                            use_logits_buffer=total <= chunk_size,
+                        )
                 finally:
                     if use_lora_pass:
                         lm_head.reset_lm_head_pass()
+
+                if use_tp_sharded_anchors:
+                    lengths = []
+                    offset = -start
+                    for count in counts:
+                        lo = max(offset, 0)
+                        offset += count
+                        hi = min(offset, len(chunk))
+                        lengths.append(max(hi - lo, 0))
+                    indices = lm_head.shard_indices
+                    shard_start = indices.org_vocab_start_index
+                    shard_valid = self._shard_valid_width(
+                        shard_start, indices.num_org_elements
+                    )
+                    chunk_parts = tp_sharded_anchor_logprobs(
+                        logits,
+                        logits_metadata.token_ids_logprobs,
+                        lengths,
+                        shard_start,
+                        shard_valid,
+                        get_parallel().tp_group.device_group,
+                    )
+                    for i, part in enumerate(chunk_parts):
+                        if part is not None:
+                            parts[i].append(part)
+                    del logits
+                    continue
+
                 # Match ordinary input logprobs, including the exact
                 # log_softmax path for deterministic inference.
                 if processor.enable_fast_input_logprobs:
@@ -2410,6 +2466,90 @@ class LogitsProcessor(nn.Module):
             input_token_ids_logprobs_idx=idxs,
             mm_input_embeds=logits_metadata.mm_input_embeds,
         )
+
+
+def tp_sharded_anchor_logprobs(
+    local_logits: torch.Tensor,
+    req_token_ids: Sequence[Optional[List[int]]],
+    req_lengths: Sequence[int],
+    shard_start: int,
+    shard_valid: int,
+    group: torch.distributed.ProcessGroup,
+) -> List[Optional[torch.Tensor]]:
+    """Compute exact anchor label logprobs across pure-TP shards without vocab all-gather.
+
+    Exchanges only per-row ``(max, sumexp)`` and owned label-token logits in two
+    collectives (one MAX all-reduce and one fused SUM all-reduce).
+    """
+    device = local_logits.device
+    num_rows = local_logits.shape[0]
+    spans: List[Tuple[int, int, int, int, int]] = []
+    cursor = 0
+    total_vals = 0
+    for req_idx, (ids, length) in enumerate(zip(req_token_ids, req_lengths)):
+        if ids is not None and length > 0:
+            span = length * len(ids)
+            spans.append(
+                (req_idx, cursor, cursor + length, total_vals, total_vals + span)
+            )
+            total_vals += span
+        cursor += length
+
+    if total_vals == 0:
+        return [None for _ in req_token_ids]
+
+    shard = local_logits[:, :shard_valid]
+    local_max, local_log_sum = compute_row_log_normalizer(shard)
+    global_max = local_max.clone()
+    torch.distributed.all_reduce(
+        global_max, op=torch.distributed.ReduceOp.MAX, group=group
+    )
+    local_sumexp = torch.exp(local_log_sum + (local_max - global_max))
+    local_sumexp = torch.where(global_max.isinf(), 0.0, local_sumexp)
+
+    shard_end = shard_start + shard_valid
+
+    buf = torch.zeros(num_rows + total_vals, dtype=torch.float32, device=device)
+    buf[:num_rows].copy_(local_sumexp)
+    owned_dst_pos: List[Tuple[int, int, int, int, int, int]] = []
+    owned_cols: List[int] = []
+    for req_idx, r0, r1, v0, v1 in spans:
+        ids = req_token_ids[req_idx]
+        assert ids is not None
+        local_cols = [
+            tid - shard_start for tid in ids if shard_start <= tid < shard_end
+        ]
+        if local_cols:
+            owned_pos = [
+                pos for pos, tid in enumerate(ids) if shard_start <= tid < shard_end
+            ]
+            owned_dst_pos.append((r0, r1, v0, v1, len(ids), len(owned_pos)))
+            owned_cols.extend(owned_pos)
+            owned_cols.extend(local_cols)
+
+    if owned_dst_pos:
+        # Single H2D index upload per chunk; zero per-row Python loop.
+        flat_idx = torch.tensor(owned_cols, dtype=torch.int64, device=device)
+        off = 0
+        for r0, r1, v0, v1, n_ids, n_own in owned_dst_pos:
+            pos_t = flat_idx[off : off + n_own]
+            col_t = flat_idx[off + n_own : off + 2 * n_own]
+            off += 2 * n_own
+            dst = buf[num_rows + v0 : num_rows + v1].view(r1 - r0, n_ids)
+            dst[:, pos_t] = shard[r0:r1, col_t].float()
+
+    torch.distributed.all_reduce(buf, op=torch.distributed.ReduceOp.SUM, group=group)
+    global_log_sum = torch.log(buf[:num_rows])
+    gathered = buf[num_rows:]
+
+    out: List[Optional[torch.Tensor]] = [None for _ in req_token_ids]
+    for req_idx, r0, r1, v0, v1 in spans:
+        ids = req_token_ids[req_idx]
+        assert ids is not None
+        vals = gathered[v0:v1].view(r1 - r0, len(ids))
+        # Shift-invariant subtraction matches compute_row_log_normalizer contract.
+        out[req_idx] = (vals - global_max[r0:r1, None]) - global_log_sum[r0:r1, None]
+    return out
 
 
 def _reassemble_tp_lm_head_all_to_all_output(
