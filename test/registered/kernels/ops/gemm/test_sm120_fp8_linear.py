@@ -120,6 +120,7 @@ def test_deterministic_modelopt_fp8_preserves_cached_suffix(
         input_scale=input_scale,
         sm120_fp8_alpha=input_scale * weight_scale,
         use_flashinfer_bmm=True,
+        orig_dtype=x.dtype,
     )
     full = method.apply(layer, x)
     suffix = method.apply(layer, x[-small_m:].contiguous())
