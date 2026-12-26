@@ -523,8 +523,8 @@ class DSV4AttnMetadata:
     c4_out_loc: Optional[torch.Tensor] = None
     c4_topk_lengths_raw: Optional[torch.Tensor] = None
     c4_topk_lengths_clamp1: Optional[torch.Tensor] = None
-    c4_sparse_topk_lengths: torch.Tensor = field(init=False)
-    c4_sparse_page_indices: torch.Tensor = field(init=False)
+    c4_sparse_topk_lengths: Optional[torch.Tensor] = field(init=False, default=None)
+    c4_sparse_page_indices: Optional[torch.Tensor] = field(init=False, default=None)
     c4_sparse_raw_indices: Optional[torch.Tensor] = field(init=False, default=None)
 
     c128_out_loc: Optional[torch.Tensor] = None
@@ -876,16 +876,17 @@ class DSV4AttnMetadata:
         if self.has_c4 or self.has_c128:
             # One kernel produces both ratios; compute_page_indices=False only
             # drops the [T, max_c128_len] table, which is c128-only.
+            c4_topk = self.index_topk if self.has_c4 else 0
             (
                 c4_out_loc,
-                _,
                 c4_topk_lengths_raw,
                 c4_topk_lengths_clamp1,
                 c128_out_loc,
                 _,
-                _,
                 c128_topk_lengths_clamp1,
                 c128_page_indices,
+                c4_sparse_topk_lengths,
+                c4_sparse_page_indices,
             ) = _init_compression_metadata_triton(
                 self.seq_lens_casual,
                 self.positions_casual,
@@ -893,11 +894,14 @@ class DSV4AttnMetadata:
                 self.page_table,
                 self.page_size,
                 compute_page_indices=self.has_c128,
+                c4_sparse_topk=c4_topk,
             )
             if self.has_c4:
                 self.c4_out_loc = c4_out_loc
                 self.c4_topk_lengths_raw = c4_topk_lengths_raw
                 self.c4_topk_lengths_clamp1 = c4_topk_lengths_clamp1
+                self.c4_sparse_topk_lengths = c4_sparse_topk_lengths
+                self.c4_sparse_page_indices = c4_sparse_page_indices
             if self.has_c128:
                 self.c128_out_loc = c128_out_loc
                 self.c128_topk_lengths_clamp1 = c128_topk_lengths_clamp1
@@ -1001,16 +1005,22 @@ class DSV4AttnMetadata:
         )
         if self.has_c4:
             assert self.c4_topk_lengths_clamp1 is not None
-            self.c4_sparse_topk_lengths = torch.clamp(
-                self.c4_topk_lengths_clamp1, max=self.index_topk
+            fused_bs = (
+                self.c4_sparse_topk_lengths.size(0)
+                if self.c4_sparse_topk_lengths is not None
+                else -1
             )
-            self.c4_sparse_page_indices = torch.full(
-                (self.c4_topk_lengths_clamp1.size(0), self.index_topk),
-                -1,
-                dtype=torch.int32,
-                device=self.c4_topk_lengths_clamp1.device,
-            )
-            self.c4_sparse_page_indices = _pad_last_dim(self.c4_sparse_page_indices)
+            if fused_bs != self.c4_topk_lengths_clamp1.size(0):
+                self.c4_sparse_topk_lengths = torch.clamp(
+                    self.c4_topk_lengths_clamp1, max=self.index_topk
+                )
+                self.c4_sparse_page_indices = torch.full(
+                    (self.c4_topk_lengths_clamp1.size(0), self.index_topk),
+                    -1,
+                    dtype=torch.int32,
+                    device=self.c4_topk_lengths_clamp1.device,
+                )
+                self.c4_sparse_page_indices = _pad_last_dim(self.c4_sparse_page_indices)
             if is_prefill:
                 self.c4_sparse_raw_indices = torch.empty_like(
                     self.c4_sparse_page_indices
