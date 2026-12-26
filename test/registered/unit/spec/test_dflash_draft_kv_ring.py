@@ -187,6 +187,18 @@ class TestResolveMHADraftKVRing(CustomTestCase):
         with _switch(None):
             self.assertFalse(self._resolve(_mha_args(page_size=256)))
 
+    def test_mha_disables_default_ring_for_dp_disaggregation(self):
+        args = _mha_args(
+            disaggregation_mode="decode",
+            disaggregation_transfer_backend="mooncake",
+            attn_dp_size=16,
+            tp_size=16,
+        )
+        with _switch(None):
+            self.assertFalse(self._resolve(args))
+        with _switch():
+            self.assertTrue(self._resolve(args))
+
     def test_trtllm_mha_rejects_explicit_ring_for_split_pages(self):
         with (
             _switch(),
