@@ -50,6 +50,7 @@ def can_use_engram_gate_combine_norm_sm103(
             input_ids is None
             or (
                 input_ids.is_cuda
+                and input_ids.device == x.device
                 and input_ids.ndim == 1
                 and input_ids.shape[0] == x.shape[0]
                 and input_ids.is_contiguous()
@@ -57,6 +58,16 @@ def can_use_engram_gate_combine_norm_sm103(
             )
         )
         and x.is_cuda
+        and kv.is_cuda
+        and q_weight.is_cuda
+        and k_weight.is_cuda
+        and pre.is_cuda
+        and norm_weight.is_cuda
+        and kv.device == x.device
+        and q_weight.device == x.device
+        and k_weight.device == x.device
+        and pre.device == x.device
+        and norm_weight.device == x.device
         and x.ndim == 3
         and x.shape[1] == 4
         and x.shape[2] == 5120
@@ -142,6 +153,8 @@ def engram_gate_combine_norm_sm103(
     quant: bool = False,
     skip_output: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+    if input_ids is not None and image_token_id is None:
+        raise ValueError("image_token_id must be provided when input_ids is not None")
     m = x.shape[0]
     residual_out = torch.empty_like(x)
     normalized = torch.empty((m, 5120), dtype=torch.bfloat16, device=x.device)

@@ -5,25 +5,31 @@ import sys
 import pytest
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.embeddings.engram_gate_combine_norm_sm103 import (
+    can_use_engram_gate_combine_norm_sm103,
     engram_gate_combine_norm_sm103,
     supports_engram_gate_combine_norm_sm103,
 )
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=20, stage="base-c", runner_config="2-gpu-gb300")
 
+_CUDA_ARCH = current_arch().cuda
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.version.cuda is None
-    or not supports_engram_gate_combine_norm_sm103(),
+    or _CUDA_ARCH is None
+    or _CUDA_ARCH.sm_version not in (100, 103),
     reason="engram_gate_combine_norm_sm103 requires SM100 or SM103",
 )
 
 HIDDEN = 5120
 HC_MULT = 4
 GATE_EPS = 1e-6
-CLAMP_VAL = 10.0
+CLAMP_VAL = 1e-6
+LARGE_CLAMP_VAL = 10.0
 NORM_EPS = 1e-6
 
 
@@ -58,6 +64,7 @@ def _reference_chain(
     *,
     input_ids=None,
     image_token_id=None,
+    clamp_value: float = CLAMP_VAL,
     quant: bool = True,
 ):
     from sglang.kernels.ops.embeddings.engram_gate import fused_engram_gate
@@ -70,7 +77,7 @@ def _reference_chain(
         q_weight,
         k_weight,
         GATE_EPS,
-        CLAMP_VAL,
+        clamp_value,
         input_ids=input_ids,
         image_token_id=image_token_id,
     )
@@ -217,6 +224,90 @@ def test_engram_gate_combine_norm_sm103_image_mask_skip_output_and_graph():
     assert torch.equal(g_out, out)
     assert torch.equal(g_q.view(torch.uint8), q.view(torch.uint8))
     assert torch.equal(g_sf, sf)
+
+
+def test_engram_gate_combine_norm_sm103_large_clamp_and_validation():
+    m = 96
+    x, kv, q_weight, k_weight, pre, norm_weight = _make_inputs(m, seed=31)
+    ref_out, ref_y, _, _ = _reference_chain(
+        x,
+        kv,
+        q_weight,
+        k_weight,
+        pre,
+        norm_weight,
+        clamp_value=LARGE_CLAMP_VAL,
+        quant=False,
+    )
+    out, y, _, _ = engram_gate_combine_norm_sm103(
+        x,
+        kv,
+        q_weight,
+        k_weight,
+        pre,
+        norm_weight,
+        gate_eps=GATE_EPS,
+        clamp_value=LARGE_CLAMP_VAL,
+        norm_eps=NORM_EPS,
+        quant=False,
+    )
+    torch.testing.assert_close(out.float(), ref_out.float(), rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(y.float(), ref_y.float(), rtol=1e-2, atol=1e-2)
+
+    input_ids = torch.zeros(m, device="cuda", dtype=torch.int64)
+    with envs.SGLANG_OPT_SM103_ENGRAM_GATE_FUSED.override(True):
+        assert supports_engram_gate_combine_norm_sm103()
+        assert can_use_engram_gate_combine_norm_sm103(
+            x, kv, q_weight, k_weight, pre, norm_weight, None, input_ids=input_ids
+        )
+        assert not can_use_engram_gate_combine_norm_sm103(
+            x, kv, q_weight.cpu(), k_weight, pre, norm_weight, None
+        )
+        assert not can_use_engram_gate_combine_norm_sm103(
+            x, kv, q_weight, k_weight.cpu(), pre, norm_weight, None
+        )
+        assert not can_use_engram_gate_combine_norm_sm103(
+            x, kv, q_weight, k_weight, pre, norm_weight, None, input_ids=input_ids.cpu()
+        )
+    with pytest.raises(ValueError, match="image_token_id"):
+        engram_gate_combine_norm_sm103(
+            x,
+            kv,
+            q_weight,
+            k_weight,
+            pre,
+            norm_weight,
+            gate_eps=GATE_EPS,
+            clamp_value=CLAMP_VAL,
+            norm_eps=NORM_EPS,
+            input_ids=input_ids,
+        )
+    with pytest.raises(RuntimeError):
+        engram_gate_combine_norm_sm103(
+            x,
+            kv,
+            q_weight.cpu(),
+            k_weight.cpu(),
+            pre,
+            norm_weight,
+            gate_eps=GATE_EPS,
+            clamp_value=CLAMP_VAL,
+            norm_eps=NORM_EPS,
+        )
+    with pytest.raises(RuntimeError):
+        engram_gate_combine_norm_sm103(
+            x,
+            kv,
+            q_weight,
+            k_weight,
+            pre,
+            norm_weight,
+            gate_eps=GATE_EPS,
+            clamp_value=CLAMP_VAL,
+            norm_eps=NORM_EPS,
+            input_ids=input_ids.cpu(),
+            image_token_id=128001,
+        )
 
 
 if __name__ == "__main__":

@@ -4726,6 +4726,7 @@ class DeepseekV4Model(nn.Module):
                                 else mhc.HcNormed(normalized)
                             )
                             state = mhc.HcState(residual_out, state.pre, pre_out)
+                            del residual_out, normalized, q, sf, pre_out
                             if _is_cuda:
                                 hidden_states = residual_batch.set_written(
                                     state, forward_batch

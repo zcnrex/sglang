@@ -445,32 +445,28 @@ struct EngramGateCombineNormSm103 {
     TensorMatcher({m_sym, 4}).with_dtype<float>().with_device(dev).verify(pre);
     TensorMatcher({5120}).with_dtype<bf16_t>().with_device(dev).verify(norm_weight);
 
-    int64_t const rows = m_sym.unwrap();
-    if (rows == 0) {
-      return;
-    }
-
-    bool const qw_fp32 = (q_weight.dtype().code == kDLFloat && q_weight.dtype().bits == 32);
-    bool const kw_fp32 = (k_weight.dtype().code == kDLFloat && k_weight.dtype().bits == 32);
-    bool const qw_bf16 = (q_weight.dtype().code == kDLBfloat && q_weight.dtype().bits == 16);
-    bool const kw_bf16 = (k_weight.dtype().code == kDLBfloat && k_weight.dtype().bits == 16);
-    RuntimeCheck((qw_fp32 && kw_fp32) || (qw_bf16 && kw_bf16), "q_weight and k_weight must match (bf16 or fp32)");
-    RuntimeCheck(
-        q_weight.ndim() == 2 && q_weight.size(0) == 4 && q_weight.size(1) == 5120 && q_weight.stride(0) == 5120 &&
-            q_weight.stride(1) == 1 && k_weight.ndim() == 2 && k_weight.size(0) == 4 && k_weight.size(1) == 5120 &&
-            k_weight.stride(0) == 5120 && k_weight.stride(1) == 1,
-        "q_weight and k_weight must be contiguous [4, 5120]");
+    auto weight_dtype = SymbolicDType{};
+    TensorMatcher({4, 5120})
+        .with_dtype<bf16_t, fp32_t>(weight_dtype)
+        .with_device(dev)
+        .verify(q_weight)
+        .verify(k_weight);
+    bool const qw_fp32 = weight_dtype.is_type<fp32_t>();
 
     bool const has_ids = ids.has_value();
     bool ids_is_int32 = false;
     void const* ids_ptr = nullptr;
     if (has_ids) {
+      auto ids_dtype = SymbolicDType{};
       auto const idv = ids.value();
-      RuntimeCheck(idv.ndim() == 1 && idv.size(0) == rows && idv.stride(0) == 1, "ids must be contiguous [rows]");
-      ids_is_int32 = (idv.dtype().code == kDLInt && idv.dtype().bits == 32);
-      bool const ids_is_int64 = (idv.dtype().code == kDLInt && idv.dtype().bits == 64);
-      RuntimeCheck(ids_is_int32 || ids_is_int64, "ids must be int32 or int64");
+      TensorMatcher({m_sym}).with_dtype<int32_t, int64_t>(ids_dtype).with_device(dev).verify(idv);
+      ids_is_int32 = ids_dtype.is_type<int32_t>();
       ids_ptr = idv.data_ptr();
+    }
+
+    int64_t const rows = m_sym.unwrap();
+    if (rows == 0) {
+      return;
     }
 
     bool const write_output = output.has_value();
