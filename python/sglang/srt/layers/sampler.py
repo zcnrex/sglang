@@ -57,6 +57,27 @@ if is_cuda():
     top_k_top_p_sampling_from_probs = LazyImport(
         "flashinfer.sampling", "top_k_top_p_sampling_from_probs"
     )
+    _fi_log_probs = LazyImport("flashinfer.sampling", "log_probs")
+
+_FI_LOG_PROBS_OK: Optional[bool] = None
+_FI_LOG_PROBS_UNSUPPORTED_ERR: Optional[type[BaseException]] = None
+
+
+def _fi_log_probs_available() -> bool:
+    global _FI_LOG_PROBS_OK, _FI_LOG_PROBS_UNSUPPORTED_ERR
+    if not is_cuda():
+        return False
+    if _FI_LOG_PROBS_OK is None:
+        try:
+            _fi_log_probs._load()
+            from flashinfer.batch_invariant import BatchInvariantUnsupportedError
+
+            _FI_LOG_PROBS_UNSUPPORTED_ERR = BatchInvariantUnsupportedError
+            _FI_LOG_PROBS_OK = True
+        except (ImportError, AttributeError):
+            _FI_LOG_PROBS_OK = False
+    return _FI_LOG_PROBS_OK
+
 
 if is_musa() or is_xpu():
     from sgl_kernel import (
@@ -203,6 +224,7 @@ class Sampler(nn.Module):
         )
         sampling_mask_capture = None
 
+        greedy_logprobs_computed = False
         if sampling_info.facts.all_greedy:
             _trace_e2e_sampler("greedy_enter")
             if _use_aiter and not _disable_aiter_greedy_sample:
@@ -216,9 +238,36 @@ class Sampler(nn.Module):
                 "greedy_returned", output_shape=tuple(batch_next_token_ids.shape)
             )
             if return_logprob:
-                original_logprobs = logprobs = torch.nn.functional.log_softmax(
-                    logits, dim=-1
+                use_fi_log_probs = (
+                    is_cuda()
+                    and logits.is_cuda
+                    and logits.ndim == 2
+                    and logits.shape[0] > 0
+                    and logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
+                    and target_logprobs is None
+                    and not self.enable_deterministic
+                    and not sampling_info.facts.watermark
+                    and not any(x > 0 for x in top_logprobs_nums)
+                    and not any(x is not None for x in token_ids_logprobs)
+                    and _fi_log_probs_available()
                 )
+                if use_fi_log_probs:
+                    try:
+                        # Pass unscaled logits (temperature=None) so FlashInfer
+                        # computes only the selected token's log-prob without
+                        # materializing a full [batch, vocab] log_softmax buffer.
+                        selected_lp = _fi_log_probs(
+                            logits, batch_next_token_ids, temperature=None
+                        )
+                        selected_lp.clamp_(min=torch.finfo(logits.dtype).min)
+                        logits_output.next_token_logprobs = selected_lp
+                        greedy_logprobs_computed = True
+                    except _FI_LOG_PROBS_UNSUPPORTED_ERR:
+                        pass
+                if not greedy_logprobs_computed:
+                    original_logprobs = logprobs = torch.nn.functional.log_softmax(
+                        logits, dim=-1
+                    )
         else:
             simple_sampling_case = not sampling_info.facts.truncates
 
@@ -331,7 +380,7 @@ class Sampler(nn.Module):
                     logprobs = logprobs_via_logsoftmax_kernel
                 del probs
 
-        if return_logprob:
+        if return_logprob and not greedy_logprobs_computed:
             if target_logprobs is not None:
                 logprobs = target_logprobs
             elif SGLANG_RETURN_ORIGINAL_LOGPROB:
