@@ -80,7 +80,7 @@ def can_step_batch_reqs(reqs: Sequence[Req], server_args: Any) -> bool:
             return False
         if req.image_latent is not None or req.image_path is not None:
             return False
-        if req.condition_image is not None or req.lora_path is not None:
+        if req.condition_image is not None or req.lora is not None:
             return False
     return True
 
@@ -175,6 +175,7 @@ def run_step_batched_denoising(
     on_arrive: Callable[[], Sequence[StepBatchSlot]] | None = None,
     record_trajectory: bool = False,
     max_batch_rows: int | None = None,
+    dit_dtype: torch.dtype | None = None,
 ) -> list[StepBatchResult]:
     """Run denoising step-by-step across compatible requests with independent state.
 
@@ -183,6 +184,18 @@ def run_step_batched_denoising(
     are admitted cleanly at step boundaries. Results are returned ordered by
     ``request_index``.
     """
+    from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
+        QwenImagePipelineConfig,
+    )
+
+    if dit_dtype is None:
+        first_param = next(transformer.parameters(), None)
+        if first_param is None:
+            raise ValueError(
+                "dit_dtype must be provided when transformer has no parameters"
+            )
+        dit_dtype = first_param.dtype
+
     active: list[StepBatchSlot] = []
     pending: list[StepBatchSlot] = list(initial_slots)
     completed: dict[int, StepBatchResult] = {}
@@ -196,11 +209,12 @@ def run_step_batched_denoising(
         remaining: list[StepBatchSlot] = []
         for slot in pending:
             need = 2 if slot.do_cfg else 1
-            if (
-                max_batch_rows is not None
-                and active
-                and cur_rows + need > max_batch_rows
-            ):
+            if max_batch_rows is not None and need > max_batch_rows:
+                raise ValueError(
+                    f"Slot {slot.request_index} requires {need} rows, "
+                    f"exceeding max_batch_rows={max_batch_rows}"
+                )
+            if max_batch_rows is not None and cur_rows + need > max_batch_rows:
                 remaining.append(slot)
                 continue
             active.append(slot)
@@ -218,14 +232,21 @@ def run_step_batched_denoising(
 
         first = active[0]
         device = first.latents.device
-        target_dtype = first.cond_embeds.dtype
+        target_dtype = dit_dtype
         img_shape = first.img_shape
 
         hidden_states, enc_hidden, enc_mask, timestep, txt_seq_lens, row_spans = (
             _pack_step_inputs(active, device, target_dtype)
         )
-        # Same resolution across all active slots; compute RoPE once per max txt len.
+        # Same resolution across all active slots; build RoPE once per active step.
         img_shapes = [[img_shape] for _ in range(hidden_states.shape[0])]
+        freqs_cis, freqs_complex = QwenImagePipelineConfig.get_freqs_cis(
+            img_shapes,
+            txt_seq_lens,
+            transformer.pos_embed,
+            device,
+            target_dtype,
+        )
         with set_forward_context(current_timestep=step_iter, attn_metadata=None):
             noise_all = transformer(
                 hidden_states=hidden_states,
@@ -234,6 +255,8 @@ def run_step_batched_denoising(
                 timestep=timestep,
                 img_shapes=img_shapes,
                 txt_seq_lens=txt_seq_lens,
+                freqs_cis=freqs_cis,
+                freqs_complex=freqs_complex,
                 return_dict=False,
             )
         step_iter += 1
