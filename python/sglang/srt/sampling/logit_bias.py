@@ -20,7 +20,7 @@ _use_triton = is_cuda() or is_hip()
 if _use_triton:
     from sglang.kernels.ops.sampling.logit_bias import (
         add_logit_bias,
-        gather_logit_bias,
+        apply_logit_bias_from_store,
     )
 
 
@@ -63,6 +63,19 @@ class LogitBiasRows(NamedTuple):
         index = (self.rows, slice(None), self.token_ids)
         # In the bias's own dtype, so the sum rounds once to the logits dtype.
         logits[index] = (logits[index] + self.values[:, None]).to(logits.dtype)
+
+
+class LogitBiasStoreRows(NamedTuple):
+    """Direct view into `LogitBiasStore` for fused gather+add without temp tensors."""
+
+    buffer: torch.Tensor  # [2, capacity] int32
+    offsets: torch.Tensor  # [bs] int32
+    counts: torch.Tensor  # [bs] int32
+
+    def apply(self, logits: torch.Tensor, rows_per_request: int) -> None:
+        apply_logit_bias_from_store(
+            logits, self.buffer, self.offsets, self.counts, rows_per_request
+        )
 
 
 class LogitBiasStore:
@@ -141,9 +154,9 @@ class LogitBiasStore:
             return None
         num_entries = int(self.counts_host[slots].sum())
         if _use_triton and offsets.is_cuda:
-            return LogitBiasRows(
-                *gather_logit_bias(self.buffer, offsets, counts, num_entries)
-            )
+            if num_entries == 0:
+                return None
+            return LogitBiasStoreRows(self.buffer, offsets, counts)
         device = offsets.device
         counts = counts.long()
         rows = torch.repeat_interleave(counts, output_size=num_entries)
