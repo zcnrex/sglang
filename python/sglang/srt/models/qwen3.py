@@ -6,6 +6,7 @@ import torch
 from torch import nn
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.attention.prefix_mlp_plan import build_prefix_mlp_plan
 from sglang.kernels.ops.attention.qk_norm_rope import qk_norm_rope
 from sglang.kernels.ops.attention.table_qk_norm_rope import table_qk_norm_rope_
 from sglang.srt.environ import envs
@@ -74,6 +75,7 @@ from sglang.srt.utils import (
 from sglang.srt.utils.aiter import use_aiter
 
 Qwen3Config = None
+
 
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
@@ -708,6 +710,7 @@ class Qwen3DecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
         post_residual_addition: Optional[torch.Tensor] = None,
         capture_output=None,
+        prefix_mlp_plan: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
         attn_quant, ffn_quant = self._quant_formats(forward_batch, positions)
         if post_residual_addition is not None:
@@ -750,7 +753,15 @@ class Qwen3DecoderLayer(nn.Module):
                 else None
             ),
         )
-        hidden_states = self.mlp(hidden_states, forward_batch=forward_batch)
+        if prefix_mlp_plan is not None:
+            unique_idx, inv_idx = prefix_mlp_plan
+            mlp_out = self.mlp(
+                hidden_states.index_select(0, unique_idx),
+                forward_batch=forward_batch,
+            )
+            hidden_states = mlp_out.index_select(0, inv_idx)
+        else:
+            hidden_states = self.mlp(hidden_states, forward_batch=forward_batch)
         if _is_npu and get_cmo_stream():
             wait_cmo_stream()
         hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
@@ -772,6 +783,51 @@ class Qwen3Model(Qwen2Model):
             decoder_layer_type=Qwen3DecoderLayer,
             alt_stream=alt_stream,
         )
+        self.quant_config = quant_config
+
+    def _maybe_build_prefix_mlp_plan(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: Optional[torch.Tensor],
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        if forward_batch.forward_mode != ForwardMode.EXTEND:
+            return None
+        parallel = get_parallel()
+        if (
+            self.pp_group.world_size != 1
+            or parallel.tp_size != 1
+            or parallel.attn_dp_enabled
+            or input_embeds is not None
+            or self.quant_config is not None
+            or not hidden_states.is_cuda
+            or hidden_states.dtype != torch.bfloat16
+            or forward_batch.attn_cp_metadata is not None
+            or forward_batch.cross_attention_custom_mask is not None
+            or forward_batch.bidir_blocks is not None
+            or forward_batch.full_prefill_cuda_graph_capture
+            or forward_batch.prefix_mlp_candidate is False
+            or forward_batch.extend_seq_lens_cpu is None
+            or (
+                forward_batch.extend_prefix_lens_cpu is not None
+                and any(p != 0 for p in forward_batch.extend_prefix_lens_cpu)
+            )
+            or (
+                forward_batch.lora_ids is not None
+                and any(lid is not None for lid in forward_batch.lora_ids)
+            )
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        return build_prefix_mlp_plan(
+            input_ids,
+            positions,
+            forward_batch.extend_seq_lens_cpu,
+            forward_batch.extend_start_loc,
+            forward_batch.extend_seq_lens,
+        )
 
     def forward(
         self,
@@ -790,6 +846,13 @@ class Qwen3Model(Qwen2Model):
             hidden_states = self.layers[self.start_layer].attn_boundary.from_pp(
                 pp_proxy_tensors, forward_batch
             )
+        prefix_mlp_plan = self._maybe_build_prefix_mlp_plan(
+            input_ids,
+            positions,
+            hidden_states,
+            forward_batch,
+            input_embeds,
+        )
         aux_hidden_states = AuxHiddenStateList()
         for i in range(self.start_layer, self.end_layer):
             hidden_states = self.layers[i](
@@ -799,6 +862,7 @@ class Qwen3Model(Qwen2Model):
                 capture_output=aux_hidden_states.capture
                 if i in self.layers_to_capture
                 else None,
+                prefix_mlp_plan=prefix_mlp_plan,
             )
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
