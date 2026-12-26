@@ -381,7 +381,7 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         for offset in range(num_slots):
             slot = (self._fast_plan_cpu_idx + offset) % num_slots
             event = self._fast_plan_cpu_ring[slot][3]
-            if not self._fast_plan_cpu_recorded[slot] or event.query():
+            if event is None or not self._fast_plan_cpu_recorded[slot] or event.query():
                 self._fast_plan_cpu_idx = (slot + 1) % num_slots
                 qo_buf, kv_indptr_buf, kv_len_buf, _ = self._fast_plan_cpu_ring[slot]
                 return qo_buf, kv_indptr_buf, kv_len_buf, slot
@@ -396,8 +396,10 @@ class FlashInferMLAAttnBackend(AttentionBackend):
 
     def _record_fast_plan_cpu_slot(self, slot: Optional[int]) -> None:
         if slot is not None:
-            self._fast_plan_cpu_ring[slot][3].record()
-            self._fast_plan_cpu_recorded[slot] = True
+            event = self._fast_plan_cpu_ring[slot][3]
+            if event is not None:
+                event.record()
+                self._fast_plan_cpu_recorded[slot] = True
 
     def init_forward_metadata_out_graph(
         self,
