@@ -26,7 +26,12 @@ from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
     rowmajor_gemm,
     rowmajor_gemm_applies,
 )
+from sglang.kernels.ops.memory.ptr_table import make_ptr_table
+from sglang.kernels.ops.speculative.dspark.fused_kv_write import (
+    fused_kv_norm_rope_write,
+)
 from sglang.srt.utils import is_hip
+from sglang.srt.utils.device import get_device_sm
 
 _is_hip = is_hip()
 
@@ -342,6 +347,11 @@ class FusedKVMaterializeHelper:
         self.eps_values = torch.tensor(
             eps_values, dtype=torch.float32, device=self.device
         )
+        self._uniform_eps: Optional[float] = (
+            eps_values[0] if all(e == eps_values[0] for e in eps_values) else None
+        )
+        self._pool_meta_key: Optional[tuple] = None
+        self._pool_meta: Optional[torch.Tensor] = None
 
         if self.max_position_hint is not None:
             self._ensure_rope_cache(self.max_position_hint)
@@ -474,3 +484,132 @@ class FusedKVMaterializeHelper:
         )
         for layer_idx in range(self.n_layers):
             write_layer_kv(layer_idx, cache_k[layer_idx], cache_v[layer_idx])
+
+    def materialize_to_pool(
+        self,
+        ctx_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        k_buffers: List[torch.Tensor],
+        v_buffers: List[torch.Tensor],
+        locs: torch.Tensor,
+        *,
+        pool_dtype: torch.dtype,
+        commit_lens: Optional[torch.Tensor] = None,
+        locs_row_width: Optional[int] = None,
+    ) -> bool:
+        """Fuse projection epilogue: RMSNorm(K) + RoPE(K) + direct pool write.
+
+        Returns False when preconditions are not met so callers fall back to
+        ``materialize()``. Skips rejected verify rows before loading K/V/norm/RoPE
+        and eliminates the intermediate k/v workspace round-trip and per-layer
+        store launches.
+        """
+        if (
+            _is_hip
+            or self._uniform_eps is None
+            or not self.is_neox_style
+            or ctx_hidden.dtype != torch.bfloat16
+            or self.flat_kv_weight.dtype != torch.bfloat16
+            or pool_dtype not in (torch.bfloat16, torch.float8_e4m3fn)
+            or (
+                pool_dtype == torch.float8_e4m3fn
+                and (not ctx_hidden.is_cuda or get_device_sm() < 89)
+            )
+            or len(k_buffers) != self.n_layers
+            or len(v_buffers) != self.n_layers
+        ):
+            return False
+        total_ctx = ctx_hidden.shape[0]
+        if total_ctx == 0:
+            return True
+        if positions.ndim != 1:
+            positions = positions.reshape(-1)
+        if positions.numel() != total_ctx or locs.numel() != total_ctx:
+            return False
+        pass_dim = self.head_dim - self.rotary_dim
+        if not (
+            2 <= self.rotary_dim <= self.head_dim
+            and (self.head_dim & (self.head_dim - 1)) == 0
+            and (self.rotary_dim & (self.rotary_dim - 1)) == 0
+            and (pass_dim == 0 or (pass_dim & (pass_dim - 1)) == 0)
+        ):
+            return False
+        for l in range(self.n_layers):
+            kb, vb = k_buffers[l], v_buffers[l]
+            if (
+                kb.ndim != 3
+                or vb.ndim != 3
+                or kb.shape[1] != self.num_kv_heads
+                or kb.shape[2] != self.head_dim
+                or vb.shape[1] != self.num_kv_heads
+                or vb.shape[2] != self.head_dim
+                or kb.stride(2) != 1
+                or vb.stride(2) != 1
+                or kb.stride(1) != self.head_dim
+                or vb.stride(1) != self.head_dim
+            ):
+                return False
+
+        if ctx_hidden.device != self.device:
+            ctx_hidden = ctx_hidden.to(self.device, non_blocking=True)
+        if positions.device != self.device:
+            positions = positions.to(
+                device=self.device, dtype=torch.int64, non_blocking=True
+            )
+        max_position = (
+            self.max_position_hint
+            if self.max_position_hint is not None
+            else int(positions.max().item())
+        )
+        cos_sin_cache = self._ensure_rope_cache(max_position)
+
+        meta_key = tuple(
+            (kb.data_ptr(), vb.data_ptr(), kb.stride(0), vb.stride(0))
+            for kb, vb in zip(k_buffers, v_buffers)
+        )
+        if self._pool_meta_key != meta_key or self._pool_meta is None:
+            if torch.cuda.is_current_stream_capturing():
+                return False
+            self._pool_meta = make_ptr_table(
+                [list(row) for row in meta_key],
+                device=self.device,
+            )
+            self._pool_meta_key = meta_key
+
+        capturing = (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        )
+        if capturing:
+            proj_out_2d = None
+        else:
+            self._ensure_workspace(total_ctx, ctx_hidden.dtype)
+            assert self._proj_workspace is not None
+            proj_out_2d = self._proj_workspace[:total_ctx]
+
+        if self._mm_out_supported and proj_out_2d is not None:
+            try:
+                torch.mm(ctx_hidden, self.flat_kv_weight.t(), out=proj_out_2d)
+            except Exception:
+                self._mm_out_supported = False
+                proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight.t())
+        else:
+            proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight.t())
+
+        fused_kv_norm_rope_write(
+            proj_out_2d.view(total_ctx, self.n_layers, self.layer_out_dim),
+            self._pool_meta,
+            self.k_norm_weights,
+            cos_sin_cache,
+            positions,
+            locs.reshape(-1),
+            self.n_layers,
+            self.kv_size,
+            self.head_dim,
+            self._uniform_eps,
+            commit_lens=commit_lens,
+            locs_row_width=locs_row_width,
+            is_neox_style=True,
+            rotary_dim=self.rotary_dim,
+            write_fp8_e4m3=pool_dtype == torch.float8_e4m3fn,
+        )
+        return True

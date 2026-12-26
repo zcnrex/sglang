@@ -50,6 +50,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
 from sglang.srt.mem_cache.memory_pool import (
     KVWriteLoc,
+    MHATokenToKVPool,
     layer_window_locs,
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend
@@ -3355,6 +3356,59 @@ class DFlashWorkerV2(BaseSpecWorker):
                     attn.k_scale,
                     attn.v_scale,
                 )
+
+        if (
+            type(token_to_kv_pool) is MHATokenToKVPool
+            and ctx_swa_cache_loc is None
+            and token_to_kv_pool.page_size == 1
+            and token_to_kv_pool.dtype in (torch.bfloat16, torch.float8_e4m3fn)
+        ):
+            routers = [
+                token_to_kv_pool.layer_router.layer(layer.self_attn.attn.layer_id)
+                for layer in self.draft_model.layers
+            ]
+            if all(r.plain for r in routers) and all(
+                layer.self_attn.attn.k_scale is None
+                and layer.self_attn.attn.v_scale is None
+                for layer in self.draft_model.layers
+            ):
+                k_buffers = [
+                    token_to_kv_pool.k_buffer[
+                        layer.self_attn.attn.layer_id - token_to_kv_pool.start_layer
+                    ].view(token_to_kv_pool.dtype)
+                    for layer in self.draft_model.layers
+                ]
+                v_buffers = [
+                    token_to_kv_pool.v_buffer[
+                        layer.self_attn.attn.layer_id - token_to_kv_pool.start_layer
+                    ].view(token_to_kv_pool.dtype)
+                    for layer in self.draft_model.layers
+                ]
+                locs_for_write = (
+                    ctx_cache_loc_2d
+                    if ctx_cache_loc_2d is not None and commit_lens is not None
+                    else ctx_cache_loc
+                )
+                row_width = (
+                    ctx_cache_loc_2d.shape[1]
+                    if ctx_cache_loc_2d is not None and commit_lens is not None
+                    else None
+                )
+                if self._fused_kv_helper.materialize_to_pool(
+                    ctx_hidden=ctx_hidden,
+                    positions=ctx_positions,
+                    k_buffers=k_buffers,
+                    v_buffers=v_buffers,
+                    locs=locs_for_write,
+                    pool_dtype=token_to_kv_pool.dtype,
+                    commit_lens=(
+                        commit_lens
+                        if ctx_cache_loc_2d is not None and commit_lens is not None
+                        else None
+                    ),
+                    locs_row_width=row_width,
+                ):
+                    return
 
         self._fused_kv_helper.materialize(
             ctx_hidden=ctx_hidden,
