@@ -431,14 +431,11 @@ class Gemma4VisionPatchEmbedder(nn.Module):
         self, patch_positions: torch.Tensor, padding_positions: torch.Tensor
     ) -> torch.Tensor:
         clamped_positions = patch_positions.clamp(min=0)
-        one_hot = F.one_hot(clamped_positions, num_classes=self.position_embedding_size)
-        one_hot = one_hot.permute(0, 2, 1, 3).to(self.position_embedding_table)
-        position_embeddings = one_hot @ self.position_embedding_table
-        position_embeddings = position_embeddings.sum(dim=1)
-        position_embeddings = torch.where(
-            padding_positions.unsqueeze(-1), 0.0, position_embeddings
+        position_embeddings = (
+            self.position_embedding_table[0][clamped_positions[..., 0]]
+            + self.position_embedding_table[1][clamped_positions[..., 1]]
         )
-        return position_embeddings
+        return position_embeddings.masked_fill_(padding_positions.unsqueeze(-1), 0.0)
 
     def _patch_projection(self, pixel_values: torch.Tensor) -> torch.Tensor:
         """Project pre-patchified pixels into model space.
