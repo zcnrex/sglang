@@ -84,17 +84,32 @@ def _allocate_token_bitmask(vocab_size: int, batch_size: int) -> torch.Tensor:
     )
 
 
-def _apply_token_bitmask(logits: torch.Tensor, vocab_mask: torch.Tensor) -> None:
+def _apply_token_bitmask(
+    logits: torch.Tensor,
+    vocab_mask: torch.Tensor,
+    indices: Optional[torch.Tensor] = None,
+) -> None:
     if logits.device.type in {"cuda", "xpu", "musa", "mlu"}:
         if _is_hip:
+            if indices is not None:
+                raise RuntimeError("Compacted XGrammar bitmask is not supported on HIP")
             apply_token_bitmask_inplace_cuda(logits, vocab_mask)
         else:
-            apply_token_bitmask_inplace_triton(logits, vocab_mask)
+            apply_token_bitmask_inplace_triton(
+                logits,
+                vocab_mask,
+                indices=indices,
+                compact_bitmask=indices is not None,
+            )
     elif logits.device.type == "npu":
+        if indices is not None:
+            raise RuntimeError("Compacted XGrammar bitmask is not supported on NPU")
         from sgl_kernel_npu.operators.sampler import apply_token_bitmask
 
         apply_token_bitmask(logits, vocab_mask)
     elif logits.device.type == "cpu":
+        if indices is not None:
+            raise RuntimeError("Compacted XGrammar bitmask is not supported on CPU")
         # Used by the MLX backend, which builds its additive mask rows
         # on the CPU before inserting them into the lazy graph.
         from xgrammar import apply_token_bitmask_inplace
@@ -206,8 +221,13 @@ class XGrammarGrammar(BaseGrammarObject):
     def move_vocab_mask(vocab_mask: torch.Tensor, device) -> torch.Tensor:
         return vocab_mask.to(device, non_blocking=True)
 
-    def apply_vocab_mask(self, logits: torch.Tensor, vocab_mask: torch.Tensor) -> None:
-        _apply_token_bitmask(logits, vocab_mask)
+    def apply_vocab_mask(
+        self,
+        logits: torch.Tensor,
+        vocab_mask: torch.Tensor,
+        indices: Optional[torch.Tensor] = None,
+    ) -> None:
+        _apply_token_bitmask(logits, vocab_mask, indices=indices)
 
     def copy(self):
         matcher = GrammarMatcher(

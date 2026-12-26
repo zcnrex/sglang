@@ -21,6 +21,7 @@ def apply_token_bitmask_inplace_kernel(
     bitmask_strides,
     NUM_SMS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    COMPACT_BITMASK: tl.constexpr = False,
 ):
     """Apply a bitmask to logits in-place using Triton. The bitmask is a 01 bitwise compressed tensor,
     where 0 means the token is masked and 1 means the token is not masked. After applying the bitmask,
@@ -67,8 +68,9 @@ def apply_token_bitmask_inplace_kernel(
         bitmask_offsets = block_offset // 32 + tl.arange(0, BLOCK_SIZE // 32)
         vocab_mask = offsets < vocab_size
         packed_bitmask_mask = bitmask_offsets < bitmask_strides
+        bitmask_row = row_id if COMPACT_BITMASK else batch_id
         packed_bitmask = tl.load(
-            bitmask_ptr + batch_id * bitmask_strides + bitmask_offsets,
+            bitmask_ptr + bitmask_row * bitmask_strides + bitmask_offsets,
             packed_bitmask_mask,
         )
         bitmask = ((packed_bitmask[:, None] >> (tl.arange(0, 32)[None, :])) & 1) == 0
@@ -85,6 +87,7 @@ def apply_token_bitmask_inplace_triton(
     logits: torch.Tensor,
     bitmask: torch.Tensor,
     indices: Optional[Union[List[int], torch.Tensor]] = None,
+    compact_bitmask: bool = False,
 ):
     NUM_SMS = get_device_core_count()
     BLOCK_SIZE = 4096
@@ -110,14 +113,30 @@ def apply_token_bitmask_inplace_triton(
     vocab_size = min(logits_shape[1], bitmask_shape[1] * BITS_PER_BLOCK)
 
     num_rows = None
-    if isinstance(indices, list) or isinstance(indices, torch.Tensor):
+    if isinstance(indices, torch.Tensor):
+        if (
+            indices.device != logits.device
+            or indices.dtype != torch.int32
+            or not indices.is_contiguous()
+        ):
+            indices = indices.to(device=logits.device, dtype=torch.int32).contiguous()
+        num_rows = indices.shape[0]
+    elif isinstance(indices, list):
         indices = torch.tensor(indices, dtype=torch.int32, device=logits.device)
         num_rows = indices.shape[0]
     else:
+        assert not compact_bitmask, "compact_bitmask=True requires indices"
         assert logits_shape[0] == bitmask_shape[0], (
             f"batch size mismatch: logits {logits_shape[0]} vs bitmask {bitmask_shape[0]}"
         )
         num_rows = logits_shape[0]
+
+    if compact_bitmask:
+        assert bitmask_shape[0] == num_rows, (
+            f"compact bitmask row mismatch: indices {num_rows} vs bitmask {bitmask_shape[0]}"
+        )
+    if num_rows == 0:
+        return
 
     if NUM_SMS > 0:
         grid = (NUM_SMS,)
@@ -136,6 +155,7 @@ def apply_token_bitmask_inplace_triton(
         bitmask_shape[1],
         NUM_SMS,
         BLOCK_SIZE,
+        COMPACT_BITMASK=compact_bitmask,
         num_warps=BLOCK_SIZE // 32 // (16 // logits.element_size()),
         num_stages=3,
     )
