@@ -45,6 +45,50 @@ logger = logging.getLogger(__name__)
 _LLGUIDANCE_LOG_LEVEL = get_int_env_var("LLGUIDANCE_LOG_LEVEL", 1)
 
 
+_RING_SIZE = 2
+_CPU_BITMAP_RINGS: dict[int, tuple[int, list[Optional[torch.Tensor]]]] = {}
+_GPU_BITMAP_RINGS: dict[
+    tuple[torch.device, int], tuple[int, list[Optional[torch.Tensor]]]
+] = {}
+
+
+def _get_ring_cpu_bitmask(batch_size: int, vocab_size: int) -> torch.Tensor:
+    vocab_words = (vocab_size + 31) // 32
+    cursor, slots = _CPU_BITMAP_RINGS.get(vocab_words, (0, [None] * _RING_SIZE))
+    slot_idx = cursor % _RING_SIZE
+    _CPU_BITMAP_RINGS[vocab_words] = (cursor + 1, slots)
+    buf = slots[slot_idx]
+    if buf is None or buf.shape[0] < batch_size:
+        new_rows = batch_size if buf is None else max(batch_size, buf.shape[0])
+        buf = allocate_token_bitmask(new_rows, vocab_size)
+        slots[slot_idx] = buf
+        return buf[:batch_size]
+    view = buf[:batch_size]
+    view.fill_(-1)
+    return view
+
+
+def _move_ring_gpu_bitmask(vocab_mask: torch.Tensor, device) -> torch.Tensor:
+    target = torch.device(device)
+    if target.type == "cpu":
+        return vocab_mask
+    batch_size, vocab_words = vocab_mask.shape
+    key = (target, vocab_words)
+    cursor, slots = _GPU_BITMAP_RINGS.get(key, (0, [None] * _RING_SIZE))
+    slot_idx = cursor % _RING_SIZE
+    _GPU_BITMAP_RINGS[key] = (cursor + 1, slots)
+    buf = slots[slot_idx]
+    if buf is None or buf.shape[0] < batch_size:
+        new_rows = batch_size if buf is None else max(batch_size, buf.shape[0])
+        buf = torch.empty(
+            (new_rows, vocab_words), dtype=vocab_mask.dtype, device=target
+        )
+        slots[slot_idx] = buf
+    view = buf[:batch_size]
+    view.copy_(vocab_mask, non_blocking=True)
+    return view
+
+
 @cache
 def _get_or_init_mask_executor() -> LLExecutor:
     return LLExecutor()
@@ -193,11 +237,11 @@ class GuidanceGrammar(BaseGrammarObject):
     def allocate_vocab_mask(
         self, vocab_size: int, batch_size: int, device
     ) -> torch.Tensor:
-        return allocate_token_bitmask(batch_size, self.llguidance_tokenizer.vocab_size)
+        return _get_ring_cpu_bitmask(batch_size, self.llguidance_tokenizer.vocab_size)
 
     @staticmethod
     def move_vocab_mask(vocab_mask: torch.Tensor, device) -> torch.Tensor:
-        return vocab_mask.to(device, non_blocking=True)
+        return _move_ring_gpu_bitmask(vocab_mask, device)
 
     @staticmethod
     def apply_vocab_mask(logits: torch.Tensor, vocab_mask: torch.Tensor) -> None:

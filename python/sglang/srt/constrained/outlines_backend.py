@@ -15,7 +15,8 @@
 
 import json
 import logging
-from typing import Dict, Optional, Union
+from collections import OrderedDict
+from typing import Dict, Optional, Tuple, Union
 
 import interegular
 import torch
@@ -41,13 +42,55 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
+_DEFAULT_BITMAP_CACHE_BYTES = 64 * 1024 * 1024
+
+
+class _DeviceBitmapCache:
+    """Byte-bounded LRU cache of per-state boolean vocab masks on device."""
+
+    def __init__(self, max_bytes: int = _DEFAULT_BITMAP_CACHE_BYTES) -> None:
+        self.max_bytes = max_bytes
+        self.used_bytes = 0
+        self._entries: OrderedDict[Tuple[torch.device, int], torch.Tensor] = (
+            OrderedDict()
+        )
+
+    def get(self, device: torch.device, state: int) -> Optional[torch.Tensor]:
+        key = (device, state)
+        row = self._entries.get(key)
+        if row is not None:
+            self._entries.move_to_end(key)
+        return row
+
+    def put(self, device: torch.device, state: int, row: torch.Tensor) -> None:
+        nbytes = row.nbytes
+        if nbytes > self.max_bytes:
+            return
+        key = (device, state)
+        old = self._entries.pop(key, None)
+        if old is not None:
+            self.used_bytes -= old.nbytes
+        while self._entries and self.used_bytes + nbytes > self.max_bytes:
+            _, evicted = self._entries.popitem(last=False)
+            self.used_bytes -= evicted.nbytes
+        self._entries[key] = row
+        self.used_bytes += nbytes
+
+
 class OutlinesGrammar(BaseGrammarObject):
     copy_is_independent = True
 
-    def __init__(self, guide: RegexGuide) -> None:
+    def __init__(
+        self,
+        guide: RegexGuide,
+        bitmap_cache: Optional[_DeviceBitmapCache] = None,
+    ) -> None:
         super().__init__()
         self.guide = guide
         self.state = 0
+        self._bitmap_cache = (
+            bitmap_cache if bitmap_cache is not None else _DeviceBitmapCache()
+        )
 
     def accept_token(self, token: int):
         self.state = self.guide.get_next_state(self.state, token)
@@ -72,19 +115,26 @@ class OutlinesGrammar(BaseGrammarObject):
         return vocab_mask
 
     def fill_vocab_mask(self, vocab_mask: torch.Tensor, idx: int) -> None:
+        device = vocab_mask.device
+        cached = self._bitmap_cache.get(device, self.state)
+        row = vocab_mask[idx]
+        if cached is not None and cached.shape == row.shape:
+            row.copy_(cached)
+            return
         tokens = torch.tensor(
             self.guide.get_next_instruction(self.state).tokens, dtype=torch.int64
-        ).to(vocab_mask.device, non_blocking=True)
-        vocab_mask = vocab_mask[idx]
-        vocab_mask.fill_(1)
-        vocab_mask.scatter_(0, tokens, torch.zeros_like(tokens, dtype=torch.bool))
+        ).to(device, non_blocking=True)
+        row.fill_(True)
+        row.scatter_(0, tokens, False)
+        if row.nbytes <= self._bitmap_cache.max_bytes:
+            self._bitmap_cache.put(device, self.state, row.clone())
 
     @staticmethod
     def apply_vocab_mask(logits: torch.Tensor, vocab_mask: torch.Tensor):
         logits.masked_fill_(vocab_mask, float("-inf"))
 
     def copy(self):
-        return OutlinesGrammar(self.guide)
+        return OutlinesGrammar(self.guide, bitmap_cache=self._bitmap_cache)
 
 
 class OutlinesGrammarBackend(BaseGrammarBackend):

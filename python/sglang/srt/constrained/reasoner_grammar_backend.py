@@ -32,11 +32,14 @@ from sglang.srt.sampling.sampling_params import (
     ANSWER_FRAME_ALLOWS_TOOLS,
     ANSWER_FRAME_OFF,
 )
+from sglang.srt.utils.device import is_pin_memory_available
 from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 
 from .base_grammar_backend import (
     BaseGrammarBackend,
     BaseGrammarObject,
+    GrammarMask,
+    GrammarRow,
     InvalidGrammarObject,
 )
 
@@ -430,6 +433,23 @@ class ReasonerGrammarObject(BaseGrammarObject):
         if self._is_generation() and self.grammar is not None:
             self.grammar.fill_vocab_mask(vocab_mask, idx)
 
+    def strict_think_mask_spec(self) -> Optional[Tuple[str, Sequence[int]]]:
+        """Return a sparse mask descriptor when this row only applies strict thinking filters."""
+        if (
+            type(self) is not ReasonerGrammarObject
+            or self.grammar is not None
+            or self._awaits_opener
+            or self._can_complete_rejected_tool_start()
+        ):
+            return None
+        if not self._is_thinking() or not self.enable_token_filter:
+            return ("noop", ())
+        if self._can_think_more():
+            if self.think_excluded_token_ids:
+                return ("ban", self.think_excluded_token_ids)
+            return ("noop", ())
+        return ("allow", (self.think_end_ids[self._matched_think_end_tokens],))
+
     def allocate_vocab_mask(self, vocab_size, batch_size, device):
         if self.grammar is not None:
             return self.grammar.allocate_vocab_mask(vocab_size, batch_size, device)
@@ -617,6 +637,68 @@ class ErgoReasonerGrammarObject(ReasonerGrammarObject):
         n._grammar_tokens, n._reopen_stack = self._grammar_tokens, [*self._reopen_stack]
         n._grammar_steps = [*self._grammar_steps]
         return n
+
+
+class _StrictThinkMaskApplier:
+    """Applies sparse strict-thinking banned/forced token masks directly on logits."""
+
+    @staticmethod
+    def apply_vocab_mask(logits: torch.Tensor, vocab_mask) -> None:
+        if vocab_mask is None:
+            return
+        rows, cols, n_ban = vocab_mask
+        if n_ban:
+            logits.index_put_(
+                (rows[:n_ban], cols[:n_ban]),
+                logits.new_full((), -float("inf")),
+            )
+        if n_ban < rows.numel():
+            allow_rows = rows[n_ban:]
+            allow_cols = cols[n_ban:]
+            saved = logits[allow_rows, allow_cols].clone()
+            logits.index_fill_(0, allow_rows, -float("inf"))
+            logits.index_put_((allow_rows, allow_cols), saved)
+
+
+_STRICT_THINK_APPLIER = _StrictThinkMaskApplier()
+
+
+def try_build_strict_think_grammar_mask(
+    entries: List[GrammarRow],
+    device,
+) -> Tuple[bool, Optional[GrammarMask]]:
+    """Build a sparse GrammarMask when every active entry is strict-thinking-only."""
+    if not entries:
+        return True, None
+    ban_rows: List[int] = []
+    ban_cols: List[int] = []
+    allow_rows: List[int] = []
+    allow_cols: List[int] = []
+    for entry in entries:
+        g = entry.grammar
+        if type(g) is not ReasonerGrammarObject:
+            return False, None
+        spec = g.strict_think_mask_spec()
+        if spec is None:
+            return False, None
+        kind, token_ids = spec
+        if kind == "ban":
+            ban_rows.extend([entry.row] * len(token_ids))
+            ban_cols.extend(token_ids)
+        elif kind == "allow":
+            allow_rows.append(entry.row)
+            allow_cols.append(token_ids[0])
+    n_ban = len(ban_rows)
+    if n_ban == 0 and not allow_rows:
+        return True, None
+    packed = torch.tensor(
+        [ban_rows + allow_rows, ban_cols + allow_cols],
+        dtype=torch.int64,
+        pin_memory=(
+            torch.device(device).type == "cuda" and is_pin_memory_available(device)
+        ),
+    ).to(device, non_blocking=True)
+    return True, GrammarMask(_STRICT_THINK_APPLIER, (packed[0], packed[1], n_ban))
 
 
 class ReasonerGrammarBackend(BaseGrammarBackend):
