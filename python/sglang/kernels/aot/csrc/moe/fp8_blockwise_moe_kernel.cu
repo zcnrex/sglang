@@ -241,11 +241,12 @@ void launch_sm100_fp8_blockwise_scaled_group_mm(
       static_cast<const ElementAccumulator**>(b_scales_ptrs.data_ptr()),
       reinterpret_cast<typename ScheduleConfig::LayoutSFB*>(layout_sfb.data_ptr())};
 
-  cutlass::KernelHardwareInfo hw_info;
+  at::cuda::CUDAGuard device_guard{(char)a_ptrs.get_device()};
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(a_ptrs.get_device());
 
-  hw_info.device_id = 0;
-  // sm_count is the number of SMs on the current device, since we only support SM100 blackwell, so we set it to 148
-  hw_info.sm_count = 148;
+  cutlass::KernelHardwareInfo hw_info;
+  hw_info.device_id = a_ptrs.get_device();
+  hw_info.sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
   typename GemmKernel::EpilogueArguments epilogue_args{
       {},
       nullptr,
@@ -260,9 +261,6 @@ void launch_sm100_fp8_blockwise_scaled_group_mm(
       mainloop_args,
       epilogue_args,
       hw_info};
-
-  at::cuda::CUDAGuard device_guard{(char)a_ptrs.get_device()};
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(a_ptrs.get_device());
 
   auto can_implement_status = gemm_op.can_implement(args);
   TORCH_CHECK(can_implement_status == cutlass::Status::kSuccess, "Failed to implement GEMM");
