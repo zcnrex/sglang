@@ -1863,10 +1863,14 @@ def dflash_conv_prepare_applies(
     ):
         return False
     m, h = hidden_states.shape
+    if not (0 < m <= _DFLASH_CONV_MAX_M):
+        return False
+    tactic = _select_dflash_conv_tactic(m)
     return (
-        0 < m <= _DFLASH_CONV_MAX_M
-        and h % 256 == 0
+        h > 0
+        and h % (_CTA_K * tactic.split_k) == 0
         and num_groups % 16 == 0
+        and (4 * num_groups) % tactic.mma_m == 0
         and h // num_groups == 16
         and weight.shape == (4 * num_groups, h)
         and hidden_states.data_ptr() % 32 == 0
@@ -1895,6 +1899,12 @@ def run_dflash_conv_prepare(
     n = w_reordered.shape[0]
     if tactic is None:
         tactic = _select_dflash_conv_tactic(m)
+    validate_tactic(tactic, m, n, h)
+    if n % tactic.mma_m:
+        raise ValueError(
+            f"dflash_conv_prepare epilogue requires N={n} divisible by "
+            f"mma_m={tactic.mma_m}"
+        )
     out = _torch.empty_like(x)
     d1 = _torch.empty((m, 2 * num_groups), dtype=x.dtype, device=x.device)
 

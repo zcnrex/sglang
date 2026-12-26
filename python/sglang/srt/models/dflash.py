@@ -943,6 +943,12 @@ class DFlashGroupedConv(nn.Module):
                 .contiguous()
             )
             self._sm100_weight_version = weight._version
+            # ReplicatedLinear.weight_loader copies in place without bumping
+            # _version, and CUDA graphs hold this tensor's address directly.
+            self._derived_weight_cache_error = (
+                "Online weight updates are not supported while the SM100 DFlash "
+                "convolution prepare weight cache is active."
+            )
         return self._sm100_grouped_weight
 
     def _fused_applies(self, hidden_states: torch.Tensor) -> bool:
@@ -996,27 +1002,34 @@ class DFlashGroupedConv(nn.Module):
                 num_groups=self.num_groups,
             )
         if self._sm100_conv_prepare and hidden_states.is_cuda:
-            from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_epilogue import (
-                dflash_conv_prepare_applies,
-                run_dflash_conv_prepare,
-            )
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+            from sglang.srt.layers.quantization.unquant import get_bf16_gemm_backend
 
-            base0 = self.base_kernel[0]
-            if dflash_conv_prepare_applies(
-                hidden_states,
-                self.kernel_projection.weight,
-                base0,
-                block_size=self.block_size,
-                taps=self.taps,
-                num_groups=self.num_groups,
+            if (
+                get_bf16_gemm_backend().is_cutedsl()
+                and not is_batch_invariant_mode_enabled()
             ):
-                return run_dflash_conv_prepare(
-                    self._get_sm100_grouped_weight(),
+                from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_epilogue import (
+                    dflash_conv_prepare_applies,
+                    run_dflash_conv_prepare,
+                )
+
+                base0 = self.base_kernel[0]
+                if dflash_conv_prepare_applies(
                     hidden_states,
+                    self.kernel_projection.weight,
                     base0,
                     block_size=self.block_size,
+                    taps=self.taps,
                     num_groups=self.num_groups,
-                )
+                ):
+                    return run_dflash_conv_prepare(
+                        self._get_sm100_grouped_weight(),
+                        hidden_states,
+                        base0,
+                        block_size=self.block_size,
+                        num_groups=self.num_groups,
+                    )
         coefficients = self.kernel_projection(hidden_states)[0].reshape(
             *hidden_states.shape[:-1], 2, self.taps, self.num_groups
         )
