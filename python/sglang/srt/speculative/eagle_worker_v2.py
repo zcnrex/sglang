@@ -943,19 +943,26 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self.topk == 1
             and topk_index.shape[0] <= self._topk1_parents_prealloc.shape[0]
         )
-        # Materialize the chain directly only when the Triton kernel can write
-        # every subsequent column. Other topk=1 paths retain the token list and
-        # assemble it with one final cat instead of launching a copy per step.
+        fused_hot_token_map = (
+            self.hot_token_id is not None
+            and self.hot_token_id.ndim == 1
+            and self.hot_token_id.is_contiguous()
+            and self.hot_token_id.dtype in (torch.int32, torch.int64)
+        )
+        # Materialize the chain directly when the Triton kernel can write
+        # every subsequent column (including optional hot-vocab mapping).
+        # Other topk=1 paths retain the token list and assemble it with one
+        # final cat instead of launching a copy per step.
         draft_tokens_topk1 = None
         if (
             topk1_chain_fits
             and (_is_cuda or _is_hip)
-            and self.hot_token_id is None
+            and (self.hot_token_id is None or fused_hot_token_map)
             and not needs_draft_probs
         ):
             draft_tokens_topk1 = torch.empty(
                 (topk_index.shape[0], self.speculative_num_steps),
-                dtype=topk_index.dtype,
+                dtype=torch.long if fused_hot_token_map else topk_index.dtype,
                 device=topk_index.device,
             )
             draft_tokens_topk1[:, :1].copy_(topk_index)
@@ -964,6 +971,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         captured_fold = fold = forward_batch.draft_step_fold
         if (
             draft_tokens_topk1 is None
+            or self.hot_token_id is not None
             or forward_batch.mm_input_embeds is not None
             or forward_batch.return_logprob
         ):
@@ -991,6 +999,19 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             for i in range(self.speculative_num_steps):
                 if draft_tokens_topk1 is not None:
                     input_ids = topk_index.flatten()
+                elif i == self.speculative_num_steps - 1:
+                    # Final step only needs subtree scores and token IDs for
+                    # organize_draft_results; skip parent filtering, hidden
+                    # state gather, and the unused trailing parent entry.
+                    if i == 0:
+                        score_list.append(topk_p.unsqueeze(1))
+                        token_list.append(topk_index)
+                    else:
+                        score_list.append(
+                            scores.unsqueeze(2) * topk_p.view(-1, self.topk, self.topk)
+                        )
+                        token_list.append(topk_index.view(-1, self.topk * self.topk))
+                    break
                 else:
                     input_ids, hidden_states, scores, tree_info = select_top_k_tokens(
                         i, topk_p, topk_index, hidden_states, scores, self.topk
@@ -1029,6 +1050,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 maybe_detect_inf(
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
+                hot_token_mapped = False
                 if needs_draft_probs:
                     probs, topk_p, topk_index = sample_draft_proposal(
                         logits_output.next_token_logits,
@@ -1051,11 +1073,20 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                             mrope,
                         )
                     elif _is_cuda or _is_hip:
+                        hot_token_mapped = (
+                            fused_hot_token_map
+                            and draft_tokens_topk1 is not None
+                            and self.hot_token_id.shape[0]
+                            >= logits_output.next_token_logits.shape[-1]
+                        )
                         topk_p, topk_index = draft_topk1_postprocess(
                             logits_output.next_token_logits,
                             forward_batch.positions,
                             draft_tokens_topk1,
                             i + 1,
+                            hot_token_id=(
+                                self.hot_token_id if hot_token_mapped else None
+                            ),
                         )
                     else:
                         topk_index = torch.argmax(
@@ -1073,14 +1104,21 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.positions.add_(1)
                 if self.draft_runner.model_config.model_is_mrope and mrope is None:
                     forward_batch.mrope_positions.add_(1)
+                oob_limit = (
+                    self.target_vocab_size
+                    if hot_token_mapped
+                    else logits_output.next_token_logits.shape[-1]
+                )
                 maybe_detect_oob(
                     topk_index,
                     0,
-                    logits_output.next_token_logits.shape[-1],
-                    f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+                    oob_limit,
+                    f"draft_forward step {i}: topk_index OOB vs vocab_size={oob_limit}",
                 )
-                if self.hot_token_id is not None:
+                if self.hot_token_id is not None and not hot_token_mapped:
                     topk_index = self.hot_token_id[topk_index]
+                    if draft_tokens_topk1 is not None:
+                        draft_tokens_topk1[:, i + 1 : i + 2].copy_(topk_index)
                 hidden_states = logits_output.hidden_states
         forward_batch.draft_step_fold = captured_fold
 
