@@ -36,6 +36,7 @@ from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import get_bool_env_var
 from sglang.srt.utils.device import (
     is_cuda,
+    is_flashinfer_available,
     is_gfx1250_supported,
     is_hip,
     is_musa,
@@ -59,24 +60,32 @@ if is_cuda():
     )
     _fi_log_probs = LazyImport("flashinfer.sampling", "log_probs")
 
-_FI_LOG_PROBS_OK: Optional[bool] = None
+_FI_LOG_PROBS_DEVICE_OK: Dict[torch.device, bool] = {}
 _FI_LOG_PROBS_UNSUPPORTED_ERR: Optional[type[BaseException]] = None
 
 
-def _fi_log_probs_available() -> bool:
-    global _FI_LOG_PROBS_OK, _FI_LOG_PROBS_UNSUPPORTED_ERR
-    if not is_cuda():
+def _fi_log_probs_supported(device: torch.device) -> bool:
+    cached = _FI_LOG_PROBS_DEVICE_OK.get(device)
+    if cached is not None:
+        return cached
+    if not is_cuda() or not is_flashinfer_available():
+        _FI_LOG_PROBS_DEVICE_OK[device] = False
         return False
-    if _FI_LOG_PROBS_OK is None:
-        try:
-            _fi_log_probs._load()
-            from flashinfer.batch_invariant import BatchInvariantUnsupportedError
+    try:
+        from flashinfer.batch_invariant import (
+            BatchInvariantUnsupportedError,
+            is_supported_device,
+        )
+        from flashinfer.batch_invariant.sampling.api import LSE_ROW_ARCHS
 
-            _FI_LOG_PROBS_UNSUPPORTED_ERR = BatchInvariantUnsupportedError
-            _FI_LOG_PROBS_OK = True
-        except (ImportError, AttributeError):
-            _FI_LOG_PROBS_OK = False
-    return _FI_LOG_PROBS_OK
+        global _FI_LOG_PROBS_UNSUPPORTED_ERR
+        _FI_LOG_PROBS_UNSUPPORTED_ERR = BatchInvariantUnsupportedError
+        _fi_log_probs._load()
+        ok = bool(is_supported_device(device, LSE_ROW_ARCHS))
+    except (ImportError, AttributeError):
+        ok = False
+    _FI_LOG_PROBS_DEVICE_OK[device] = ok
+    return ok
 
 
 if is_musa() or is_xpu():
@@ -163,8 +172,15 @@ class Sampler(nn.Module):
         )
         # In RL on-policy mode, we use log_softmax to compute logprobs to match the trainer.
         self.use_log_softmax_logprob = self.rl_on_policy_target is not None
-        self.use_ascend_backend = get_exec().kernel.sampling_backend == "ascend"
+        sampling_backend = get_exec().kernel.sampling_backend
+        self.use_ascend_backend = sampling_backend == "ascend"
         self.use_mlu_backend = get_device().device == "mlu"
+        self.use_fi_greedy_logprobs = (
+            is_cuda()
+            and is_flashinfer_available()
+            and sampling_backend == "flashinfer"
+            and not self.enable_deterministic
+        )
         self.sampling_mask_max_tokens = get_exec().features.sampling_mask_max_tokens
 
         self.output_logprob_processor = OutputLogprobProcessor()
@@ -239,17 +255,16 @@ class Sampler(nn.Module):
             )
             if return_logprob:
                 use_fi_log_probs = (
-                    is_cuda()
+                    self.use_fi_greedy_logprobs
                     and logits.is_cuda
                     and logits.ndim == 2
                     and logits.shape[0] > 0
                     and logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
                     and target_logprobs is None
-                    and not self.enable_deterministic
                     and not sampling_info.facts.watermark
                     and not any(x > 0 for x in top_logprobs_nums)
                     and not any(x is not None for x in token_ids_logprobs)
-                    and _fi_log_probs_available()
+                    and _fi_log_probs_supported(logits.device)
                 )
                 if use_fi_log_probs:
                     try:
