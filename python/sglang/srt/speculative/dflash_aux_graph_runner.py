@@ -10,18 +10,8 @@ from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_capture_stream,
 )
 
-# append(target_hidden, cache_loc, positions, cache_loc_2d, commit_lens, corrector_locs)
-AuxAppendFn = Callable[
-    [
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        Optional[torch.Tensor],
-    ],
-    None,
-]
+# append(target_hidden, cache_loc, positions, cache_loc_2d, commit_lens, corrector_locs[, swa_cache_loc])
+AuxAppendFn = Callable[..., None]
 
 
 class DFlashAuxGraphRunner:
@@ -36,6 +26,7 @@ class DFlashAuxGraphRunner:
         hidden_width: int,
         hidden_dtype: torch.dtype,
         with_corrector: bool,
+        with_swa: bool = False,
         device: torch.device,
         batched_small_copy: bool = False,
     ):
@@ -62,13 +53,16 @@ class DFlashAuxGraphRunner:
             if with_corrector
             else None
         )
+        self.swa_cache_loc = (
+            torch.zeros((rows,), dtype=torch.int64, device=device) if with_swa else None
+        )
         self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._pool = None
 
     def _run(self, bs: int) -> None:
         rows = bs * self.block_size
         cache_loc = self.cache_loc[:rows]
-        self._append(
+        args = (
             self.hidden[:rows],
             cache_loc,
             self.positions[:rows],
@@ -76,6 +70,10 @@ class DFlashAuxGraphRunner:
             self.commit_lens[:bs],
             self.corrector_locs[:rows] if self.corrector_locs is not None else None,
         )
+        if self.swa_cache_loc is not None:
+            self._append(*args, self.swa_cache_loc[:rows])
+        else:
+            self._append(*args)
 
     def capture(self) -> None:
         # A private pool: the graphs may replay on a side stream beside other graphs.
@@ -115,6 +113,7 @@ class DFlashAuxGraphRunner:
         positions: torch.Tensor,
         commit_lens: torch.Tensor,
         corrector_locs: Optional[torch.Tensor] = None,
+        swa_cache_loc: Optional[torch.Tensor] = None,
     ) -> torch.cuda.CUDAGraph:
         """Copy a batch into the static inputs and return the graph to replay."""
         bs = int(commit_lens.shape[0])
@@ -129,6 +128,13 @@ class DFlashAuxGraphRunner:
         if self.corrector_locs is not None:
             small_dsts.append(self.corrector_locs[:rows])
             small_srcs.append(corrector_locs)
+        if self.swa_cache_loc is not None:
+            if swa_cache_loc is None:
+                raise ValueError(
+                    "DFLASH aux graph runner with SWA requires swa_cache_loc."
+                )
+            small_dsts.append(self.swa_cache_loc[:rows])
+            small_srcs.append(swa_cache_loc)
         if not (self._batched_small_copy and try_small_copy(small_dsts, small_srcs)):
             for dst, src in zip(small_dsts, small_srcs):
                 dst.copy_(src)
@@ -140,6 +146,8 @@ class DFlashAuxGraphRunner:
             self.cache_loc[rows:padded_rows].zero_()
             if self.corrector_locs is not None:
                 self.corrector_locs[rows:padded_rows].zero_()
+            if self.swa_cache_loc is not None:
+                self.swa_cache_loc[rows:padded_rows].zero_()
         return self.graphs[bucket]
 
     def cleanup(self) -> None:
