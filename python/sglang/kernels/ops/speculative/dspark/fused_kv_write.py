@@ -23,6 +23,7 @@ def _fused_kv_norm_rope_write_kernel(
     EPS: tl.constexpr,
     HAS_COMMIT_LENS: tl.constexpr,
     IS_NEOX: tl.constexpr,
+    WRITE_FP8: tl.constexpr = False,
 ):
     t = tl.program_id(0).to(tl.int64)
     l = tl.program_id(1).to(tl.int64)
@@ -58,8 +59,12 @@ def _fused_kv_norm_rope_write_kernel(
         pass_ar = ROT + tl.arange(0, D - ROT)
         knw_pass = tl.load(knw_ptr + l * D + pass_ar).to(tl.float32)
 
-    k_buf = tl.load(meta_ptr + l * 4 + 0).to(tl.pointer_type(tl.bfloat16))
-    v_buf = tl.load(meta_ptr + l * 4 + 1).to(tl.pointer_type(tl.bfloat16))
+    if WRITE_FP8:
+        k_buf = tl.load(meta_ptr + l * 4 + 0).to(tl.pointer_type(tl.float8e4nv))
+        v_buf = tl.load(meta_ptr + l * 4 + 1).to(tl.pointer_type(tl.float8e4nv))
+    else:
+        k_buf = tl.load(meta_ptr + l * 4 + 0).to(tl.pointer_type(tl.bfloat16))
+        v_buf = tl.load(meta_ptr + l * 4 + 1).to(tl.pointer_type(tl.bfloat16))
     ks0 = tl.load(meta_ptr + l * 4 + 2)
     vs0 = tl.load(meta_ptr + l * 4 + 3)
 
@@ -72,16 +77,36 @@ def _fused_kv_norm_rope_write_kernel(
         k2 = tl.load(row + h * D + off2).to(tl.float32) * inv * knw2
         k1 = k1.to(tl.bfloat16).to(tl.float32)
         k2 = k2.to(tl.bfloat16).to(tl.float32)
-        o1 = k1 * cos - k2 * sin
-        o2 = k2 * cos + k1 * sin
-        tl.store(k_buf + loc * ks0 + h * D + off1, o1.to(tl.bfloat16))
-        tl.store(k_buf + loc * ks0 + h * D + off2, o2.to(tl.bfloat16))
+        o1 = (k1 * cos - k2 * sin).to(tl.bfloat16)
+        o2 = (k2 * cos + k1 * sin).to(tl.bfloat16)
+        if WRITE_FP8:
+            o1 = tl.where(o1 > 448.0, 448.0, o1).to(tl.bfloat16)
+            o1 = tl.where(o1 < -448.0, -448.0, o1).to(tl.bfloat16)
+            o2 = tl.where(o2 > 448.0, 448.0, o2).to(tl.bfloat16)
+            o2 = tl.where(o2 < -448.0, -448.0, o2).to(tl.bfloat16)
+            tl.store(k_buf + loc * ks0 + h * D + off1, o1.to(tl.float8e4nv))
+            tl.store(k_buf + loc * ks0 + h * D + off2, o2.to(tl.float8e4nv))
+        else:
+            tl.store(k_buf + loc * ks0 + h * D + off1, o1)
+            tl.store(k_buf + loc * ks0 + h * D + off2, o2)
         if ROT < D:
-            kp = tl.load(row + h * D + pass_ar).to(tl.float32) * inv * knw_pass
-            tl.store(k_buf + loc * ks0 + h * D + pass_ar, kp.to(tl.bfloat16))
+            kp = (tl.load(row + h * D + pass_ar).to(tl.float32) * inv * knw_pass).to(
+                tl.bfloat16
+            )
+            if WRITE_FP8:
+                kp = tl.where(kp > 448.0, 448.0, kp).to(tl.bfloat16)
+                kp = tl.where(kp < -448.0, -448.0, kp).to(tl.bfloat16)
+                tl.store(k_buf + loc * ks0 + h * D + pass_ar, kp.to(tl.float8e4nv))
+            else:
+                tl.store(k_buf + loc * ks0 + h * D + pass_ar, kp)
 
         v = tl.load(row + KV + h * D + d_ar)
-        tl.store(v_buf + loc * vs0 + h * D + d_ar, v)
+        if WRITE_FP8:
+            v = tl.where(v > 448.0, 448.0, v).to(tl.bfloat16)
+            v = tl.where(v < -448.0, -448.0, v).to(tl.bfloat16)
+            tl.store(v_buf + loc * vs0 + h * D + d_ar, v.to(tl.float8e4nv))
+        else:
+            tl.store(v_buf + loc * vs0 + h * D + d_ar, v)
 
 
 def fused_kv_norm_rope_write(
@@ -99,6 +124,7 @@ def fused_kv_norm_rope_write(
     locs_row_width: Optional[int] = None,
     is_neox_style: bool = True,
     rotary_dim: Optional[int] = None,
+    write_fp8_e4m3: bool = False,
 ) -> None:
     """Write per-layer normed+roped K and raw V rows into the KV pools.
 
@@ -150,4 +176,5 @@ def fused_kv_norm_rope_write(
         EPS=eps,
         HAS_COMMIT_LENS=has_commit_lens,
         IS_NEOX=is_neox_style,
+        WRITE_FP8=write_fp8_e4m3,
     )
