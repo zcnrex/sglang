@@ -57,6 +57,71 @@ if is_cuda():
     top_k_top_p_sampling_from_probs = LazyImport(
         "flashinfer.sampling", "top_k_top_p_sampling_from_probs"
     )
+    _fi_sampling_from_logits = LazyImport("flashinfer.sampling", "sampling_from_logits")
+    _fi_top_k_top_p_sampling_from_logits = LazyImport(
+        "flashinfer.sampling", "top_k_top_p_sampling_from_logits"
+    )
+
+_FI_BI_SM_OK: Dict[int, bool] = {}
+_FI_BI_API_OK: Optional[bool] = None
+
+
+def _fi_batch_invariant_logits_supported(
+    logits: torch.Tensor,
+    sampling_info: SamplingBatchInfo,
+    simple_sampling_case: bool,
+    return_logprob: bool,
+    return_sampling_mask: bool,
+) -> bool:
+    """True when FlashInfer's SM100/SM103/SM107 batch-invariant logits kernel can replace seeded softmax+torch sampling."""
+    global _FI_BI_API_OK
+    if (
+        not is_cuda()
+        or return_logprob
+        or return_sampling_mask
+        or sampling_info.sampling_seeds is None
+        or sampling_info.temperatures is None
+        or sampling_info.facts.need_min_p
+        or not logits.is_cuda
+        or logits.ndim != 2
+        or logits.shape[0] == 0
+        or logits.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+        or get_exec().kernel.sampling_backend != "flashinfer"
+    ):
+        return False
+    dev_idx = logits.device.index or 0
+    sm_ok = _FI_BI_SM_OK.get(dev_idx)
+    if sm_ok is None:
+        sm_ok = torch.cuda.get_device_capability(dev_idx) in (
+            (10, 0),
+            (10, 3),
+            (10, 7),
+        )
+        _FI_BI_SM_OK[dev_idx] = sm_ok
+    if not sm_ok:
+        return False
+    if _FI_BI_API_OK is None:
+        import inspect
+
+        try:
+            _FI_BI_API_OK = (
+                "batch_invariant"
+                in inspect.signature(_fi_sampling_from_logits._load()).parameters
+                and "batch_invariant"
+                in inspect.signature(
+                    _fi_top_k_top_p_sampling_from_logits._load()
+                ).parameters
+            )
+        except (ImportError, AttributeError, ValueError, TypeError):
+            _FI_BI_API_OK = False
+    if not _FI_BI_API_OK:
+        return False
+    if not simple_sampling_case and (
+        sampling_info.top_ks is None or sampling_info.top_ps is None
+    ):
+        return False
+    return True
+
 
 if is_musa() or is_xpu():
     from sgl_kernel import (
@@ -281,6 +346,39 @@ class Sampler(nn.Module):
                         logprobs=logprobs_via_logsoftmax_kernel,
                     )
                 )
+            elif _fi_batch_invariant_logits_supported(
+                logits,
+                sampling_info,
+                simple_sampling_case,
+                return_logprob,
+                return_sampling_mask,
+            ):
+                # FlashInfer 0.7.7+ SM100/SM103/SM107 batch-invariant logits kernels
+                # key each row by (seed, offset) so draws are slot-independent while
+                # fusing temperature scaling and skipping softmax/full-vocab Gumbel.
+                logits_c = logits.contiguous()
+                temps = sampling_info.temperatures.view(-1)
+                seeds = sampling_info.sampling_seeds.to(torch.int64)
+                offsets = positions.to(torch.int64)
+                if simple_sampling_case:
+                    batch_next_token_ids = _fi_sampling_from_logits(
+                        logits_c,
+                        seed=seeds,
+                        offset=offsets,
+                        batch_invariant=True,
+                        temperature=temps,
+                    )
+                else:
+                    batch_next_token_ids = _fi_top_k_top_p_sampling_from_logits(
+                        logits_c,
+                        sampling_info.top_ks,
+                        sampling_info.top_ps,
+                        filter_apply_order="joint",
+                        seed=seeds,
+                        offset=offsets,
+                        batch_invariant=True,
+                        temperature=temps,
+                    )
             else:
                 # Standard path: do softmax and sample from probs.
                 need_log_softmax = (
