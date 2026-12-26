@@ -1174,15 +1174,22 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         from sglang.kernels.fused_op import get_fused_op_backend
 
-        norm_has_hooks = bool(
+        norm_or_proj_has_hooks = bool(
             self.norm._forward_hooks
             or self.norm._forward_pre_hooks
+            or self.out_proj._forward_hooks
+            or self.out_proj._forward_pre_hooks
             or nn.modules.module._global_forward_hooks
             or nn.modules.module._global_forward_pre_hooks
         )
+        norm_uses_default_cuda = (
+            self.norm._forward_method or self.norm._resolve_forward_method()
+        ) == self.norm.forward_cuda
         fp8_scale = (
             None
-            if norm_has_hooks or get_fused_op_backend() is not None
+            if norm_or_proj_has_hooks
+            or not norm_uses_default_cuda
+            or get_fused_op_backend() is not None
             else _static_fp8_input_scale(
                 self.out_proj, core_attn_out, core_attn_out.shape[0] // z_shape_og[-2]
             )
