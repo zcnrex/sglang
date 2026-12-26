@@ -78,6 +78,17 @@ del _mod, _fn
 
 register_op("attention.qk_norm_rope", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("attention.dcp_push_combine", KernelBackend.JIT, spec.CUDA_ONLY)
+for _fn in (
+    "get_paged_mqa_logits_metadata_bq6",
+    "sm100_fp4_paged_mqa_logits_bq6",
+):
+    register_op(
+        f"attention.{_fn}",
+        KernelBackend.JIT,
+        spec.CUDA_SM100_OR_SM103,
+        target=f"sglang.kernels.ops.attention.dsv4.paged_mqa_logits_bq6:{_fn}",
+    )
+del _fn
 
 register_op(
     "attention.kda_qwen38_qsa_sm121",

@@ -295,6 +295,7 @@ class SparseTableBackend:
             metadata.deep_gemm_metadata,
             metadata.max_compressed_seq_len,
             indices=indices,
+            use_bq6=metadata.use_bq6_mqa,
         )
         alt_stream = self.alt_stream
         if alt_stream is not None:
@@ -363,6 +364,7 @@ class SparseTableBackend:
                 plan,
                 metadata.max_compressed_seq_len,
                 indices=indices,
+                use_bq6=metadata.use_bq6_mqa,
             )
             self.selector.paged_from_metadata(
                 logits,
