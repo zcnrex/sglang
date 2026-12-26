@@ -103,6 +103,7 @@ def draft_folds_static_commit(
 class TargetVerifyResult(msgspec.Struct, frozen=True):
     logits_output: object
     can_run_cuda_graph: bool
+    indexer_topk_output: object = None
 
 
 def candidate_request_length_bound(
@@ -521,6 +522,7 @@ class TargetVerifyExecutor:
         return TargetVerifyResult(
             logits_output=target_out.logits_output,
             can_run_cuda_graph=target_out.can_run_cuda_graph,
+            indexer_topk_output=target_out.indexer_topk_output,
         )
 
     def commit_hidden(
