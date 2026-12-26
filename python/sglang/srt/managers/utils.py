@@ -204,6 +204,8 @@ class PinnedSmallD2HRing:
                 for i, t in enumerate(tensors)
             ]
         packed = torch.cat([t.reshape(-1) for t in tensors])
+        for t in tensors:
+            t.record_stream(stream)
         key = (name, dtype)
         ring = self._slots.get(key)
         if ring is None:
@@ -454,48 +456,18 @@ class GenerationBatchResult:
                 )
                 if t is not None
             ]
-            first = tail_tensors[0]
-            if (
-                len(tail_tensors) >= 2
-                and first.device.type != "cpu"
-                and all(
-                    t.device == first.device
-                    and t.dtype == first.dtype
-                    and t.is_contiguous()
-                    for t in tail_tensors
+            copied = iter(
+                pinned_ring.copy_many(
+                    slot_idx, "verify_tail", tail_tensors, copy_stream
                 )
-            ):
-                copied = iter(
-                    pinned_ring.copy_many(
-                        slot_idx, "verify_tail", tail_tensors, copy_stream
-                    )
-                )
-                self.next_token_ids = next(copied)
-                if self.accept_lens is not None:
-                    self.accept_lens = next(copied)
-                if self.block_accept_lens is not None:
-                    self.block_accept_lens = next(copied)
-                if self.cap_lens is not None:
-                    self.cap_lens = next(copied)
-            else:
-                self.next_token_ids = pinned_ring.copy(
-                    slot_idx, "next_token_ids", self.next_token_ids, copy_stream
-                )
-                if self.accept_lens is not None:
-                    self.accept_lens = pinned_ring.copy(
-                        slot_idx, "accept_lens", self.accept_lens, copy_stream
-                    )
-                if self.block_accept_lens is not None:
-                    self.block_accept_lens = pinned_ring.copy(
-                        slot_idx,
-                        "block_accept_lens",
-                        self.block_accept_lens,
-                        copy_stream,
-                    )
-                if self.cap_lens is not None:
-                    self.cap_lens = pinned_ring.copy(
-                        slot_idx, "cap_lens", self.cap_lens, copy_stream
-                    )
+            )
+            self.next_token_ids = next(copied)
+            if self.accept_lens is not None:
+                self.accept_lens = next(copied)
+            if self.block_accept_lens is not None:
+                self.block_accept_lens = next(copied)
+            if self.cap_lens is not None:
+                self.cap_lens = next(copied)
         else:
             self.next_token_ids = _async_d2h(self.next_token_ids)
 
