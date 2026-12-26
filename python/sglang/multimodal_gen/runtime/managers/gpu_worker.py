@@ -614,6 +614,14 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             residency_hint,
         )
 
+    def execute_step_batch(self, batch: List[Req]) -> List[OutputBatch] | None:
+        """Hook for single-GPU step-level denoising batching.
+
+        Returns None to fall back to sequential execution when the active
+        pipeline does not provide step-level batch execution.
+        """
+        return None
+
     def execute_forward(
         self, batch: List[Req], return_req: bool = False, defer_finalize: bool = False
     ) -> OutputBatch | Req:

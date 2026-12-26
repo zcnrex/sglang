@@ -480,6 +480,9 @@ class Scheduler(
 
             merged_req = self._try_merge_generation_reqs(reqs)
             if merged_req is None:
+                step_batched = self._try_execute_step_batched(reqs)
+                if step_batched is not None:
+                    return step_batched
                 return self._execute_generation_sequential(reqs)
 
             batch_size = len(reqs)
@@ -593,6 +596,15 @@ class Scheduler(
             self._batching_max_size,
             self._batching_delay_s * 1000.0,
         )
+
+    def _try_execute_step_batched(self, reqs: List[Req]) -> List[OutputBatch] | None:
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.step_batch import (
+            can_step_batch_reqs,
+        )
+
+        if not can_step_batch_reqs(reqs, self.server_args):
+            return None
+        return self.worker.execute_step_batch(reqs)
 
     def _execute_generation_sequential(self, reqs: List[Req]) -> List[OutputBatch]:
         return [self.worker.execute_forward([req]) for req in reqs]
