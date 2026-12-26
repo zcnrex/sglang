@@ -102,6 +102,34 @@ def test_pdl_padded_strides_and_cuda_graph():
     assert torch.equal(g_ysf, y_sf)
 
 
+@sm103_only
+def test_split_k_fp32_partial_sum_symmetry():
+    """Partial sums 257 + (-256) must yield 1 on both CTAs without BF16 rounding."""
+    m, G, R, K, SK = 8, wo.GROUPS, wo.RANK, wo.GROUP_K, wo.SCALE_K
+    dev, fp8, i32 = "cuda", torch.float8_e4m3fn, torch.int32
+    o_fp8 = torch.ones((m, G, K), device=dev, dtype=fp8)
+    o_s = torch.full((G, SK, (m + 3) & ~3), 0x7F7F7F7F, device=dev, dtype=i32)[
+        :, :, :m
+    ].permute(2, 0, 1)
+    w_f = torch.zeros((G, R, K), device=dev, dtype=torch.float32)
+    w_f[:, :, :257] = 1.0
+    w_f[:, :, 2048 : 2048 + 256] = -1.0
+    w_fp8 = w_f.to(fp8)
+    w_sf = torch.full((G, R, SK), 0x7F7F7F7F, device=dev, dtype=i32)
+    w_sf_t = wo.pretranspose_wo_a_weight_scales(w_sf)
+    y = torch.empty((m, G * R), device=dev, dtype=fp8)
+    y_sf = torch.full((1, 64, 32, 4), -1, device=dev, dtype=i32)
+    assert wo.can_use_wo_a_einsum_sm103(o_fp8, o_s, w_fp8, w_sf_t, y, y_sf)
+    wo.wo_a_einsum_mxfp8_sm103(o_fp8, o_s, w_fp8, w_sf_t, y, y_sf, use_pdl=False)
+    got = _dequant(y, y_sf)
+    expected = torch.ones_like(got)
+    rel_l2 = (
+        torch.linalg.vector_norm(got - expected) / torch.linalg.vector_norm(expected)
+    ).item()
+    assert rel_l2 < 1e-4, f"split-K symmetry failed: rel_l2={rel_l2:.5f}"
+    assert torch.equal(got, expected)
+
+
 if __name__ == "__main__":
     # The CI suite passes unittest's fail-fast flag to registered scripts.
     args = ["-x" if arg == "-f" else arg for arg in sys.argv[1:]]

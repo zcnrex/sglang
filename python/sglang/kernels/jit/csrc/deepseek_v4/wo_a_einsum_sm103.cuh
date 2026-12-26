@@ -41,14 +41,14 @@ template <uint32_t BLOCK_M, uint32_t kNumStages>
 struct SmemStorage {
   static constexpr uint32_t BLOCK_N = 128u;
   static constexpr uint32_t BLOCK_K = 128u;
-  static constexpr uint32_t kHalfPairs = ((BLOCK_M / 2u + 3u) & ~3u) / 2u;
+  static constexpr uint32_t kHalfRows = (BLOCK_M / 2u + 3u) & ~3u;
 
   alignas(1024) cutlass::float_e4m3_t a[kNumStages][BLOCK_M * BLOCK_K];
   alignas(1024) cutlass::float_e4m3_t b[kNumStages][BLOCK_N * BLOCK_K];
   alignas(128) uint32_t sfa_all[16u][128u];
   alignas(128) uint32_t sfb_all[16u][128u];
-  // Non-aliased DSMEM receive buffer eliminates the pre-push cluster barrier stall.
-  alignas(128) uint32_t dst_buf[kHalfPairs][128u];
+  // Non-aliased FP32 DSMEM receive buffer eliminates the pre-push cluster barrier stall.
+  alignas(128) uint32_t dst_buf[kHalfRows][128u];
   Barrier full_barriers[kNumStages];
   Barrier empty_barriers[kNumStages];
   Barrier sfa_tma_barrier, sfb_tma_barrier, sf_ready_barrier, tmem_full_barrier, dsmem_bar;
@@ -75,12 +75,6 @@ static __device__ __forceinline__ void ue8m0_scale(float const amax, uint32_t& s
 static __device__ __forceinline__ uint16_t cvt_f32x2_to_e4m3x2(float const a, float const b) {
   uint16_t out;
   asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(a), "f"(b));
-  return out;
-}
-
-static __device__ __forceinline__ uint32_t cvt_f32x2_to_bf16x2_u32(float const a, float const b) {
-  uint32_t out;
-  asm volatile("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(a), "f"(b));
   return out;
 }
 
@@ -111,9 +105,8 @@ tmem_load_and_pack(uint32_t const taddr, uint32_t const r_off, uint32_t const n_
   tmem_load<kNumRows>(taddr, v);
   cutlass::arch::fence_view_async_tmem_load();
 #pragma unroll
-  for (uint32_t p = 0u; p < kNumRows / 2u; ++p) {
-    dst_u32[((r_off >> 1) + p) * 128u + n_local] =
-        cvt_f32x2_to_bf16x2_u32(__uint_as_float(v[2u * p]), __uint_as_float(v[2u * p + 1u]));
+  for (uint32_t i = 0u; i < kNumRows; ++i) {
+    dst_u32[(r_off + i) * 128u + n_local] = v[i];
   }
 }
 
@@ -131,11 +124,8 @@ static __device__ __forceinline__ void quant_to_smem(
   float s[kNumRows], inv[kNumRows];
   uint32_t sf[kNumRows];
 #pragma unroll
-  for (uint32_t p = 0u; p < kNumRows / 2u; ++p) {
-    uint32_t const packed = dst_buf[(r_off >> 1) + p][n_local];
-    float2 const peer = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const*>(&packed));
-    s[2u * p] = __uint_as_float(own[2u * p]) + peer.x;
-    s[2u * p + 1u] = __uint_as_float(own[2u * p + 1u]) + peer.y;
+  for (uint32_t i = 0u; i < kNumRows; ++i) {
+    s[i] = __uint_as_float(own[i]) + __uint_as_float(dst_buf[r_off + i][n_local]);
   }
 #pragma unroll
   for (uint32_t i = 0u; i < kNumRows; ++i) {
@@ -209,7 +199,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(256, 1) woa_sk2_mxfp
     smem.dsmem_bar.init(1u);
     cutlass::arch::fence_barrier_init();
     if (own_m_count > 0u) {
-      smem.dsmem_bar.arrive_and_expect_tx(own_m_pad * 256u);
+      smem.dsmem_bar.arrive_and_expect_tx(own_m_pad * 512u);
     }
   } else if (warp_idx == 2u) {
     deep_gemm::ptx::Allocator1Sm().allocate(kNumTmemCols, &smem.tmem_ptr);
@@ -371,7 +361,7 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(256, 1) woa_sk2_mxfp
         device::ptx::mapa_shared(smem.dst_buf, rank ^ 1u),
         device::ptx::to_shared(src_u32),
         device::ptx::mapa_shared(&smem.dsmem_bar, rank ^ 1u),
-        peer_m_pad * 256u);
+        peer_m_pad * 512u);
   }
 
   // Overlap own-half TMEM loads with the peer DSMEM transfer.
@@ -585,9 +575,9 @@ inline void wo_a_einsum_sm103_run(
   } else if (m <= 64) {
     run.template operator()<64u, 7u>();
   } else if (m <= 96) {
-    run.template operator()<96u, 7u>();
+    run.template operator()<96u, 6u>();
   } else {
-    run.template operator()<128u, 6u>();
+    run.template operator()<128u, 5u>();
   }
 }
 

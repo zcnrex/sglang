@@ -32,6 +32,8 @@ def is_wo_a_einsum_sm103_supported() -> bool:
 
 @cache_once
 def _jit_module() -> Module:
+    if not current_arch().is_sm(10, 3):
+        raise RuntimeError("dsv4_wo_a_einsum_sm103 requires SM103a")
     return load_jit(
         "dsv4_wo_a_einsum_sm103",
         cuda_files=["deepseek_v4/wo_a_einsum_sm103.cuh"],
@@ -88,7 +90,12 @@ def can_use_wo_a_einsum_sm103(
     y_out: torch.Tensor,
     y_sf_out: torch.Tensor,
 ) -> bool:
-    if w_sf_t is None or not o_fp8.is_cuda or o_fp8.ndim != 3:
+    if (
+        w_sf_t is None
+        or not o_fp8.is_cuda
+        or o_fp8.ndim != 3
+        or not current_arch().is_sm(10, 3)
+    ):
         return False
     m, dev = o_fp8.shape[0], o_fp8.device
     if not (
