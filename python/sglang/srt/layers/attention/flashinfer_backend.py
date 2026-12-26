@@ -354,10 +354,21 @@ def fast_prefill_plan(
     # reads only the buffers refreshed above; this plan does not rebuild its state.
     self._eagle_verify_fp8kv_sm90_state = None
 
+    # Match BatchPrefillWithPagedKVCacheWrapper.plan() pinned workspace rotation
+    # so overlapping replays cannot overwrite an in-flight H2D schedule buffer.
+    pin_buffers = self._pin_memory_int_workspace_buffers
+    pin_events = self._pin_memory_copy_events
+    buf_idx = self._pin_buffer_idx % len(pin_buffers)
+    ev = pin_events[buf_idx]
+    if not ev.query():
+        ev.synchronize()
+    pin_buf = pin_buffers[buf_idx]
+    self._pin_memory_int_workspace_buffer = pin_buf
+
     args = [
         self._float_workspace_buffer,
         self._int_workspace_buffer,
-        self._pin_memory_int_workspace_buffer,
+        pin_buf,
         qo_indptr_host,
         kv_indptr_host,
         kv_lens_host,
@@ -378,6 +389,8 @@ def fast_prefill_plan(
         False,  # fixed_uniform_q_len
     ]
     self._plan_info = self._cached_module.plan(*args)
+    pin_events[buf_idx].record(torch.cuda.current_stream(self.device))
+    self._pin_buffer_idx += 1
 
 
 class FlashInferAttnBackend(AttentionBackend):
