@@ -80,6 +80,7 @@ register_op("attention.qk_norm_rope", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("attention.dcp_push_combine", KernelBackend.JIT, spec.CUDA_ONLY)
 for _fn in (
     "amax_bf16_128b",
+    "topk_raw_bf16_small",
     "topk_transform_bf16_block_filtered_16",
     "topk_and_publish_bf16_from_amax8",
     "publish_identity_candidate_blocks_bf16",

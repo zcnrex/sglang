@@ -313,12 +313,12 @@ __global__ __launch_bounds__(256, 4) void amax_bf16_128b_kernel(__grid_constant_
   uint32_t const lane_id = tx & 31u;
   uint32_t const warp_id = tx >> 5u;
 
+  device::PDLWaitPrimary<kUsePDL>();
+
   uint32_t const seq_len = static_cast<uint32_t>(params.seq_lens[bx]);
   uint32_t const num_vecs = (seq_len + 7u) >> 3u;
   uint32_t const vec_base = blockIdx.y * kVecsPerCTA;
   if (vec_base >= num_vecs) return;
-
-  device::PDLWaitPrimary<kUsePDL>();
 
   bf16_t const* __restrict__ const scores_row = params.scores + static_cast<int64_t>(bx) * params.score_stride;
   uint16_t* __restrict__ const amax_row =
@@ -420,8 +420,9 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_bf16_block_filter
 
   zero_histograms<kBlockSize>(smem.histogram, tx);
 
-  uint32_t const seq_len = static_cast<uint32_t>(params.seq_lens[bx]);
   device::PDLWaitPrimary<kUsePDL>();
+
+  uint32_t const seq_len = static_cast<uint32_t>(params.seq_lens[bx]);
 
   if (seq_len <= topk) {
     for (uint32_t t = tx; t < topk; t += kBlockSize) {
@@ -538,6 +539,25 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_bf16_block_filter
 
   __syncthreads();
 
+  bool has_nan = false;
+#pragma unroll
+  for (uint32_t i = 0u; i < kMaxVecs; ++i) {
+    if (i >= num_my_tok) break;
+#pragma unroll
+    for (uint32_t j = 0u; j < kVecSize / 2u; ++j) {
+      uint16_t const b0 = bitcast<uint16_t>(tok_vecs[i][j].x);
+      uint16_t const b1 = bitcast<uint16_t>(tok_vecs[i][j].y);
+      has_nan = has_nan || ((b0 & 0x7FFFu) > 0x7F80u) || ((b1 & 0x7FFFu) > 0x7F80u);
+    }
+  }
+  if (__syncthreads_or(has_nan)) {
+    int32_t const fill = (seq_len > 0u) ? transform(0u) : -1;
+    for (uint32_t t = tx; t < topk; t += kBlockSize) {
+      out[t] = fill;
+    }
+    return device::PDLTriggerSecondary<kUsePDL>();
+  }
+
   uint32_t hits = 0u;
   uint32_t stage_off = 0u;
   uint32_t eq_total = 0u;
@@ -559,6 +579,7 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_bf16_block_filter
   uint32_t* dst = smem.stage + stage_off;
 #pragma unroll
   for (uint32_t i = 0u; i < kMaxVecs; ++i) {
+    if (i >= num_my_tok) break;
     uint32_t byte_hits = (hits >> (8u * i)) & 0xFFu;
     uint32_t const base = tok_bases[i];
     while (byte_hits != 0u) {
@@ -656,6 +677,8 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_and_publish_from_
   zero_histograms<kBlockSize>(smem.histogram, tx);
   smem.bitmap[tx] = 0u;
 
+  device::PDLWaitPrimary<kUsePDL>();
+
   uint32_t const seq_len = static_cast<uint32_t>(params.seq_lens[bx]);
   uint32_t const nblocks = (seq_len + 7u) >> 3u;
   if (tx == 0u) {
@@ -663,8 +686,6 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_and_publish_from_
     uint32_t const valid = (seq_len > 0u) ? (8u * (kept - 1u) + ((seq_len - 1u) & 7u) + 1u) : 0u;
     params.out_valid_lens[bx] = static_cast<int32_t>(valid);
   }
-
-  device::PDLWaitPrimary<kUsePDL>();
 
   if (seq_len <= topk && nblocks <= topk_b) {
     for (uint32_t t = tx; t < topk; t += kBlockSize) {
@@ -780,9 +801,11 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_and_publish_from_
       }
     }
   } else {
-    // Force newest block to +inf in registers and patch 2 bins of existing hist_msb (zero re-scan!).
+    // Reserve one slot for the newest block unconditionally so ties at +inf
+    // cannot evict it: mask it to -inf for selecting the other (topk_b - 1).
+    uint32_t const last_blk = nblocks - 1u;
     if (owns_last) {
-      bf16_t const pos_inf = bitcast<bf16_t>(kPosInfBits);
+      bf16_t const neg_inf = bitcast<bf16_t>(kNegInfBits);
       uint32_t const target_j = last_off >> 1u;
       bool const is_lo = (last_off & 1u) == 0u;
 #pragma unroll
@@ -793,9 +816,9 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_and_publish_from_
           for (uint32_t j = 0u; j < kVecSize / 2u; ++j) {
             if (j == target_j) {
               if (is_lo) {
-                amax_vecs[i][j].x = pos_inf;
+                amax_vecs[i][j].x = neg_inf;
               } else {
-                amax_vecs[i][j].y = pos_inf;
+                amax_vecs[i][j].y = neg_inf;
               }
             }
           }
@@ -803,9 +826,9 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_and_publish_from_
       }
       if (msb_built) {
         uint32_t const old_b = last_blk_old_bits >> 8u;
-        uint32_t const new_b = static_cast<uint32_t>(kPosInfBits) >> 8u;  // 0x7F
+        uint32_t const new_b = static_cast<uint32_t>(kNegInfBits) >> 8u;  // 0xFF
         atomicAdd(smem.histogram[0] + old_b + (old_b >> 7u) * kNegShift, static_cast<uint32_t>(-1));
-        atomicAdd(smem.histogram[0] + new_b, 1u);
+        atomicAdd(smem.histogram[0] + new_b + kNegShift, 1u);
       }
     }
     zero_hist_row<kBlockSize>(smem.histogram[1], tx);
@@ -814,36 +837,39 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_and_publish_from_
     uint32_t blk_hits = 0u;
     uint32_t blk_stage_off = 0u;
     uint32_t blk_eq_total = 0u;
-    if (msb_built) {
-      radix_select_register_vecs<kBlockSize, kMaxVecs, false>(
-          amax_vecs,
-          num_my,
-          topk_b,
-          tx,
-          warp_id,
-          lane_id,
-          smem.histogram,
-          smem.count_gt_eq,
-          smem.pivot_bin,
-          smem.pivot_remain,
-          blk_hits,
-          blk_stage_off,
-          blk_eq_total);
-    } else {
-      radix_select_register_vecs<kBlockSize, kMaxVecs, true>(
-          amax_vecs,
-          num_my,
-          topk_b,
-          tx,
-          warp_id,
-          lane_id,
-          smem.histogram,
-          smem.count_gt_eq,
-          smem.pivot_bin,
-          smem.pivot_remain,
-          blk_hits,
-          blk_stage_off,
-          blk_eq_total);
+    uint32_t const rem_topk_b = topk_b - 1u;
+    if (rem_topk_b > 0u) {
+      if (msb_built) {
+        radix_select_register_vecs<kBlockSize, kMaxVecs, false>(
+            amax_vecs,
+            num_my,
+            rem_topk_b,
+            tx,
+            warp_id,
+            lane_id,
+            smem.histogram,
+            smem.count_gt_eq,
+            smem.pivot_bin,
+            smem.pivot_remain,
+            blk_hits,
+            blk_stage_off,
+            blk_eq_total);
+      } else {
+        radix_select_register_vecs<kBlockSize, kMaxVecs, true>(
+            amax_vecs,
+            num_my,
+            rem_topk_b,
+            tx,
+            warp_id,
+            lane_id,
+            smem.histogram,
+            smem.count_gt_eq,
+            smem.pivot_bin,
+            smem.pivot_remain,
+            blk_hits,
+            blk_stage_off,
+            blk_eq_total);
+      }
     }
 
     uint32_t const elem_base = vec_start * kVecSize;
@@ -854,6 +880,9 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_and_publish_from_
         uint32_t const bit_pos = elem_base + 8u * i;
         atomicOr(&smem.bitmap[bit_pos >> 5u], byte_mask << (bit_pos & 31u));
       }
+    }
+    if (tx == 0u) {
+      atomicOr(&smem.bitmap[last_blk >> 5u], 1u << (last_blk & 31u));
     }
     __syncthreads();
 
@@ -913,6 +942,26 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_and_publish_from_
   }
   __syncthreads();
 
+  bool has_nan = false;
+#pragma unroll
+  for (uint32_t i = 0u; i < kMaxVecs; ++i) {
+    if (i >= num_my_tok) break;
+#pragma unroll
+    for (uint32_t j = 0u; j < kVecSize / 2u; ++j) {
+      uint16_t const b0 = bitcast<uint16_t>(amax_vecs[i][j].x);
+      uint16_t const b1 = bitcast<uint16_t>(amax_vecs[i][j].y);
+      has_nan = has_nan || ((b0 & 0x7FFFu) > 0x7F80u) || ((b1 & 0x7FFFu) > 0x7F80u);
+    }
+  }
+  if (__syncthreads_or(has_nan)) {
+    int32_t const fill = (seq_len > 0u) ? transform_tok(0u) : -1;
+    device::PDLTriggerSecondary<kUsePDL>();
+    for (uint32_t t = tx; t < topk; t += kBlockSize) {
+      out_tok[t] = fill;
+    }
+    return;
+  }
+
   uint32_t tok_hits = 0u;
   uint32_t tok_stage_off = 0u;
   uint32_t tok_eq_total = 0u;
@@ -934,6 +983,7 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_and_publish_from_
   uint32_t* dst = smem.stage + tok_stage_off;
 #pragma unroll
   for (uint32_t i = 0u; i < kMaxVecs; ++i) {
+    if (i >= num_my_tok) break;
     uint32_t byte_hits = (tok_hits >> (8u * i)) & 0xFFu;
     uint32_t const base = tok_bases[i];
     while (byte_hits != 0u) {
@@ -979,6 +1029,8 @@ __global__ __launch_bounds__(256, 4) void publish_identity_candidate_blocks_kern
   uint32_t const bpp_bits = params.bpp_bits;
   uint32_t const bpp_mask = (1u << bpp_bits) - 1u;
 
+  device::PDLWaitPrimary<kUsePDL>();
+
   uint32_t const seq_len = static_cast<uint32_t>(params.seq_lens[bx]);
   uint32_t const nblocks = (seq_len + 7u) >> 3u;
   if (tx == 0u) {
@@ -986,8 +1038,6 @@ __global__ __launch_bounds__(256, 4) void publish_identity_candidate_blocks_kern
     uint32_t const valid = (seq_len > 0u) ? (8u * (kept - 1u) + ((seq_len - 1u) & 7u) + 1u) : 0u;
     params.out_valid_lens[bx] = static_cast<int32_t>(valid);
   }
-
-  device::PDLWaitPrimary<kUsePDL>();
 
   int32_t const* __restrict__ const table = params.page_table + static_cast<int64_t>(bx) * params.page_table_stride;
   int32_t* __restrict__ const blocks = params.out_blocks + static_cast<int64_t>(bx) * params.blocks_stride;
@@ -1075,6 +1125,7 @@ struct TopKBF16BlockFilteredKernel {
     auto AS = SymbolicSize{"amax_stride"};
     auto K = SymbolicSize{"topk"};
     auto O = SymbolicSize{"page_indices_stride"};
+    auto P = SymbolicSize{"num_pages"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
@@ -1083,10 +1134,12 @@ struct TopKBF16BlockFilteredKernel {
     TensorMatcher({B, NB}).with_strides({AS, 1}).with_dtype<bf16_t>().with_device(device_).ensure_alignment(16).verify(
         amax16);
     TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(seq_lens);
-    TensorMatcher({B, -1}).with_strides({-1, 1}).with_dtype<int32_t>().with_device(device_).verify(page_table);
+    TensorMatcher({B, P}).with_strides({-1, 1}).with_dtype<int32_t>().with_device(device_).verify(page_table);
     TensorMatcher({B, K}).with_strides({O, 1}).with_dtype<int32_t>().with_device(device_).verify(page_indices);
 
     CHECK_HOST(std::has_single_bit(page_size)) << "page_size must be a power of 2";
+    CHECK_HOST(static_cast<uint64_t>(P.unwrap()) * page_size >= static_cast<uint64_t>(L.unwrap()))
+        << "page_table capacity must cover max_seq_len";
     CHECK_HOST(S.unwrap() % 16 == 0) << "score_stride must be 16-aligned";
     CHECK_HOST(AS.unwrap() % impl::kVecSize == 0) << "amax_stride must be 8-aligned";
     uint32_t const topk = static_cast<uint32_t>(K.unwrap());
@@ -1143,6 +1196,7 @@ struct TopKBF16BlockFilteredKernel {
     auto KB = SymbolicSize{"topk_blocks"};
     auto Sb = SymbolicSize{"blocks_stride"};
     auto Sp = SymbolicSize{"phys_stride"};
+    auto P = SymbolicSize{"num_pages"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
@@ -1151,13 +1205,15 @@ struct TopKBF16BlockFilteredKernel {
     TensorMatcher({B, NB}).with_strides({AS, 1}).with_dtype<bf16_t>().with_device(device_).ensure_alignment(16).verify(
         amax8);
     TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(seq_lens);
-    TensorMatcher({B, -1}).with_strides({-1, 1}).with_dtype<int32_t>().with_device(device_).verify(page_table);
+    TensorMatcher({B, P}).with_strides({-1, 1}).with_dtype<int32_t>().with_device(device_).verify(page_table);
     TensorMatcher({B, K}).with_strides({O, 1}).with_dtype<int32_t>().with_device(device_).verify(page_indices);
     TensorMatcher({B, KB}).with_strides({Sb, 1}).with_dtype<int32_t>().with_device(device_).verify(out_blocks);
     TensorMatcher({B, KB}).with_strides({Sp, 1}).with_dtype<int32_t>().with_device(device_).verify(out_phys_blocks);
     TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(out_valid_lens);
 
     CHECK_HOST(std::has_single_bit(page_size) && page_size >= 8u);
+    CHECK_HOST(static_cast<uint64_t>(P.unwrap()) * page_size >= static_cast<uint64_t>(L.unwrap()))
+        << "page_table capacity must cover max_seq_len";
     CHECK_HOST(S.unwrap() % impl::kVecSize == 0) << "score_stride must be 8-aligned";
     CHECK_HOST(AS.unwrap() % impl::kVecSize == 0) << "amax8_stride must be 8-aligned";
     uint32_t const topk = static_cast<uint32_t>(K.unwrap());
