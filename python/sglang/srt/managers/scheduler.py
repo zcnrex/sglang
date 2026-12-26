@@ -6232,8 +6232,10 @@ class Scheduler(
             # is_prefill_only batch; mixing would sample them.
             and not any(r.is_prefill_only for r in new_batch.reqs)
             # Logits-editing stages (grammar masks, custom logit processors,
-            # penalties, logit bias, watermarking, NaN sanitization) and
-            # sampling-mask capture are not applied inside a verify-merged mixed step.
+            # penalties, logit bias, watermarking, NaN sanitization),
+            # sampling-mask capture, and logprob requests are not applied inside
+            # a verify-merged mixed step. Check request fields directly because
+            # new_batch.sampling_info has not been constructed yet.
             and not (
                 self.verify_merged_mixed
                 and any(
@@ -6242,7 +6244,16 @@ class Scheduler(
                         b.sampling_info is not None
                         and b.sampling_info.facts.edits_logits
                     )
-                    or any(r.return_sampling_mask for r in b.reqs)
+                    or any(
+                        r.return_sampling_mask
+                        or r.return_logprob
+                        or r.custom_logit_processor is not None
+                        or r.sampling_params.logit_bias is not None
+                        or r.sampling_params.frequency_penalty != 0.0
+                        or r.sampling_params.presence_penalty != 0.0
+                        or r.sampling_params.repetition_penalty != 1.0
+                        for r in b.reqs
+                    )
                     for b in (new_batch, running_batch)
                 )
             )
