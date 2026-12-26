@@ -17,6 +17,7 @@ torch.cuda.CUDAGraph per shape.
 
 from __future__ import annotations
 
+import ctypes
 import logging
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import partial
@@ -52,12 +53,15 @@ from sglang.srt.model_executor.runner_utils.pool import (
     sync_graph_pool_reader_events,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import is_cuda
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 try:
+    from cuda.bindings import driver as cuda_drv
     from cuda.bindings import runtime as cuda_rt
 except ImportError:
+    cuda_drv = None
     cuda_rt = None
 
 if TYPE_CHECKING:
@@ -72,6 +76,170 @@ logger = logging.getLogger(__name__)
 
 _TORCH_CUDA_GRAPH = torch.cuda.CUDAGraph
 _TORCH_CUDA_STREAM = torch.cuda.Stream
+_SMALL_MEMSET_MAX_BYTES = 65536
+_FILL_U32_FUNCS: Dict[int, tuple[Any, Any]] = {}
+_FILL_U32_PTX = (
+    b"\n.version 8.0\n.target sm_80\n.address_size 64\n"
+    b".visible .entry sgl_fill_u32(.param .u64 ptr, .param .u32 val, .param .u32 n) {\n"
+    b"  .reg .u32 %r_tid, %r_ntid, %r_n, %r_val;\n"
+    b"  .reg .u64 %r_p, %r_off;\n"
+    b"  .reg .pred %cond;\n"
+    b"  ld.param.u64 %r_p, [ptr];\n"
+    b"  ld.param.u32 %r_val, [val];\n"
+    b"  ld.param.u32 %r_n, [n];\n"
+    b"  mov.u32 %r_tid, %tid.x;\n"
+    b"  mov.u32 %r_ntid, %ntid.x;\n"
+    b"LOOP:\n"
+    b"  setp.ge.u32 %cond, %r_tid, %r_n;\n"
+    b"  @%cond bra DONE;\n"
+    b"  mul.wide.u32 %r_off, %r_tid, 4;\n"
+    b"  add.u64 %r_off, %r_p, %r_off;\n"
+    b"  st.global.u32 [%r_off], %r_val;\n"
+    b"  add.u32 %r_tid, %r_tid, %r_ntid;\n"
+    b"  bra LOOP;\n"
+    b"DONE:\n"
+    b"  ret;\n"
+    b"}\n\x00"
+)
+
+
+def _can_rewrite_memset_nodes() -> bool:
+    return (
+        is_cuda()
+        and cuda_rt is not None
+        and cuda_drv is not None
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability()[0] >= 8
+    )
+
+
+def _get_fill_u32_func(device_index: int) -> Any:
+    cached = _FILL_U32_FUNCS.get(device_index)
+    if cached is not None:
+        return cached[1]
+    err, mod = cuda_drv.cuModuleLoadData(_FILL_U32_PTX)
+    if err != cuda_drv.CUresult.CUDA_SUCCESS:
+        return None
+    err, fn = cuda_drv.cuModuleGetFunction(mod, b"sgl_fill_u32")
+    if err != cuda_drv.CUresult.CUDA_SUCCESS:
+        return None
+    _FILL_U32_FUNCS[device_index] = (mod, fn)
+    return fn
+
+
+def _default_edge_data(edges: Any) -> bool:
+    return all(e.type == 0 and e.from_port == 0 and e.to_port == 0 for e in edges)
+
+
+def _rewrite_small_memset_nodes(raw_graph: int, device_index: int) -> int:
+    """Replace small 1D cudaGraphNodeTypeMemset nodes with a tiny fill kernel
+    node (preserving all dependencies) to avoid memset replay overhead."""
+    if not _can_rewrite_memset_nodes():
+        return 0
+    fn = _get_fill_u32_func(device_index)
+    if fn is None:
+        return 0
+    try:
+        err, _, num_nodes = cuda_rt.cudaGraphGetNodes(raw_graph, 0)
+        if err != cuda_rt.cudaError_t.cudaSuccess or num_nodes == 0:
+            return 0
+        err, nodes, num_nodes = cuda_rt.cudaGraphGetNodes(raw_graph, num_nodes)
+        if err != cuda_rt.cudaError_t.cudaSuccess:
+            return 0
+        rewritten = 0
+        for node in nodes:
+            err, ntype = cuda_rt.cudaGraphNodeGetType(node)
+            if (
+                err != cuda_rt.cudaError_t.cudaSuccess
+                or ntype != cuda_rt.cudaGraphNodeType.cudaGraphNodeTypeMemset
+            ):
+                continue
+            err, mp = cuda_rt.cudaGraphMemsetNodeGetParams(node)
+            if err != cuda_rt.cudaError_t.cudaSuccess or mp.height != 1:
+                continue
+            nbytes = int(mp.width) * int(mp.elementSize)
+            if (
+                nbytes == 0
+                or nbytes > _SMALL_MEMSET_MAX_BYTES
+                or (nbytes & 3) != 0
+                or (int(mp.dst) & 3) != 0
+            ):
+                continue
+            if mp.elementSize == 1:
+                byte = int(mp.value) & 0xFF
+                val32 = byte | (byte << 8) | (byte << 16) | (byte << 24)
+            elif mp.elementSize == 2:
+                half = int(mp.value) & 0xFFFF
+                val32 = half | (half << 16)
+            elif mp.elementSize == 4:
+                val32 = int(mp.value) & 0xFFFFFFFF
+            else:
+                continue
+            err, deps, edge_in, nd = cuda_rt.cudaGraphNodeGetDependencies(node, 0)
+            if err != cuda_rt.cudaError_t.cudaSuccess:
+                continue
+            if nd > 0:
+                err, deps, edge_in, nd = cuda_rt.cudaGraphNodeGetDependencies(node, nd)
+                if err != cuda_rt.cudaError_t.cudaSuccess or not _default_edge_data(
+                    edge_in
+                ):
+                    continue
+            else:
+                deps = []
+            err, dnodes, edge_out, ndn = cuda_rt.cudaGraphNodeGetDependentNodes(node, 0)
+            if err != cuda_rt.cudaError_t.cudaSuccess:
+                continue
+            if ndn > 0:
+                err, dnodes, edge_out, ndn = cuda_rt.cudaGraphNodeGetDependentNodes(
+                    node, ndn
+                )
+                if err != cuda_rt.cudaError_t.cudaSuccess or not _default_edge_data(
+                    edge_out
+                ):
+                    continue
+            else:
+                dnodes = []
+            n_u32 = nbytes >> 2
+            threads = min(256, max(32, ((n_u32 + 31) // 32) * 32))
+            kp = cuda_drv.CUDA_KERNEL_NODE_PARAMS()
+            kp.func = fn
+            kp.gridDimX, kp.gridDimY, kp.gridDimZ = 1, 1, 1
+            kp.blockDimX, kp.blockDimY, kp.blockDimZ = threads, 1, 1
+            kp.sharedMemBytes = 0
+            c_ptr = ctypes.c_uint64(int(mp.dst))
+            c_val = ctypes.c_uint32(val32)
+            c_n = ctypes.c_uint32(n_u32)
+            ptrs = (ctypes.c_void_p * 3)(
+                ctypes.addressof(c_ptr),
+                ctypes.addressof(c_val),
+                ctypes.addressof(c_n),
+            )
+            kp.kernelParams = ctypes.cast(ptrs, ctypes.c_void_p).value
+            err, knode = cuda_drv.cuGraphAddKernelNode(
+                cuda_drv.CUgraph(int(raw_graph)),
+                [cuda_drv.CUgraphNode(int(d)) for d in deps],
+                nd,
+                kp,
+            )
+            if err != cuda_drv.CUresult.CUDA_SUCCESS:
+                continue
+            if ndn > 0:
+                checkCudaErrors(
+                    cuda_rt.cudaGraphAddDependencies(
+                        raw_graph,
+                        [cuda_rt.cudaGraphNode_t(int(knode))] * ndn,
+                        dnodes,
+                        edge_out,
+                        ndn,
+                    )
+                )
+            checkCudaErrors(cuda_rt.cudaGraphDestroyNode(node))
+            rewritten += 1
+        return rewritten
+    except RuntimeError as exc:
+        cuda_rt.cudaGetLastError()
+        logger.warning("Skipping small memset node rewrite: %s", exc)
+        return 0
 
 
 def _upload_cuda_graph(
@@ -167,6 +335,7 @@ class FullCudaGraphBackend(BaseGraphBackend):
         self._precarve = GraphPoolPrecarve()
         self._reuse_output_buffer = reuse_output_buffer
         self._output_buffer: Optional[Any] = None
+        self._warmed_up_bucket = False
         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
             enable=enable_memory_saver and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
         )
@@ -224,21 +393,24 @@ class FullCudaGraphBackend(BaseGraphBackend):
             else None
         )
 
-        # Two warmups so kernels are loaded and one-time setup is paid before capture.
-        # post_warmup_hook lets the attention backend reset state that warmup mutated.
+        # Two warmups on the first bucket so kernels are loaded and one-time setup
+        # is paid before capture; subsequent buckets on the same path run one warmup
+        # (unless the scheduled profiler expects wait=2).
+        num_warmups = 1 if (self._warmed_up_bucket and profiler is None) else 2
         warmup_output = None
-        for warmup_step in range(2):
+        for warmup_step in range(num_warmups):
             self._device_module.synchronize()
             self._tp_group.barrier()
             with self._precarve.measure():
                 output = forward_fn()
-            if self._reuse_output_buffer and warmup_step == 1:
+            if self._reuse_output_buffer and warmup_step == num_warmups - 1:
                 warmup_output = output
             del output
             if profiler is not None:
                 profiler.step()
             if post_warmup_hook is not None:
                 post_warmup_hook()
+        self._warmed_up_bucket = True
 
         if self._reuse_output_buffer and self._output_buffer is None:
             # Prefill captures the largest shape first and replays one shape at
@@ -247,8 +419,10 @@ class FullCudaGraphBackend(BaseGraphBackend):
             self._reuse_output_buffer = self._output_buffer is not None
         del warmup_output
 
-        # A kept raw graph lets a replay switch captured regions off (SKIPPABLE).
-        keep_graph = SKIPPABLE.keep_graph and SKIPPABLE.supported
+        # A kept raw graph lets replay switch regions off (SKIPPABLE) or rewrite
+        # small 1D memset nodes into a faster fill kernel before instantiation.
+        rewrite_memset = _can_rewrite_memset_nodes()
+        keep_graph = (SKIPPABLE.keep_graph and SKIPPABLE.supported) or rewrite_memset
         graph = (
             torch.cuda.CUDAGraph(keep_graph=True)
             if keep_graph
@@ -284,6 +458,10 @@ class FullCudaGraphBackend(BaseGraphBackend):
                 if shared_output is not None:
                     out = shared_output
 
+        if rewrite_memset:
+            _rewrite_small_memset_nodes(
+                graph.raw_cuda_graph(), torch.cuda.current_device()
+            )
         if keep_graph:
             graph.instantiate()
         _upload_cuda_graph(graph, self._capture_stream)
@@ -332,5 +510,6 @@ class FullCudaGraphBackend(BaseGraphBackend):
         self._outputs.clear()
         self._capture_inputs.clear()
         self._output_buffer = None
+        self._warmed_up_bucket = False
         release_global_graph_memory_pool(self._pool, holder=self)
         self._pool = None
