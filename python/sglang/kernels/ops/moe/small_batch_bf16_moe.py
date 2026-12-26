@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl
 
 SMALL_BATCH_BF16_MOE_MAX_TOKENS = 16
@@ -415,6 +416,7 @@ def can_use_small_batch_bf16_moe(
     """Return whether small_batch_bf16_moe supports and targets these operands."""
     if not (
         hidden_states.is_cuda
+        and current_arch().cuda is not None
         and not torch.compiler.is_compiling()
         and hidden_states.ndim == 2
         and w1.ndim == 3
@@ -457,6 +459,11 @@ def can_use_small_batch_bf16_moe(
         and w2.is_contiguous()
         and topk_ids.is_contiguous()
         and topk_weights.is_contiguous()
+        and not hidden_states.is_neg()
+        and not w1.is_neg()
+        and not w2.is_neg()
+        and not topk_ids.is_neg()
+        and not topk_weights.is_neg()
     )
 
 
@@ -482,156 +489,159 @@ def small_batch_bf16_moe(
         or out.dtype != hidden_states.dtype
         or out.device != hidden_states.device
         or not out.is_contiguous()
+        or out.is_neg()
     ):
         raise ValueError(
             "small_batch_bf16_moe requires `out` to match hidden_states "
-            "shape/dtype/device and be contiguous"
+            "shape/dtype/device, be contiguous, and not be a negative view"
         )
     tokens, hidden_size = hidden_states.shape
     num_experts, _, inter_size = w2.shape
     top_k = topk_ids.shape[1]
     n_routes = tokens * top_k
+    max_groups = min(n_routes, num_experts)
 
-    use_pdl = is_arch_support_pdl()
-    pdl_kw = {"launch_pdl": True} if use_pdl else {}
+    with torch.cuda.device(hidden_states.device):
+        use_pdl = is_arch_support_pdl()
+        pdl_kw = {"launch_pdl": True} if use_pdl else {}
 
-    act = torch.empty(
-        (n_routes, inter_size),
-        dtype=hidden_states.dtype,
-        device=hidden_states.device,
-    )
-    c3 = torch.empty(
-        (n_routes, hidden_size),
-        dtype=hidden_states.dtype,
-        device=hidden_states.device,
-    )
-    if out is None:
-        out = hidden_states if inplace else torch.empty_like(hidden_states)
-
-    has_scale = routed_scaling_factor is not None and routed_scaling_factor != 1.0
-    scale_val = float(routed_scaling_factor) if has_scale else 1.0
-    ids_flat = topk_ids.view(-1)
-    weights_flat = topk_weights.view(-1)
-
-    if tokens == 1:
-        bn1 = 2 if inter_size <= 128 else 4
-        bk1 = min(512, triton.next_power_of_2(hidden_size))
-        bn2 = 8
-        bk2 = min(512, triton.next_power_of_2(inter_size))
-        _m1_gate_up_silu_gemv_kernel[(top_k, triton.cdiv(inter_size, bn1))](
-            hidden_states,
-            w1,
-            ids_flat,
-            act,
-            num_experts,
-            H=hidden_size,
-            I=inter_size,
-            BLOCK_N=bn1,
-            BLOCK_K=bk1,
-            USE_PDL=use_pdl,
-            num_warps=4,
-            num_stages=3,
-            **pdl_kw,
+        act = torch.empty(
+            (n_routes, inter_size),
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
         )
-        _m1_down_gemv_kernel[(top_k, triton.cdiv(hidden_size, bn2))](
-            act,
-            w2,
-            ids_flat,
-            weights_flat,
+        c3 = torch.empty(
+            (n_routes, hidden_size),
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        )
+        if out is None:
+            out = hidden_states if inplace else torch.empty_like(hidden_states)
+
+        has_scale = routed_scaling_factor is not None and routed_scaling_factor != 1.0
+        scale_val = float(routed_scaling_factor) if has_scale else 1.0
+        ids_flat = topk_ids.view(-1)
+        weights_flat = topk_weights.view(-1)
+
+        if tokens == 1:
+            bn1 = 2 if inter_size <= 128 else 4
+            bk1 = min(512, triton.next_power_of_2(hidden_size))
+            bn2 = 8
+            bk2 = min(512, triton.next_power_of_2(inter_size))
+            _m1_gate_up_silu_gemv_kernel[(top_k, triton.cdiv(inter_size, bn1))](
+                hidden_states,
+                w1,
+                ids_flat,
+                act,
+                num_experts,
+                H=hidden_size,
+                I=inter_size,
+                BLOCK_N=bn1,
+                BLOCK_K=bk1,
+                USE_PDL=use_pdl,
+                num_warps=4,
+                num_stages=3,
+                **pdl_kw,
+            )
+            _m1_down_gemv_kernel[(top_k, triton.cdiv(hidden_size, bn2))](
+                act,
+                w2,
+                ids_flat,
+                weights_flat,
+                c3,
+                num_experts,
+                H=hidden_size,
+                I=inter_size,
+                BLOCK_N=bn2,
+                BLOCK_K=bk2,
+                USE_PDL=use_pdl,
+                num_warps=4,
+                num_stages=3,
+                **pdl_kw,
+            )
+        else:
+            pad_routes = max(2, triton.next_power_of_2(n_routes))
+            meta = torch.empty(
+                (4 * n_routes + 1,), dtype=torch.int32, device=hidden_states.device
+            )
+            g_expert = meta[0:n_routes]
+            g_start = meta[n_routes : 2 * n_routes]
+            g_end = meta[2 * n_routes : 3 * n_routes]
+            sorted_routes = meta[3 * n_routes : 4 * n_routes]
+            num_groups = meta[4 * n_routes :]
+
+            bn1 = 32
+            bk1 = min(128, max(16, triton.next_power_of_2(hidden_size)))
+            bn2 = 64
+            bk2 = min(128, max(16, triton.next_power_of_2(inter_size)))
+
+            _dedup_routes_kernel[(1,)](
+                ids_flat,
+                g_expert,
+                g_start,
+                g_end,
+                sorted_routes,
+                num_groups,
+                num_experts,
+                N_ROUTES=n_routes,
+                PAD_ROUTES=pad_routes,
+                USE_PDL=use_pdl,
+                num_warps=4,
+                **pdl_kw,
+            )
+            _grouped_gate_up_silu_kernel[(triton.cdiv(inter_size, bn1), max_groups)](
+                hidden_states,
+                w1,
+                g_expert,
+                g_start,
+                g_end,
+                sorted_routes,
+                num_groups,
+                act,
+                H=hidden_size,
+                I=inter_size,
+                TOPK=top_k,
+                MP=16,
+                BLOCK_N=bn1,
+                BLOCK_K=bk1,
+                USE_PDL=use_pdl,
+                num_warps=4,
+                num_stages=3,
+                **pdl_kw,
+            )
+            _grouped_down_kernel[(triton.cdiv(hidden_size, bn2), max_groups)](
+                act,
+                w2,
+                weights_flat,
+                g_expert,
+                g_start,
+                g_end,
+                sorted_routes,
+                num_groups,
+                c3,
+                H=hidden_size,
+                I=inter_size,
+                MP=16,
+                BLOCK_N=bn2,
+                BLOCK_K=bk2,
+                USE_PDL=use_pdl,
+                num_warps=4,
+                num_stages=3,
+                **pdl_kw,
+            )
+
+        _masked_topk_sum_kernel[(tokens, triton.cdiv(hidden_size, 1024))](
             c3,
-            num_experts,
-            H=hidden_size,
-            I=inter_size,
-            BLOCK_N=bn2,
-            BLOCK_K=bk2,
-            USE_PDL=use_pdl,
-            num_warps=4,
-            num_stages=3,
-            **pdl_kw,
-        )
-    else:
-        pad_routes = max(2, triton.next_power_of_2(n_routes))
-        meta = torch.empty(
-            (4 * n_routes + 1,), dtype=torch.int32, device=hidden_states.device
-        )
-        g_expert = meta[0:n_routes]
-        g_start = meta[n_routes : 2 * n_routes]
-        g_end = meta[2 * n_routes : 3 * n_routes]
-        sorted_routes = meta[3 * n_routes : 4 * n_routes]
-        num_groups = meta[4 * n_routes :]
-
-        bn1 = 32
-        bk1 = min(128, max(16, triton.next_power_of_2(hidden_size)))
-        bn2 = 64
-        bk2 = min(128, max(16, triton.next_power_of_2(inter_size)))
-
-        _dedup_routes_kernel[(1,)](
             ids_flat,
-            g_expert,
-            g_start,
-            g_end,
-            sorted_routes,
-            num_groups,
+            out,
             num_experts,
-            N_ROUTES=n_routes,
-            PAD_ROUTES=pad_routes,
-            USE_PDL=use_pdl,
-            num_warps=4,
-            **pdl_kw,
-        )
-        _grouped_gate_up_silu_kernel[(triton.cdiv(inter_size, bn1), n_routes)](
-            hidden_states,
-            w1,
-            g_expert,
-            g_start,
-            g_end,
-            sorted_routes,
-            num_groups,
-            act,
+            scale_val,
             H=hidden_size,
-            I=inter_size,
             TOPK=top_k,
-            MP=16,
-            BLOCK_N=bn1,
-            BLOCK_K=bk1,
+            BLOCK_H=1024,
+            HAS_SCALE=has_scale,
             USE_PDL=use_pdl,
-            num_warps=4,
-            num_stages=3,
+            num_warps=8,
             **pdl_kw,
         )
-        _grouped_down_kernel[(triton.cdiv(hidden_size, bn2), n_routes)](
-            act,
-            w2,
-            weights_flat,
-            g_expert,
-            g_start,
-            g_end,
-            sorted_routes,
-            num_groups,
-            c3,
-            H=hidden_size,
-            I=inter_size,
-            MP=16,
-            BLOCK_N=bn2,
-            BLOCK_K=bk2,
-            USE_PDL=use_pdl,
-            num_warps=4,
-            num_stages=3,
-            **pdl_kw,
-        )
-
-    _masked_topk_sum_kernel[(tokens, triton.cdiv(hidden_size, 1024))](
-        c3,
-        ids_flat,
-        out,
-        num_experts,
-        scale_val,
-        H=hidden_size,
-        TOPK=top_k,
-        BLOCK_H=1024,
-        HAS_SCALE=has_scale,
-        USE_PDL=use_pdl,
-        num_warps=8,
-        **pdl_kw,
-    )
     return out
