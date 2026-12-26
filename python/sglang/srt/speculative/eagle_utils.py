@@ -271,8 +271,11 @@ def organize_draft_results(
     score_list = torch.cat(score_list, dim=1).flatten(1)
     # b, (topk + (num_steps-1) * topk)
     ss_token_list = torch.cat(token_list, dim=1)
-    top_scores = torch.topk(score_list, num_draft_token - 1, dim=-1)
-    top_scores_index = top_scores.indices
+    # Break log-space ties in favor of earlier indices (ancestors) so rounded
+    # parent/child ties cannot orphan a selected child in build_tree_efficient.
+    top_scores_index = torch.sort(
+        score_list, dim=-1, descending=True, stable=True
+    ).indices[:, : num_draft_token - 1]
     top_scores_index = torch.sort(top_scores_index).values
     maybe_detect_oob(
         top_scores_index,

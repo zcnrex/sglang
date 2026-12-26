@@ -542,11 +542,28 @@ def record_stream_for_v2_verify(batch, verify_input, fwd_stream):
 def spec_need_hidden_states() -> bool:
     # STANDALONE drafts don't consume `spec_info.hidden_states` (vanilla LLM).
     # multi_layer_eagle, DFLASH, and DSPARK don't relay hidden_states through FutureMap.
-    # TODO(lsyin): also skip when step == 1.
     spec = get_spec()
     if spec.speculative_algorithm in ("STANDALONE", "DFLASH", "DSPARK"):
         return False
-    return not spec.enable_multi_layer_eagle
+    if spec.enable_multi_layer_eagle:
+        return False
+    # Only skip for fixed single-step EAGLE/EAGLE3: FROZEN_KV_MTP consumes
+    # relayed hidden_states at steps=1, and adaptive spec can switch to >1 step.
+    if (
+        spec.speculative_algorithm in ("EAGLE", "EAGLE3")
+        and spec.speculative_num_steps == 1
+    ):
+        if not spec.speculative_adaptive:
+            return False
+        from sglang.srt.speculative.adaptive_spec_params import (
+            resolve_candidate_steps_from_config,
+        )
+
+        candidate_steps = resolve_candidate_steps_from_config(
+            cfg_path=spec.speculative_adaptive_config,
+        )
+        return max(candidate_steps) > 1
+    return True
 
 
 def _select_top_k_tokens_first(
@@ -559,14 +576,15 @@ def _select_top_k_tokens_first(
     if hidden_states is not None:
         hidden_states = hidden_states.repeat_interleave(topk, dim=0)
 
+    log_p = torch.log(topk_p)
     tree_info = (
-        topk_p.unsqueeze(1),  # (b, 1, topk)
+        log_p.unsqueeze(1),  # (b, 1, topk)
         topk_index,  # (b, topk)
         torch.arange(-1, topk, dtype=torch.long, device=input_ids.device).expand(
             topk_p.shape[0], -1
         ),  # (b, topk + 1) — expand avoids the allocation of repeat
     )
-    return input_ids, hidden_states, topk_p, tree_info
+    return input_ids, hidden_states, log_p, tree_info
 
 
 @torch.compile(dynamic=True, disable=_is_npu or _is_xpu)
@@ -580,8 +598,10 @@ def _select_top_k_tokens_later(
 ):
     topk_sq = topk * topk
 
-    expand_scores = scores.unsqueeze(2) * topk_p.view(-1, topk, topk)
-    # (b, topk, 1) * (b, topk, topk) -> (b, topk, topk)
+    # Accumulate path scores in log-space to avoid FP32/BF16 underflow to 0.0
+    # across deep draft trees while preserving exact top-k ordering.
+    expand_scores = scores.unsqueeze(2) + torch.log(topk_p.view(-1, topk, topk))
+    # (b, topk, 1) + (b, topk, topk) -> (b, topk, topk)
 
     topk_cs_p, topk_cs_index = fast_topk(
         expand_scores.flatten(start_dim=1), topk, dim=-1
