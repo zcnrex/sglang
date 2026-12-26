@@ -270,6 +270,8 @@ class MRotaryEmbedding(RotaryEmbedding):
             and positions.is_contiguous()
             and query.ndim == 2
             and key.ndim == 2
+            and query.stride(-1) == 1
+            and key.stride(-1) == 1
         ):
             # Text positions are M-RoPE positions with equal rows: the fused kernel
             # then rotates every frequency by the token's position, as the native
