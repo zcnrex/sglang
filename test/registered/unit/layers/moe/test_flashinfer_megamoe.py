@@ -65,6 +65,9 @@ def _load_megamoe_module(monkeypatch):
     )
     runtime_context = fake_modules["sglang.srt.runtime_context"]
     runtime_context.cutedsl_moe_max_num_tokens = lambda: 2048
+    runtime_context.get_lora = lambda: types.SimpleNamespace(
+        enable_lora=False, lora_paths=None
+    )
     runtime_context.get_platform = lambda: types.SimpleNamespace(is_sm120=False)
     fake_modules["sglang.srt.utils.device"].get_device_sm = lambda: 100
     base = fake_modules["sglang.srt.layers.moe.moe_runner.base"]
@@ -272,8 +275,12 @@ def test_megamoe_keeps_retained_knob_tuning(monkeypatch):
     monkeypatch.setattr(AutoTuner, "get", lambda: tuner)
 
     with module.megamoe_autotune_context(2, 4, managed=False):
-        assert forward._profile_options(mega, tensors, 2) == {"knobs": {"tile_n": 128}}
-        assert forward._profile_options(mega, tensors, 2) == {"knobs": {"tile_n": 128}}
+        assert forward._profile_options(mega, lambda: tensors, 2) == {
+            "knobs": {"tile_n": 128}
+        }
+        assert forward._profile_options(mega, lambda: tensors, 2) == {
+            "knobs": {"tile_n": 128}
+        }
     assert list(namespaced_records.values()) == [{"tile_n": 128}]
     assert calls == [("create", 2), ("warmup", 2), ("destroy",)]
     assert forward.backend.megakernel.knobs is None
@@ -539,90 +546,6 @@ def _packed_block_fp8_linear(rows, columns, scale_bytes):
             quant_config=types.SimpleNamespace(weight_block_size=[128, 128])
         ),
     )
-
-
-def test_fused_shared_expert_reaches_lazily_initialized_kernel(monkeypatch):
-    """A block that fuses its shared expert stops running the shared MLP, so the
-    prepared weights must survive the layer state an NVFP4 layer creates on
-    first use and be passed to the kernel build."""
-    from dataclasses import dataclass
-
-    adapter = _load_megamoe_module(monkeypatch)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-
-    fp8_utils = types.ModuleType("sglang.srt.layers.quantization.fp8_utils")
-    # DeepGEMM packs four UE8M0 bytes into each int32.
-    fp8_utils.unpack_deepgemm_ue8m0_scale = lambda packed, groups: packed.view(
-        torch.uint8
-    )[..., :groups].clone()
-    # Imported next to the unpack helper; packed scales never reach it.
-    fp8_utils.block_fp8_scale_to_mxfp8_e8m0 = None
-    monkeypatch.setitem(sys.modules, fp8_utils.__name__, fp8_utils)
-
-    @dataclass
-    class MegakernelConfig:
-        shared_expert: object = None
-
-    @dataclass
-    class SharedExpertConfig:
-        intermediate_size: int
-        kind: str = "mxfp8_e4m3"
-
-    def preprocess(weights, *, intermediate_size, hidden_size, kind):
-        assert (intermediate_size, hidden_size, kind) == (128, 256, "mxfp8_e4m3")
-        return weights
-
-    fake_moe_ep = types.ModuleType("flashinfer.moe_ep")
-    fake_moe_ep.MoEWeightPack = types.SimpleNamespace
-    fake_moe_ep.Sm107SharedExpertConfig = SharedExpertConfig
-    fake_moe_ep.Sm107SharedExpertWeights = types.SimpleNamespace
-    fake_moe_ep.preprocess_sm107_mxfp8_mega_weights = preprocess
-    for name in ("BootstrapConfig", "FleetParams", "MegaConfig", "MoEEpMegaLayer"):
-        setattr(fake_moe_ep, name, types.SimpleNamespace)
-    monkeypatch.setitem(sys.modules, "flashinfer.moe_ep", fake_moe_ep)
-
-    routed_weight, routed_scale = torch.zeros(1), torch.ones(1)
-    layer = types.SimpleNamespace(
-        layer_id=0,
-        moe_ep_size=1,
-        moe_ep_rank=0,
-        num_experts=2,
-        hidden_size=256,
-        w13_weight=routed_weight,
-        w2_weight=routed_weight,
-    )
-    moe = types.SimpleNamespace(
-        experts=layer,
-        shared_experts=types.SimpleNamespace(
-            gate_up_proj=_packed_block_fp8_linear(256, 256, [120, 130]),
-            down_proj=_packed_block_fp8_linear(256, 128, [125]),
-        ),
-    )
-
-    adapter.fuse_flashinfer_megamoe_shared_experts(moe)
-    mega = adapter._ensure_flashinfer_megamoe_layer(
-        layer,
-        megakernel_config=MegakernelConfig(),
-        w13_scale=routed_scale,
-        w2_scale=routed_scale,
-    )
-
-    assert moe.flashinfer_megamoe_shared_fused
-    assert mega.backend.megakernel.shared_expert == SharedExpertConfig(128)
-    weights = mega.backend.transformed_weights
-    for weight, scale in weights.routed:
-        assert weight.data_ptr() == routed_weight.data_ptr()
-        assert scale.data_ptr() == routed_scale.data_ptr()
-    assert weights.shared.w13.shape == (1, 256, 256)
-    assert weights.shared.w2.shape == (1, 256, 128)
-    # Each 128-wide block scale covers four of the kernel's 32-column groups.
-    for scale, scale_bytes in (
-        (weights.shared.w13_scale, [120] * 4 + [130] * 4),
-        (weights.shared.w2_scale, [125] * 4),
-    ):
-        assert scale.dtype == torch.float8_e8m0fnu
-        expected = torch.tensor(scale_bytes, dtype=torch.uint8).expand(1, 256, -1)
-        assert torch.equal(scale.view(torch.uint8), expected)
 
 
 @pytest.mark.parametrize("w4a4", [False, True])

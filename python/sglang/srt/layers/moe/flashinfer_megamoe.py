@@ -39,6 +39,7 @@ from sglang.srt.layers.moe.moe_runner.base import (
     MoeRunnerConfig,
     register_fused_func,
 )
+from sglang.srt.runtime_context import get_lora
 from sglang.srt.utils.device import get_device_sm
 
 logger = logging.getLogger(__name__)
@@ -376,6 +377,8 @@ def _ensure_flashinfer_megamoe_layer(
             share_scratch=(
                 envs.SGLANG_FLASHINFER_MEGAMOE_SHARE_SCRATCH.get()
                 and not layer.is_draft
+                and not envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get()
+                and not envs.SGLANG_FLASHINFER_MEGAMOE_IN_KERNEL_FC2_REDUCE.get()
             ),
         )
     else:
@@ -962,6 +965,9 @@ def _shared_linear_e8m0_scale(linear: Any) -> torch.Tensor:
 def should_fuse_flashinfer_megamoe_shared_experts(moe: DeepseekV2MoE) -> bool:
     # FlashInfer's SM107 kernels for FP4 and NVFP4 experts take one replicated
     # MXFP8 E4M3 FFN that runs the routed experts' clamped SwiGLU.
+    lora_cfg = get_lora()
+    if lora_cfg.enable_lora or lora_cfg.lora_paths:
+        return False
     if not (
         moe.moe_a2a_backend.is_flashinfer_megamoe()
         and get_device_sm() == 107
@@ -983,9 +989,13 @@ def should_fuse_flashinfer_megamoe_shared_experts(moe: DeepseekV2MoE) -> bool:
     )
 
 
-def fuse_flashinfer_megamoe_shared_experts(moe: DeepseekV2MoE) -> None:
+def fuse_flashinfer_megamoe_shared_experts(moe: DeepseekV2MoE) -> bool:
     """Hand the shared MLP to the routed experts' mega kernel, which then adds
-    the shared expert to its output; the MoE block stops running the MLP."""
+    the shared expert to its output; the MoE block stops running the MLP.
+
+    Returns ``False`` when block-FP8 scales cannot be encoded exactly as E8M0,
+    leaving the shared MLP on its standalone linear path.
+    """
     from flashinfer.moe_ep import (
         MoEWeightPack,
         Sm107SharedExpertConfig,
@@ -1001,14 +1011,23 @@ def fuse_flashinfer_megamoe_shared_experts(moe: DeepseekV2MoE) -> None:
         )
     gate_up_proj = moe.shared_experts.gate_up_proj
     down_proj = moe.shared_experts.down_proj
+    try:
+        w13_scale = _shared_linear_e8m0_scale(gate_up_proj)
+        w2_scale = _shared_linear_e8m0_scale(down_proj)
+    except ValueError as e:
+        logger.warning(
+            "Keeping FlashInfer MegaMoE shared expert separate: %s",
+            e,
+        )
+        return False
     shared_config = Sm107SharedExpertConfig(intermediate_size=down_proj.weight.shape[1])
     shared_weights = preprocess_sm107_mxfp8_mega_weights(
         # One replicated FFN: the pack's leading expert dimension is one.
         MoEWeightPack(
             w13=gate_up_proj.weight.data.unsqueeze(0),
             w2=down_proj.weight.data.unsqueeze(0),
-            w13_scale=_shared_linear_e8m0_scale(gate_up_proj).unsqueeze(0),
-            w2_scale=_shared_linear_e8m0_scale(down_proj).unsqueeze(0),
+            w13_scale=w13_scale.unsqueeze(0),
+            w2_scale=w2_scale.unsqueeze(0),
         ),
         intermediate_size=shared_config.intermediate_size,
         hidden_size=moe.experts.hidden_size,
@@ -1021,6 +1040,7 @@ def fuse_flashinfer_megamoe_shared_experts(moe: DeepseekV2MoE) -> None:
         "fused into the FlashInfer MegaMoE kernel: the kernel holds a prepared "
         "copy of the shared weights that a reload does not rebuild."
     )
+    return True
 
 
 @register_fused_func("flashinfer_megamoe", "flashinfer_megamoe")

@@ -5706,8 +5706,8 @@ class DeepseekV4ForCausalLM(
                     build_mega_moe_shared_weights(module.shared_experts)
                 )
             elif should_fuse_flashinfer_megamoe_shared_experts(module):
-                fuse_flashinfer_megamoe_shared_experts(module)
-                num_flashinfer_fused += 1
+                if fuse_flashinfer_megamoe_shared_experts(module):
+                    num_flashinfer_fused += 1
         if num_flashinfer_fused > 0:
             logger.info(
                 "FlashInfer MegaMoE runs the shared expert of %d MoE layers "

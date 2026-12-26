@@ -304,14 +304,16 @@ class MegaMoeTunedForward:
             raise RuntimeError("MegaMoE autotune did not return its selected knobs")
         return knobs
 
-    def _profile_options(self, mega, inputs, capacity: int) -> dict:
+    def _profile_options(self, mega, make_inputs, capacity: int) -> dict:
         if hasattr(self.backend.megakernel, "kernel_variant"):
             tune_workspace = getattr(mega, "tune_workspace", None)
             if tune_workspace is None:
                 raise RuntimeError(
                     "FlashInfer MegaMoE startup tuning requires MoEEpMegaLayer.tune_workspace"
                 )
-            config = tune_workspace(inputs, capacity, kernel_variant="auto")
+            profile_inputs = make_inputs()
+            config = tune_workspace(profile_inputs, capacity, kernel_variant="auto")
+            del profile_inputs
             if config is None:
                 return {}
             return {"kernel_variant": config.kernel_variant, "knobs": config.knobs}
@@ -324,7 +326,9 @@ class MegaMoeTunedForward:
             context.lookup(profile_key) if self.bootstrap.rank == 0 else None
         )
         if not _valid_knobs(knobs):
-            knobs = self._tune(inputs, capacity)
+            profile_inputs = make_inputs()
+            knobs = self._tune(profile_inputs, capacity)
+            del profile_inputs
             if self.bootstrap.rank == 0:
                 logger.info("MegaMoE tuned: capacity=%s, knobs=%s", capacity, knobs)
         context.publish(profile_key, knobs)
@@ -344,8 +348,16 @@ class MegaMoeTunedForward:
         share_scratch = self._share_scratch and len(capacities) > 1
         try:
             for capacity in capacities:
-                inputs = _profile_inputs(tensors, capacity, num_experts)
-                options = self._profile_options(mega, inputs, capacity)
+                inputs = None
+
+                def _make_inputs(cap=capacity):
+                    nonlocal inputs
+                    if inputs is None:
+                        inputs = _profile_inputs(tensors, cap, num_experts)
+                    return inputs
+
+                options = self._profile_options(mega, _make_inputs, capacity)
+                inputs = None
                 if share_scratch:
                     profiles.append({"max_tokens_per_rank": capacity, **options})
                 else:
