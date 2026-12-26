@@ -16,6 +16,10 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.attention.qsa_fp8_decode_sm100 import (
+    is_qsa_fp8_decode_supported,
+    qsa_sparse_fp8_decode_sm100,
+)
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -24,11 +28,7 @@ from sglang.srt.layers.attention.kv_shard_hooks import (
     prepare_kv_shard_forward,
 )
 from sglang.srt.layers.attention.qsa.config import is_qwen_qsa, parse_qsa_profile
-from sglang.srt.layers.attention.qsa.fp8_decode import (
-    QSAFP8DecodeWorkspace,
-    is_qsa_fp8_decode_supported,
-    qsa_sparse_fp8_decode_sm100,
-)
+from sglang.srt.layers.attention.qsa.fp8_decode import QSAFP8DecodeWorkspace
 from sglang.srt.layers.attention.qsa.fused_kv import fused_kv_prepare
 from sglang.srt.layers.attention.qsa.kernel import (
     expand_qsa_block_indices,
@@ -1850,7 +1850,10 @@ class QwenSparseAttnBackend(AttentionBackend):
             return None, None
         layer_kv = self.token_to_kv_pool.layer_router.read(layer.layer_id)
         kv_views = (layer_kv.key(), layer_kv.value())
-        return kv_views, is_qsa_fp8_decode_supported(q_3d, kv_views[0], kv_views[1])
+        return kv_views, (
+            not is_batch_invariant_mode_enabled()
+            and is_qsa_fp8_decode_supported(q_3d, kv_views[0], kv_views[1])
+        )
 
     def _try_fused_kv_attention(
         self,
@@ -1884,7 +1887,10 @@ class QwenSparseAttnBackend(AttentionBackend):
             kc, vc = kv_views
         q_3d = q if q.ndim == 3 else q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
         if fp8_decode_supported is None:
-            fp8_decode_supported = is_qsa_fp8_decode_supported(q_3d, kc, vc)
+            fp8_decode_supported = (
+                not is_batch_invariant_mode_enabled()
+                and is_qsa_fp8_decode_supported(q_3d, kc, vc)
+            )
         if fp8_decode_supported:
             # Blackwell FP8 int16-pair decode reads straight from the KV
             # pool without packing scratch; let caller store new KV only.
@@ -2251,7 +2257,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                 can_use_sparse_gqa_prefill_sm120,
                 sparse_gqa_prefill_sm120,
             )
-            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
             if (
                 not is_batch_invariant_mode_enabled()
@@ -2894,8 +2899,10 @@ class QwenSparseAttnBackend(AttentionBackend):
                 metadata.npu_attention,
             ).flatten(1)
         if fp8_decode_supported is None:
-            fp8_decode_supported = kv_scales is None and is_qsa_fp8_decode_supported(
-                q, k_buffer, v_buffer
+            fp8_decode_supported = (
+                kv_scales is None
+                and not is_batch_invariant_mode_enabled()
+                and is_qsa_fp8_decode_supported(q, k_buffer, v_buffer)
             )
         if fp8_decode_supported:
             is_blk = self._uses_block_indices(topk_indices)
@@ -2972,7 +2979,6 @@ class QwenSparseAttnBackend(AttentionBackend):
             from sglang.kernels.ops.attention.qsa_fp4_sparse_decode import (
                 qsa_fp4_sparse_decode,
             )
-            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
             row_requests = metadata.row_req_pool_indices
             if row_requests is None:
