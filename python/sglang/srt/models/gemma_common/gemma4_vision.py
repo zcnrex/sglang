@@ -497,6 +497,19 @@ class Gemma4VisionPooler(nn.Module):
         kernel_idxs = torch.div(clamped_positions, k, rounding_mode="floor")
         kernel_idxs = kernel_idxs[..., 0] + (max_x // k) * kernel_idxs[..., 1]
 
+        from sglang.srt.runtime_context import get_context, get_exec
+
+        deterministic = torch.are_deterministic_algorithms_enabled() or (
+            get_context().is_config_namespace_published("exec")
+            and get_exec().deterministic.enable_deterministic_inference
+        )
+        if deterministic:
+            # Keep fixed-order matmul pooling under deterministic inference.
+            weights = F.one_hot(kernel_idxs.long(), length).float() / k_squared
+            output = weights.transpose(1, 2).to(x.dtype) @ x
+            mask = torch.logical_not((weights == 0).all(dim=1))
+            return output, mask
+
         idx = kernel_idxs.long()
         # Accumulate directly by bin instead of materializing a [B, N, length]
         # one-hot weight matrix for a dense matmul.

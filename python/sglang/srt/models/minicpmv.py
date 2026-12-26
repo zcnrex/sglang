@@ -332,9 +332,11 @@ class Resampler2_5(BaseResampler):
         max_patch_len = patch_len.max().item()
         assert isinstance(max_patch_len, int)
 
+        tgt_sizes_dev = tgt_sizes.to(device=device, dtype=torch.long)
+        patch_len_dev = patch_len.to(device=device, dtype=torch.long)
         flat_idx = torch.arange(max_patch_len, device=device).unsqueeze(0)
-        key_padding_mask = flat_idx >= patch_len.unsqueeze(1)
-        tgt_w = tgt_sizes[:, 1:2].clamp(min=1)
+        key_padding_mask = flat_idx >= patch_len_dev.unsqueeze(1)
+        tgt_w = tgt_sizes_dev[:, 1:2].clamp(min=1)
         rows = (flat_idx // tgt_w).clamp(max=self.pos_embed.shape[0] - 1)
         cols = (flat_idx % tgt_w).clamp(max=self.pos_embed.shape[1] - 1)
         pos_embed = self.pos_embed[rows, cols].to(dtype)
@@ -487,9 +489,11 @@ class Resampler4_5(BaseResampler):
         x = self.ln_kv(x).permute(1, 0, 2)  # L * B * D
         q = self.ln_q(self.query)  # Q * D
 
+        tgt_sizes_dev = tgt_sizes.to(device=device, dtype=torch.long)
+        patch_len_dev = patch_len.to(device=device, dtype=torch.long)
         flat_idx = torch.arange(max_patch_len, device=device).unsqueeze(0)
-        key_padding_mask = flat_idx >= patch_len.unsqueeze(1)
-        tgt_w = tgt_sizes[:, 1:2].clamp(min=1)
+        key_padding_mask = flat_idx >= patch_len_dev.unsqueeze(1)
+        tgt_w = tgt_sizes_dev[:, 1:2].clamp(min=1)
         rows = (flat_idx // tgt_w).clamp(max=self.pos_embed.shape[0] - 1)
         cols = (flat_idx % tgt_w).clamp(max=self.pos_embed.shape[1] - 1)
         pos_embed_2d = self.pos_embed[rows, cols].to(dtype)

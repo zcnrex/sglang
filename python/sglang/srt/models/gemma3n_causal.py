@@ -88,14 +88,18 @@ class Gemma3nTextMLP(nn.Module):
         self.act_fn = GeluAndMul()
         self.activation_sparsity = activation_sparsity
         if self.activation_sparsity > 0.0:
-            # Precompute the Gaussian quantile once instead of constructing a
-            # Normal distribution and evaluating icdf on every forward pass.
-            std_multiplier = torch.distributions.normal.Normal(0, 1).icdf(
-                torch.tensor(self.activation_sparsity, dtype=torch.float32)
+            # Precompute the Gaussian quantile using scalar math so initialization
+            # works cleanly under meta-device contexts as well as eager devices.
+            from statistics import NormalDist
+
+            quantile = (
+                float("inf")
+                if self.activation_sparsity >= 1.0
+                else NormalDist().inv_cdf(float(self.activation_sparsity))
             )
             self.register_buffer(
                 "std_multiplier",
-                std_multiplier,
+                torch.tensor(quantile, dtype=torch.float32),
                 persistent=False,
             )
 
