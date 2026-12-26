@@ -248,7 +248,6 @@ class TestFlashInferGDNPrewarmPolicy(CustomTestCase):
 
         kernel = object.__new__(FlashInferGDNKernel)
         kernel._prefill_needs_fp32_state = False
-        kernel._prefill_supports_log_gate = False
         kernel._prefill_supports_inplace_state_indices = False
         kernel._prefill_fn = prefill_fn
         return kernel
