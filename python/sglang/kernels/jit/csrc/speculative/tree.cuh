@@ -92,7 +92,7 @@ inline void build_tree_kernel_efficient(
   auto launch = LaunchKernel(static_cast<uint32_t>(bs), static_cast<uint32_t>(draft_token_num), device.unwrap());
   if (tree_mask_mode == speculative::QLEN_ONLY_BITPACKING) {
     launch(
-        speculative::build_tree_efficient_partial_packed,
+        speculative::build_tree_efficient_partial_packed_impl<64>,
         static_cast<int64_t*>(parent_list.data_ptr()),
         static_cast<int64_t*>(selected_index.data_ptr()),
         static_cast<int64_t*>(verified_seq_len.data_ptr()),
@@ -106,8 +106,11 @@ inline void build_tree_kernel_efficient(
         static_cast<int32_t>(draft_token_num),
         num_bytes_per_item);
   } else {
+    auto fn = draft_token_num <= 32    ? speculative::build_tree_efficient_impl<64>
+              : draft_token_num <= 128 ? speculative::build_tree_efficient_impl<256>
+                                       : speculative::build_tree_efficient_impl<speculative::kBuildTreeMapCap>;
     launch(
-        speculative::build_tree_efficient,
+        fn,
         static_cast<int64_t*>(parent_list.data_ptr()),
         static_cast<int64_t*>(selected_index.data_ptr()),
         static_cast<int64_t*>(verified_seq_len.data_ptr()),
@@ -152,6 +155,7 @@ inline void verify_tree_greedy(
       .verify(predicts);
   CHECK_HOST(draft_tokens.unwrap() > 0 && spec_tokens.unwrap() > 0);
   if (batch_size.unwrap() == 0) return;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
   if (draft_tokens.unwrap() <= 32) {
     LaunchKernel(static_cast<uint32_t>(batch_size.unwrap()), 32, device.unwrap())(
         speculative::VerifyTreeGreedyWarp<int32_t, int64_t>,
@@ -167,6 +171,7 @@ inline void verify_tree_greedy(
         static_cast<uint32_t>(spec_tokens.unwrap()),
         static_cast<uint32_t>(draft_tokens.unwrap()));
   } else {
+#endif
     LaunchKernel(static_cast<uint32_t>(batch_size.unwrap()), 1, device.unwrap())(
         speculative::VerifyTreeGreedy<int32_t, int64_t>,
         static_cast<int32_t*>(predicts.data_ptr()),
@@ -180,7 +185,9 @@ inline void verify_tree_greedy(
         static_cast<uint32_t>(batch_size.unwrap()),
         static_cast<uint32_t>(spec_tokens.unwrap()),
         static_cast<uint32_t>(draft_tokens.unwrap()));
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
   }
+#endif
 }
 
 /// \brief Reconstruct retrieval links and positions from an ngram tree mask.
