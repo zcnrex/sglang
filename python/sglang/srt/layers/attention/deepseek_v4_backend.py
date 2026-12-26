@@ -863,7 +863,7 @@ class DSV4AttnMetadata:
 
     def init_compression_metadata(
         self, num_tokens: Optional[int] = None, low_ratio_buffers=None
-    ) -> None:
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
         assert self.page_table.dim() == 2
         # CP pads causal metadata per rank, but cache-write locations stay one per
         # logical token; num_tokens is that unpadded length.
@@ -873,6 +873,7 @@ class DSV4AttnMetadata:
             f"{self.raw_out_loc.shape=}, {num_tokens=}"
         )
 
+        c4_sparse_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
         if self.has_c4 or self.has_c128:
             # One kernel produces both ratios; compute_page_indices=False only
             # drops the [T, max_c128_len] table, which is c128-only.
@@ -900,8 +901,7 @@ class DSV4AttnMetadata:
                 self.c4_out_loc = c4_out_loc
                 self.c4_topk_lengths_raw = c4_topk_lengths_raw
                 self.c4_topk_lengths_clamp1 = c4_topk_lengths_clamp1
-                self.c4_sparse_topk_lengths = c4_sparse_topk_lengths
-                self.c4_sparse_page_indices = c4_sparse_page_indices
+                c4_sparse_buffers = (c4_sparse_topk_lengths, c4_sparse_page_indices)
             if self.has_c128:
                 self.c128_out_loc = c128_out_loc
                 self.c128_topk_lengths_clamp1 = c128_topk_lengths_clamp1
@@ -912,7 +912,7 @@ class DSV4AttnMetadata:
         if low_ratio_buffers is not None:
             self.c1_out_loc, self.c1_topk_lengths_clamp1 = low_ratio_buffers[:2]
             self.c2_out_loc, self.c2_topk_lengths_clamp1 = low_ratio_buffers[4:6]
-            return
+            return c4_sparse_buffers
         if 1 in self.low_ratios:
             self.c1_out_loc, self.c1_topk_lengths_clamp1 = (
                 _low_ratio_compression_metadata(
@@ -925,6 +925,7 @@ class DSV4AttnMetadata:
                     2, self.seq_lens_casual, self.raw_out_loc
                 )
             )
+        return c4_sparse_buffers
 
     # Cache-write locations stay in global logical order and are intentionally
     # excluded from CP reindexing.
@@ -998,19 +999,23 @@ class DSV4AttnMetadata:
                 f"!= num_tokens={num_tokens} (must remain global for compressor write path)"
             )
 
-    def init_flashmla_related(self, is_prefill: bool = False, low_ratio_buffers=None):
+    def init_flashmla_related(
+        self,
+        is_prefill: bool = False,
+        low_ratio_buffers=None,
+        c4_sparse_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    ):
         assert self.index_topk in (512, 1024), (
             f"unexpected index_topk={self.index_topk}; "
             "supported: 512 (small) or 1024 (large)"
         )
         if self.has_c4:
             assert self.c4_topk_lengths_clamp1 is not None
-            fused_bs = (
-                self.c4_sparse_topk_lengths.size(0)
-                if self.c4_sparse_topk_lengths is not None
-                else -1
-            )
-            if fused_bs != self.c4_topk_lengths_clamp1.size(0):
+            if c4_sparse_buffers is not None:
+                self.c4_sparse_topk_lengths, self.c4_sparse_page_indices = (
+                    c4_sparse_buffers
+                )
+            else:
                 self.c4_sparse_topk_lengths = torch.clamp(
                     self.c4_topk_lengths_clamp1, max=self.index_topk
                 )
@@ -5427,9 +5432,13 @@ class DeepseekV4AttnBackend(
                 if small_metadata
                 else None
             )
-            core_attn_metadata.init_compression_metadata(num_tokens, low_ratio_buffers)
+            c4_sparse_buffers = core_attn_metadata.init_compression_metadata(
+                num_tokens, low_ratio_buffers
+            )
             core_attn_metadata.init_flashmla_related(
-                is_prefill=is_prefill, low_ratio_buffers=low_ratio_buffers
+                is_prefill=is_prefill,
+                low_ratio_buffers=low_ratio_buffers,
+                c4_sparse_buffers=c4_sparse_buffers,
             )
             if self.trtllm_attn:
                 core_attn_metadata.init_trtllm_sparse_buffers()
