@@ -47,6 +47,7 @@ class StandaloneDraftWorker(EagleDraftWorker):
         self.server_args = server_args
         self.gpu_id = gpu_id
         self.target_worker = target_worker
+        self.target_vocab_size = target_worker.model_runner.model_config.vocab_size
 
         # Args for easy access
         self.device = get_device().device
