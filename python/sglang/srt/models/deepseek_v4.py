@@ -1864,7 +1864,15 @@ class MQALayer(MqaAttentionBase):
 
     def needs_bf16_input_with_mxfp8(self) -> bool:
         """Whether decode/verify reads the BF16 normalized input alongside MXFP8."""
-        return self.indexer is not None or self.compressor is not None
+        from sglang.srt.debug_utils.dumper import dumper
+
+        return (
+            self.indexer is not None
+            or self.compressor is not None
+            or dumper.may_enable
+            or bool(self._forward_pre_hooks)
+            or bool(nn.modules.module._global_forward_pre_hooks)
+        )
 
     def _compute_q_a(
         self,
@@ -4639,7 +4647,16 @@ class DeepseekV4Model(nn.Module):
                     _, kv, kv_ready = hoisted_engram_kv.pop(i)
                     torch.cuda.current_stream().wait_event(kv_ready)
                     has_kv = True
-                elif isinstance(engram, Engram):
+                elif (
+                    isinstance(engram, Engram)
+                    and gate_basis is None
+                    and envs.SGLANG_OPT_SM103_ENGRAM_GATE_FUSED.get()
+                    and self.layers[i].boundary_pre_from_prev
+                    and self.layers[i].boundary_mhc_fusions
+                    and state.pre is not None
+                    and state.input is None
+                    and state.stats is None
+                ):
                     kv = engram.lookup_kv(
                         state.residual,
                         hash_ids[:, engram.layer_hash_index],

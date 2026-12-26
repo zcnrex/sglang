@@ -153,6 +153,11 @@ def engram_gate_combine_norm_sm103(
     quant: bool = False,
     skip_output: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+    cuda = current_arch().cuda
+    if cuda is None or cuda.sm_version not in (100, 103):
+        raise RuntimeError(
+            "engram_gate_combine_norm_sm103 requires CUDA SM100 or SM103"
+        )
     if input_ids is not None and image_token_id is None:
         raise ValueError("image_token_id must be provided when input_ids is not None")
     m = x.shape[0]
