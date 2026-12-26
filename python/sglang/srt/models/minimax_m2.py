@@ -112,8 +112,11 @@ _is_xpu = is_xpu()
 if not _is_xpu:
     from sglang.kernels.ops.communication.all_reduce import (
         fused_parallel_qknorm,
+        fused_parallel_qknorm_rope,
         get_fused_parallel_qknorm_max_occupancy,
+        get_fused_parallel_qknorm_rope_max_occupancy,
     )
+    from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 
 if _is_npu:
     from sgl_kernel_npu.operators.norm import split_qkv_tp_rmsnorm_rope
@@ -374,6 +377,34 @@ class MiniMaxM2RMSNormTP(nn.Module):
 
 
 @register_custom_op(mutates_args=["q", "k"])
+def fused_tp_qknorm_rope(
+    counter: int,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    head_dim: int,
+    rotary_dim: int,
+    eps: float,
+) -> None:
+    lease, push_blocks = MiniMaxM2QKRMSNorm.COMM_MAP[counter]
+    return fused_parallel_qknorm_rope(
+        lease.get_communicator(push_blocks=push_blocks),
+        q,
+        k,
+        q_weight,
+        k_weight,
+        cos_sin_cache,
+        positions,
+        head_dim=head_dim,
+        rotary_dim=rotary_dim,
+        eps=eps,
+    )
+
+
+@register_custom_op(mutates_args=["q", "k"])
 def fused_tp_qknorm(
     counter: int,
     q: torch.Tensor,
@@ -410,18 +441,41 @@ class MiniMaxM2QKRMSNorm:
         use_fused_norm = get_bool_env_var("SGLANG_USE_FUSED_PARALLEL_QKNORM")
 
         self._forward_impl = self._forward_naive
+        self._max_fused_rope_tokens = 0
         if self._world_size > 1 and _is_cuda and use_fused_norm:
+            q_dim = q_norm.weight.shape[0] * self._world_size
+            k_dim = k_norm.weight.shape[0] * self._world_size
             occupancy = get_fused_parallel_qknorm_max_occupancy(
                 q_norm.weight.dtype,
                 self._world_size,
                 # NOTE: we need full dimension
-                q_dim=q_norm.weight.shape[0] * self._world_size,
-                k_dim=k_norm.weight.shape[0] * self._world_size,
+                q_dim=q_dim,
+                k_dim=k_dim,
             )
             counter = MiniMaxM2QKRMSNorm._get_comm(q_norm.weight.device, occupancy)
             if counter is not None:
                 self._counter = counter
                 self._forward_impl = self._forward_fused
+                if (
+                    self._world_size == 8
+                    and q_norm.weight.dtype == torch.bfloat16
+                    and q_norm.weight.shape[0] == 768
+                    and k_norm.weight.shape[0] == 128
+                ):
+                    rope_occ = get_fused_parallel_qknorm_rope_max_occupancy(
+                        q_norm.weight.dtype,
+                        self._world_size,
+                        q_dim=q_dim,
+                        k_dim=k_dim,
+                        head_dim=128,
+                        rotary_dim=64,
+                    )
+                    num_sms = torch.cuda.get_device_properties(
+                        q_norm.weight.device
+                    ).multi_processor_count
+                    # Keep fused launches single-wave on the shared push lease
+                    # and within the measured win regime (<= 512 tokens).
+                    self._max_fused_rope_tokens = min(512, num_sms * rope_occ)
         elif _is_cpu and _is_amx_available:
             self._forward_impl = self._forward_cpu
 
@@ -482,6 +536,58 @@ class MiniMaxM2QKRMSNorm:
             k,
             self._q_norm.weight,
             self._k_norm.weight,
+            self._eps,
+        )
+        return q, k
+
+    def can_fuse_rope(
+        self,
+        q: torch.Tensor,
+        positions: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        *,
+        is_neox_style: bool,
+        head_dim: int,
+        rotary_dim: int,
+        num_q_heads: int,
+        num_kv_heads: int,
+    ) -> bool:
+        return (
+            self._forward_impl == self._forward_fused
+            and self._max_fused_rope_tokens > 0
+            and q.shape[0] <= self._max_fused_rope_tokens
+            and q.dtype == torch.bfloat16
+            and head_dim == 128
+            and rotary_dim == 64
+            and num_q_heads == 6
+            and num_kv_heads == 1
+            and is_neox_style
+            and cos_sin_cache.dtype == torch.float32
+            and cos_sin_cache.is_contiguous()
+            and positions.dim() == 1
+            and positions.is_contiguous()
+            and positions.dtype in (torch.int32, torch.int64)
+        )
+
+    def forward_with_rope(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+        positions: torch.Tensor,
+        head_dim: int,
+        rotary_dim: int,
+    ):
+        fused_tp_qknorm_rope(
+            self._counter,
+            q,
+            k,
+            self._q_norm.weight,
+            self._k_norm.weight,
+            cos_sin_cache,
+            positions,
+            head_dim,
+            rotary_dim,
             self._eps,
         )
         return q, k
@@ -751,6 +857,30 @@ class MiniMaxM2Attention(nn.Module):
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         if self.use_qk_norm:
+            if (
+                not _is_xpu
+                and isinstance(self.rotary_emb, RotaryEmbedding)
+                and self.qk_norm_impl.can_fuse_rope(
+                    q,
+                    positions,
+                    self.rotary_emb.cos_sin_cache,
+                    is_neox_style=self.rotary_emb.is_neox_style,
+                    head_dim=self.head_dim,
+                    rotary_dim=self.rotary_dim,
+                    num_q_heads=self.num_heads,
+                    num_kv_heads=self.num_kv_heads,
+                )
+            ):
+                q, k = self.qk_norm_impl.forward_with_rope(
+                    q,
+                    k,
+                    self.rotary_emb.cos_sin_cache,
+                    positions,
+                    self.head_dim,
+                    self.rotary_dim,
+                )
+                inner_state = q, k, v, forward_batch
+                return None, forward_batch, inner_state
             q, k = self.qk_norm_impl.forward(q, k)
         q, k = self.rotary_emb(positions, q, k)
         inner_state = q, k, v, forward_batch

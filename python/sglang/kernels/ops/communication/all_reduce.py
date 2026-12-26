@@ -348,6 +348,81 @@ def get_fused_parallel_qknorm_max_occupancy(
     return module.get_max_occupancy()
 
 
+@cache_once
+def get_fused_parallel_qknorm_rope_module(
+    dtype: torch.dtype,
+    world_size: int,
+    q_dim: int,
+    k_dim: int,
+    head_dim: int,
+    rotary_dim: int,
+    pos_is_int64: bool,
+) -> Module:
+    args = make_cpp_args(
+        dtype,
+        world_size,
+        q_dim,
+        k_dim,
+        head_dim,
+        rotary_dim,
+        pos_is_int64,
+        is_arch_support_pdl(),
+    )
+    cls_name = f"FusedParallelQKNormRopeAcrossHead<{args}>"
+    return load_jit(
+        "tp_qknorm_rope",
+        *args,
+        cuda_files=["distributed/tp_qknorm.cuh"],
+        cuda_wrappers=[
+            ("fused_parallel_qknorm_rope", f"{cls_name}::run"),
+            ("get_max_occupancy", f"{cls_name}::get_max_occupancy"),
+        ],
+    )
+
+
+def get_fused_parallel_qknorm_rope_max_occupancy(
+    dtype: torch.dtype,
+    world_size: int,
+    q_dim: int,
+    k_dim: int,
+    head_dim: int,
+    rotary_dim: int,
+) -> int:
+    module = get_fused_parallel_qknorm_rope_module(
+        dtype, world_size, q_dim, k_dim, head_dim, rotary_dim, True
+    )
+    return module.get_max_occupancy()
+
+
+def fused_parallel_qknorm_rope(
+    comm: Communicator,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    head_dim: int,
+    rotary_dim: int,
+    eps: float = 1e-6,
+) -> None:
+    world_size = comm.world_size
+    q_dim = q.shape[-1] * world_size
+    k_dim = k.shape[-1] * world_size
+    module = get_fused_parallel_qknorm_rope_module(
+        q.dtype,
+        world_size,
+        q_dim,
+        k_dim,
+        head_dim,
+        rotary_dim,
+        positions.dtype == torch.int64,
+    )
+    module.fused_parallel_qknorm_rope(
+        comm, q, k, q_weight, k_weight, cos_sin_cache, positions, eps
+    )
+
+
 def fused_parallel_qknorm(
     comm: Communicator,
     q: torch.Tensor,
