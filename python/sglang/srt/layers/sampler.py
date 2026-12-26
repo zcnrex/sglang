@@ -31,6 +31,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_exec,
     get_parallel,
+    get_schedule,
     get_server_args,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
@@ -523,6 +524,8 @@ class Sampler(nn.Module):
                         and not sampling_info.facts.need_min_p
                         and not sampling_info.facts.watermark
                         and not sampling_info.facts.grammar
+                        # Avoid stalling overlap scheduling with the fallback check sync.
+                        and get_schedule().disable_overlap_schedule
                     ),
                 )
                 if return_sampling_mask:
@@ -990,6 +993,7 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
         and sampling_seeds is not None
         and not need_min_p_sampling
         and not return_filtered_probs
+        and is_cuda()
         and probs.is_cuda
         and probs.dtype == torch.float32
         and probs.ndim == 2

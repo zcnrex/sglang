@@ -146,7 +146,8 @@ def _gumbel_f64_from_seed_pos_col(
     h = murmur3_mix(h, col)
     h ^= 16
     h = fmix32(h)
-    x = h.to(tl.float64) / 4294967295.0
+    divisor = tl.full((), 4294967295, tl.uint32).to(tl.float64)
+    x = h.to(tl.float64) / divisor
     log_x = tl.extra.cuda.libdevice.log(x)
     log_x = tl.maximum(log_x, -1.7976931348623157e308)
     log_x = tl.minimum(log_x, -(2.0**-32))
@@ -194,7 +195,8 @@ def _seeded_topp_cand_gumbel_kernel(
     seed = tl.load(seeds_ptr + row).to(tl.uint64)
     pos = tl.load(positions_ptr + row).to(tl.uint32)
     gumbel = _gumbel_f64_from_seed_pos_col(seed, pos, col.to(tl.uint32))
-    lp = tl.extra.cuda.libdevice.log(vals.to(tl.float64))
+    # Match top_k_top_p_min_p_sampling_from_probs_torch: compute log in FP32, then promote.
+    lp = tl.extra.cuda.libdevice.log(vals.to(tl.float32)).to(tl.float64)
     score = tl.where(alive, gumbel + lp, -float("inf"))
     best_rank = tl.argmax(score, axis=0)
     token_id = tl.load(top_idx_ptr + base + best_rank).to(tl.int32)
@@ -232,9 +234,9 @@ def _seeded_multinomial_f64_kernel(
         start = tile * BLOCK_SIZE
         col = start + offs
         mask = col < num_cols
-        p = tl.load(probs_ptr + base + col, mask=mask, other=0.0).to(tl.float64)
+        p = tl.load(probs_ptr + base + col, mask=mask, other=0.0).to(tl.float32)
         gumbel = _gumbel_f64_from_seed_pos_col(seed, pos, col.to(tl.uint32))
-        lp = tl.extra.cuda.libdevice.log(p)
+        lp = tl.extra.cuda.libdevice.log(p).to(tl.float64)
         score = tl.where(mask, gumbel + lp, -float("inf"))
         tile_idx = tl.argmax(score, axis=0)
         tile_score = tl.max(score, axis=0)
@@ -246,7 +248,7 @@ def _seeded_multinomial_f64_kernel(
     tl.store(partial_idx_ptr + out_off, best_col)
 
 
-def seeded_multinomial_f64(
+def _seeded_multinomial_f64(
     probs: torch.Tensor, seeds: torch.Tensor, positions: torch.Tensor
 ) -> torch.Tensor:
     """Fused CUDA FP64 Gumbel-max over filtered non-negative probabilities."""
@@ -305,23 +307,14 @@ def seeded_top_p_sampling_cuda(
         K_CAND=1024,
         num_warps=4,
     )
-    fb_rows = fallback.nonzero(as_tuple=True)[0]
-    if fb_rows.numel() > 0:
-        probs_fb = probs.index_select(0, fb_rows)
-        probs_sort, probs_idx = probs_fb.sort(dim=-1, descending=True)
-        fallback_filter_fn(
-            probs_sort,
-            top_ks.index_select(0, fb_rows),
-            top_ps.index_select(0, fb_rows),
-            min_ps.index_select(0, fb_rows),
-            False,
-        )
-        sampled_index = seeded_multinomial_f64(
-            probs_sort,
-            seeds.index_select(0, fb_rows),
-            positions.index_select(0, fb_rows),
-        )
-        out[fb_rows] = (
+    if fallback.any().item():
+        # Preserve the full batch geometry so torch.cumsum matches the exact
+        # rounding order of the uncompacted fallback path on boundary rows.
+        probs_sort, probs_idx = probs.sort(dim=-1, descending=True)
+        fallback_filter_fn(probs_sort, top_ks, top_ps, min_ps, False)
+        sampled_index = _seeded_multinomial_f64(probs_sort, seeds, positions)
+        fb_out = (
             torch.gather(probs_idx, dim=1, index=sampled_index).view(-1).to(torch.int32)
         )
+        out = torch.where(fallback.bool(), fb_out, out)
     return out
