@@ -1705,6 +1705,62 @@ def _run_trtllm_mxfp4_relu2(
     return StandardCombineInput(hidden_states=gathered)
 
 
+def _validate_gathered_situ_mxfp8(
+    dispatch_output: StandardDispatchOutput,
+    quant_info: FlashInferTrtllmGenMxfp4MoeQuantInfo,
+    runner_config: MoeRunnerConfig,
+) -> None:
+    """Validate the gathered front without reading device data or casting scales."""
+    from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+    x = dispatch_output.hidden_states
+    scales = dispatch_output.hidden_states_scale
+    routes = dispatch_output.topk_output
+    if (
+        runner_config.activation != "situ"
+        or quant_info.flashinfer_mxfp4_moe_precision != "default"
+        or not isinstance(routes, StandardTopKOutput)
+        or dispatch_output.hidden_states_pre_quant is not None
+    ):
+        raise ValueError("Gathered MXFP8 requires default SiTU with standard routing")
+    if (
+        not x.is_cuda
+        or x.device != quant_info.w13_weight.device
+        or x.dtype != torch.float8_e4m3fn
+        or x.ndim != 2
+        or x.numel() == 0
+        or not x.is_contiguous()
+        or x.shape[1] != quant_info.hidden_size
+        or x.shape[1] % _MXFP8_BLOCK_SIZE
+    ):
+        raise ValueError("Gathered MXFP8 requires contiguous full-width E4M3 rows")
+    if (
+        not isinstance(scales, torch.Tensor)
+        or scales.device != x.device
+        or scales.dtype != torch.float8_e4m3fn
+        or scales.shape != (x.shape[0], x.shape[1] // _MXFP8_BLOCK_SIZE)
+        or not scales.is_contiguous()
+    ):
+        raise ValueError("Gathered MXFP8 requires row-major group-32 UE8M0 scale bytes")
+    ids, weights = routes.topk_ids, routes.topk_weights
+    if (
+        not isinstance(ids, torch.Tensor)
+        or not isinstance(weights, torch.Tensor)
+        or ids.device != x.device
+        or weights.device != x.device
+        or ids.dtype != torch.int32
+        or weights.dtype != torch.float32
+        or ids.ndim != 2
+        or ids.shape[0] != x.shape[0]
+        or ids.shape[1] == 0
+        or (runner_config.top_k is not None and ids.shape[1] != runner_config.top_k)
+        or weights.shape != ids.shape
+        or not ids.is_contiguous()
+        or not weights.is_contiguous()
+    ):
+        raise ValueError("Gathered MXFP8 requires matching int32 IDs and FP32 weights")
+
+
 def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
     dispatch_output: StandardDispatchOutput,
     quant_info: FlashInferTrtllmGenMxfp4MoeQuantInfo,
@@ -1719,7 +1775,15 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
 
     origin_hidden_states_dim = x.shape[-1]
     prepared_packed_topk = None
-    if quant_info.flashinfer_mxfp4_moe_precision == "bf16":
+    if runner_config.activation == "situ" and (
+        dispatch_output.hidden_states_scale is not None
+        or x.dtype == torch.float8_e4m3fn
+    ):
+        # GatheredMxfp8Scale carries the same raw UE8M0 bytes as the local
+        # quantizer. The full logical routes are already in topk_output.
+        _validate_gathered_situ_mxfp8(dispatch_output, quant_info, runner_config)
+        x_quant, x_scale = x, dispatch_output.hidden_states_scale
+    elif quant_info.flashinfer_mxfp4_moe_precision == "bf16":
         assert x.dtype == torch.bfloat16
         x_quant = x
         x_scale = None

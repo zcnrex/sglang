@@ -94,6 +94,7 @@ from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import (
     TopK,
     TopKOutputFormat,
+    biased_grouped_topk_gpu,
     build_precomputed_topk_output,
     can_postprocess_precomputed_topk,
 )
@@ -126,9 +127,16 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
+)
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    is_in_tc_piecewise_cuda_graph,
+)
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
 )
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
@@ -157,6 +165,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_forward,
+    get_lora,
     get_model,
     get_parallel,
     get_platform,
@@ -516,6 +525,19 @@ def _add3(
 
 # One-shot log guard: proves the merged front is live (see _ep_front).
 _EP_FRONT_LOGGED = False
+_PREFILL_TP_FRONT_LOGGED = False
+
+
+@functools.cache
+def _k3_sm103_node() -> bool:
+    # The extra collective requires the same decision on all ranks. Only
+    # admit the single-node layout with the whole TP group visible to each
+    # process, never branch on a rank's own SM or its GPU index.
+    return (
+        get_platform().is_cuda
+        and torch.cuda.device_count() == 8
+        and all(torch.cuda.get_device_capability(i) == (10, 3) for i in range(8))
+    )
 
 
 def _o_proj_takes_output(o_proj: RowParallelLinear) -> bool:
@@ -606,6 +628,7 @@ class KimiK3MoE(nn.Module):
         hidden_size = config.hidden_size
         moe_intermediate_size = config.moe_intermediate_size
         moe_renormalize = config.moe_renormalize
+        self._is_k31 = is_kimi_k31(config)
         self.tp_size = get_parallel().tp_size
         self.routed_scaling_factor = config.routed_scaling_factor
         self.num_shared_experts = config.num_shared_experts
@@ -970,6 +993,7 @@ class KimiK3MoE(nn.Module):
         # Invalidate the cached properties.
         for prop in (
             "_eligible_for_fused_front",
+            "_prefill_tp_front_supported",
             "_front_fp32",
             "_front_shard",
             "_routing_contract_ok",
@@ -1439,9 +1463,6 @@ class KimiK3MoE(nn.Module):
         from sglang.srt.batch_overlap.two_batch_overlap import (
             MaybeTboDeepEPDispatcher,
         )
-        from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
-            is_in_tc_piecewise_cuda_graph,
-        )
 
         # The hooks must surround the complete dispatch, including its receive
         # wait. Fused EP bypasses these hooks. An eager/piecewise graph break
@@ -1868,12 +1889,172 @@ class KimiK3MoE(nn.Module):
             routed_input = routed_input.to(hidden_states.dtype).contiguous()
         return router_logits, routed_input
 
+    @cached_property
+    def _prefill_tp_front_supported(self) -> bool:
+        """Only the replicated K3.1 front and global-ID SiTU runner qualify."""
+        from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
+        from sglang.srt.layers.quantization.mxfp8_input import (
+            batch_invariant_or_deterministic,
+        )
+
+        parallel = get_parallel()
+        moe = get_exec().moe
+        if not (
+            self._is_k31
+            and not self.topk.is_draft
+            and parallel.nnodes == 1
+            and parallel.tp_size == 8
+            and parallel.pp_size == parallel.dp_size == parallel.moe_dp_size == 1
+            and parallel.attn_dp_size == parallel.attn_cp_size == 1
+            and parallel.moe_ep_size in (1, 2)
+            and not parallel.enable_layernorm_sp
+            and not get_exec().overlap.enable_two_batch_overlap
+            and not get_lora().enable_lora
+            and not batch_invariant_or_deterministic()
+            and _k3_sm103_node()
+            and parallel.tp_group.get_available_pynccl_comm() is not None
+            and self._front_fp32
+            and tuple(self._front_sizes) == (1536, 896, 3584)
+            and self._front_w.shape == (6016, 7168)
+            and not self._moe_front_needs_dense_bf16
+            and self._route_quant_fuse_eligible
+            and self.experts.quant_method.runs_trtllm_situ_routed()
+            and not self.experts.use_cuda_mxfp4_prefill_moe
+            and isinstance(self.experts.dispatcher, StandardDispatcher)
+            and self.experts.dispatcher.skip_local_expert_mapping
+            and not self.experts.dispatcher.fp4_allgather
+        ):
+            return False
+
+        cfg = self.topk.topk_config
+        return (
+            cfg.output_format is TopKOutputFormat.STANDARD
+            and cfg.scoring_func == "sigmoid"
+            and cfg.use_grouped_topk
+            and cfg.num_expert_group == cfg.topk_group == 1
+            and cfg.top_k == 16
+            and cfg.custom_routing_function is None
+            and cfg.correction_bias is not None
+            and cfg.correction_bias.shape == (896,)
+            and cfg.correction_bias.dtype == torch.float32
+            and not self.topk.enable_waterfill
+            and self.topk.waterfill_balancer is None
+            and not moe.enable_eplb
+            and moe.init_expert_location == "trivial"
+            and moe.ep_num_redundant_experts == 0
+            and moe.ep_dispatch_algorithm is None
+            and can_postprocess_precomputed_topk(cfg)
+        )
+
+    def _can_use_prefill_tp_front(self, hidden_states: torch.Tensor) -> bool:
+        return (
+            envs.SGLANG_OPT_K3_PREFILL_TP_FRONT.get()
+            and not torch.compiler.is_compiling()
+            and 8192 <= hidden_states.shape[0] <= 16384
+            and hidden_states.shape[1] == 7168
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_cuda
+            and not get_forward().sp_active
+            and not get_is_capture_mode()
+            and not is_in_tc_piecewise_cuda_graph()
+            and not is_in_prefill_graph_scope()
+            and not torch.cuda.is_current_stream_capturing()
+            and self._prefill_tp_front_supported
+        )
+
+    def _prefill_tp_front(
+        self, hidden_states: torch.Tensor, shared_output: Optional[torch.Tensor] = None
+    ):
+        """Shard replicated projections by row. Keep the TP-local gate full."""
+        from sglang.srt.layers.moe.token_dispatcher.standard import GatheredMxfp8Scale
+        from sglang.srt.layers.quantization.mxfp4 import (
+            _prepare_flashinfer_mxfp8_activations,
+        )
+
+        group = get_parallel().tp_group
+        m = hidden_states.shape[0]
+        width = _cdiv(m, group.world_size)
+        first = group.rank_in_group * width
+        local = hidden_states[first : first + width]
+        if local.shape[0] < width:
+            local = torch.nn.functional.pad(local, (0, 0, 0, width - local.shape[0]))
+        shared, experts, latent = self._front_sizes
+        gate_up = _k3_bf16_gemm(
+            hidden_states, self._front_w[:shared], out_dtype=torch.float32
+        )
+        if shared_output is not None:
+            # Start the shared down projection while the main stream routes
+            # its rows. Its reduction waits for the gather in _forward_fused.
+            self.alt_stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(self.alt_stream):
+                self._forward_shared(gate_up, shared_output)
+        logits, x = _k3_bf16_gemm(
+            local, self._front_w[shared:], out_dtype=torch.float32
+        ).split((experts, latent), dim=-1)
+
+        # At least 1024 rows per rank, outside both decode-only fused
+        # routing handoffs. Select logical IDs using the ordinary FP32 gate.
+        cfg = self.topk.topk_config
+        weights, ids = biased_grouped_topk_gpu(
+            local,
+            logits,
+            cfg.correction_bias,
+            cfg.top_k,
+            cfg.renormalize,
+            num_expert_group=cfg.num_expert_group,
+            topk_group=cfg.topk_group,
+            routed_scaling_factor=cfg.routed_scaling_factor,
+            apply_routed_scaling_factor_on_output=cfg.apply_routed_scaling_factor_on_output,
+        )
+        _, packed, q, scales = _prepare_flashinfer_mxfp8_activations(x, latent)
+        assert packed is None
+        q_bytes, scale_bytes, ids, weights = group.all_gatherv(
+            [
+                q.view(torch.uint8),
+                scales.view(torch.uint8),
+                ids.contiguous(),
+                weights.contiguous(),
+            ]
+        )
+        # Trim the transport tail first. Apply the original batch's global
+        # padding mask and capture hooks exactly once on the full routes.
+        bound, info = self.topk.routing_inputs()
+        topk = build_precomputed_topk_output(
+            weights[:m],
+            ids[:m],
+            cfg,
+            self.layer_idx,
+            num_token_non_padded=bound,
+            expert_location_dispatch_info=info,
+        )
+        return (
+            gate_up,
+            q_bytes[:m].view(q.dtype),
+            topk,
+            GatheredMxfp8Scale(scale_bytes[:m].view(scales.dtype)),
+        )
+
+    def _forward_prefill_routed(self, q, topk_output, scale, latent):
+        with zero_copy_context.set_moe_output(latent):
+            result = self.experts(q, topk_output, pre_quant_input=scale)
+        if result.data_ptr() != latent.data_ptr():
+            latent.copy_(result)
+        global _PREFILL_TP_FRONT_LOGGED
+        if not _PREFILL_TP_FRONT_LOGGED:
+            _PREFILL_TP_FRONT_LOGGED = True
+            logger.info(
+                "K3 TP8 prefill front active (layer %d, %d tokens)",
+                self.layer_idx,
+                q.shape[0],
+            )
+
     def _forward_fused(
         self,
         hidden_states: torch.Tensor,
         *,
         prefix_sum: Optional[torch.Tensor],
         scatters: bool = False,
+        prefill_tp_front: bool = False,
     ) -> torch.Tensor:
         """Fused-front pipeline: read hidden_states once through the merged
         [H, gate_up + E + latent] weight (or its TP-sharded form, see
@@ -1899,9 +2080,15 @@ class KimiK3MoE(nn.Module):
 
         num_tokens = hidden_states.shape[0]
         sharded = self._sharded_front_covers(num_tokens)
+        prepared = (
+            prefill_tp_front
+            and not sharded
+            and not scatters
+            and self._can_use_prefill_tp_front(hidden_states)
+        )
         if sharded:
             gate_up, front_block = self._sharded_front_gemm(hidden_states)
-        else:
+        elif not prepared:
             gate_up, router_logits, routed_input = self._fused_front(hidden_states)
         partials = self._front_partials
         if scatters:
@@ -1911,7 +2098,12 @@ class KimiK3MoE(nn.Module):
             buf = partials.flat(hidden_states)
             latent, shared_output = partials.split(buf, num_tokens)
         fused_norm = False
-        if self.alt_stream is not None and k3_ar_fusion.enabled():
+        overlap = self.alt_stream is not None and k3_ar_fusion.enabled()
+        if prepared:
+            gate_up, q, topk_output, scale = self._prefill_tp_front(
+                hidden_states, shared_output if overlap else None
+            )
+        if overlap:
             defer_finalize = (
                 not scatters
                 and self._defer_moe_finalize
@@ -1936,13 +2128,19 @@ class KimiK3MoE(nn.Module):
                         )
                     else:
                         k3_ar_fusion.all_reduce_low_sm(shared_output)
-            if defer_finalize:
+            if prepared:
+                # The finalize-fused push only covers M <= 292.
+                assert not defer_finalize
+                with torch.cuda.stream(self.alt_stream):
+                    k3_ar_fusion.all_reduce_low_sm(shared_output)
+                self._forward_prefill_routed(q, topk_output, scale, latent)
+            elif defer_finalize:
                 deferred = self._forward_routed_deferred(
                     hidden_states, router_logits, routed_input
                 )
             else:
                 self._forward_routed(hidden_states, router_logits, routed_input, latent)
-            if not sharded:
+            if not (sharded or prepared):
                 with torch.cuda.stream(self.alt_stream):
                     self._forward_shared(gate_up, shared_output)
                     # low-SM pull so the side-stream AR leaves the SMs to the
@@ -1993,7 +2191,10 @@ class KimiK3MoE(nn.Module):
                 )
         else:  # single collective over the flat [latent | shared] pair
             self._forward_shared(gate_up, shared_output)
-            self._forward_routed(hidden_states, router_logits, routed_input, latent)
+            if prepared:
+                self._forward_prefill_routed(q, topk_output, scale, latent)
+            else:
+                self._forward_routed(hidden_states, router_logits, routed_input, latent)
             if scatters:
                 latent = k3_sp_collective.sp_reduce_scatter(latent)
                 shared_output = k3_sp_collective.sp_reduce_scatter(shared_output)
@@ -2087,6 +2288,7 @@ class KimiK3MoE(nn.Module):
         cp_shard_rows: bool = False,
         valid_token_count: Optional[torch.Tensor] = None,
         sp_rows: bool = False,
+        prefill_tp_front: bool = False,
     ) -> torch.Tensor:
         """A latent MoE, which writes the next stream itself, takes the pending
         prefix_sum: folded into the 3-way JIT tail add when covered, plain adds
@@ -2108,7 +2310,11 @@ class KimiK3MoE(nn.Module):
         if hidden_states.shape[0] > 0 and self._eligible_for_fused_front:
             if _is_gfx95:  # its row-sharded tail may return this rank's rows
                 return self._hip.forward_fused(hidden_states, prefix_sum=prefix_sum)
-            out = self._forward_fused(hidden_states, prefix_sum=prefix_sum)
+            out = self._forward_fused(
+                hidden_states,
+                prefix_sum=prefix_sum,
+                prefill_tp_front=prefill_tp_front and not sp_rows,
+            )
         else:
             out = self._forward_unfused(
                 hidden_states,
@@ -3508,6 +3714,7 @@ class KimiK3DecoderLayer(nn.Module):
             )
 
         self._ffn_writes_stream = _latent_moe_writes_stream(config, layer_idx)
+        self._prefill_tp_front_enabled = envs.SGLANG_OPT_K3_PREFILL_TP_FRONT.get()
         self._dense_dwdp = (
             dense_dwdp
             if dense_dwdp is not None and dense_dwdp.needs_layer_hook(layer_idx)
@@ -3690,6 +3897,12 @@ class KimiK3DecoderLayer(nn.Module):
             hidden_states = self.mlp(
                 hidden_states,
                 prefix_sum=residual_batch.written_residual(forward_batch),
+                prefill_tp_front=(
+                    self._prefill_tp_front_enabled
+                    and forward_batch.forward_mode == ForwardMode.EXTEND
+                    and forward_batch.logical_forward_mode == ForwardMode.EXTEND
+                    and forward_batch.tbo_split_seq_index is None
+                ),
             )
         elif self.ffn_boundary.outputs_on_cp_shards(forward_batch):
             hidden_states = self.mlp(hidden_states, cp_shard_rows=True)

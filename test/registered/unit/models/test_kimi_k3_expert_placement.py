@@ -3,7 +3,7 @@ and the MoE top-k format."""
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -11,7 +11,8 @@ from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.topk import TopKOutputFormat
+from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
+from sglang.srt.layers.moe.topk import TopKConfig, TopKOutputFormat
 from sglang.srt.layers.moe.utils import (
     MoeA2ABackend,
     MoeRunnerBackend,
@@ -145,6 +146,125 @@ class TestKimiK3PrefillMoeAutotune(CustomTestCase):
                 get_exec().kernel.override(flashinfer_autotune_skip_ops=skip_ops),
             ):
                 self.assertEqual(Model.wants_prefill_autotune(model), expected)
+
+
+class TestKimiK3PrefillTpFront(CustomTestCase):
+    def test_static_tp8_front_eligibility(self):
+        group = Mock()
+        parallel = SimpleNamespace(
+            nnodes=1,
+            tp_size=8,
+            tp_group=group,
+            pp_size=1,
+            dp_size=1,
+            moe_dp_size=1,
+            moe_ep_size=2,
+            attn_dp_size=1,
+            attn_cp_size=1,
+            attn_dcp_size=8,
+            enable_layernorm_sp=False,
+        )
+        experts = _situ_moe_layer(use_mega_moe=False)
+        experts.use_cuda_mxfp4_prefill_moe = False
+        experts.dispatcher = Mock(
+            spec=StandardDispatcher, skip_local_expert_mapping=True, fp4_allgather=False
+        )
+        cfg = TopKConfig(
+            top_k=16,
+            output_format=TopKOutputFormat.STANDARD,
+            scoring_func="sigmoid",
+            use_grouped_topk=True,
+            num_expert_group=1,
+            topk_group=1,
+            correction_bias=torch.zeros(896, dtype=torch.float32),
+        )
+        model = SimpleNamespace(
+            _is_k31=True,
+            _front_fp32=True,
+            _front_sizes=(1536, 896, 3584),
+            _front_w=SimpleNamespace(shape=(6016, 7168)),
+            _moe_front_needs_dense_bf16=False,
+            _route_quant_fuse_eligible=True,
+            experts=experts,
+            topk=SimpleNamespace(
+                is_draft=False,
+                topk_config=cfg,
+                enable_waterfill=False,
+                waterfill_balancer=None,
+            ),
+        )
+        # Evaluate the cached property afresh for each simulated deployment.
+        eligible = kimi_k3.KimiK3MoE._prefill_tp_front_supported.func
+        with (
+            get_context().override_server_args(),
+            patch.object(kimi_k3, "get_parallel", return_value=parallel),
+            patch.object(kimi_k3, "_k3_sm103_node", return_value=True),
+            patch.object(
+                kimi_k3, "can_postprocess_precomputed_topk", return_value=True
+            ),
+        ):
+            for ep in (1, 2):
+                with self.subTest(ep=ep), patch.object(parallel, "moe_ep_size", ep):
+                    self.assertTrue(eligible(model))
+            for obj, name, value in (
+                (parallel, "attn_cp_size", 8),
+                (parallel, "moe_ep_size", 4),
+                (model.topk, "is_draft", True),
+                (experts.dispatcher, "skip_local_expert_mapping", False),
+                (experts, "use_cuda_mxfp4_prefill_moe", True),
+                (cfg, "correction_bias", cfg.correction_bias.bfloat16()),
+            ):
+                with self.subTest(name), patch.object(obj, name, value):
+                    self.assertFalse(eligible(model))
+            with get_exec().deterministic.override(enable_deterministic_inference=True):
+                self.assertFalse(eligible(model))
+            group.get_available_pynccl_comm.return_value = None
+            self.assertFalse(eligible(model))
+
+    def test_size_dtype_and_capture_guards(self):
+        model = SimpleNamespace(_prefill_tp_front_supported=True)
+        x = SimpleNamespace(shape=(8192, 7168), dtype=torch.bfloat16, is_cuda=True)
+        eligible = kimi_k3.KimiK3MoE._can_use_prefill_tp_front
+        with (
+            envs.SGLANG_OPT_K3_PREFILL_TP_FRONT.override(True),
+            patch.object(
+                kimi_k3, "get_forward", return_value=SimpleNamespace(sp_active=False)
+            ),
+            patch.object(kimi_k3, "get_is_capture_mode", return_value=False),
+            patch.object(kimi_k3, "is_in_tc_piecewise_cuda_graph", return_value=False),
+            patch.object(kimi_k3, "is_in_prefill_graph_scope", return_value=False),
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+        ):
+            for rows in (4096, 8191, 8192, 8193, 16383, 16384, 16385):
+                x.shape = (rows, 7168)
+                self.assertEqual(eligible(model, x), 8192 <= rows <= 16384)
+            x.shape = (16384, 7168)
+            with envs.SGLANG_OPT_K3_PREFILL_TP_FRONT.override(False):
+                self.assertFalse(eligible(model, x))
+            for flag in (
+                "get_is_capture_mode",
+                "is_in_tc_piecewise_cuda_graph",
+                "is_in_prefill_graph_scope",
+            ):
+                with patch.object(kimi_k3, flag, return_value=True):
+                    self.assertFalse(eligible(model, x))
+            with patch.object(
+                torch.cuda, "is_current_stream_capturing", return_value=True
+            ):
+                self.assertFalse(eligible(model, x))
+            with patch.object(
+                kimi_k3, "get_forward", return_value=SimpleNamespace(sp_active=True)
+            ):
+                self.assertFalse(eligible(model, x))
+            for key, value in (
+                ("dtype", torch.float16),
+                ("shape", (8192, 3584)),
+                ("is_cuda", False),
+            ):
+                with patch.object(x, key, value):
+                    self.assertFalse(eligible(model, x))
+            model._prefill_tp_front_supported = False
+            self.assertFalse(eligible(model, x))
 
 
 class _TrtllmRoutedExperts(torch.nn.Module):
