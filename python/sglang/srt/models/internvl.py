@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import logging
 from array import array
+from collections import OrderedDict
 from copy import copy
 from typing import Iterable, List, Optional, Tuple, Union
 
@@ -142,9 +143,26 @@ class InternVisionEmbeddings(nn.Module):
         self.position_embedding = nn.Parameter(
             torch.randn(1, self.num_positions, self.embed_dim)
         )
+        self._pos_embed_cache: OrderedDict[
+            tuple[int, int, torch.device, torch.dtype], torch.Tensor
+        ] = OrderedDict()
+        self._pos_embed_cache_max_size = 32
+
+    def clear_pos_embed_cache(self) -> None:
+        self._pos_embed_cache.clear()
 
     def _get_pos_embed(self, pos_embed, H, W):
         target_dtype = pos_embed.dtype
+        cache_key = (H, W, pos_embed.device, target_dtype)
+        use_cache = (
+            pos_embed.shape == (1, self.num_positions - 1, self.embed_dim)
+            and pos_embed.data_ptr()
+            == self.position_embedding.data_ptr()
+            + self.position_embedding.stride(1) * self.position_embedding.element_size()
+        )
+        if use_cache and cache_key in self._pos_embed_cache:
+            self._pos_embed_cache.move_to_end(cache_key)
+            return self._pos_embed_cache[cache_key]
         pos_embed = (
             pos_embed.float()
             .reshape(
@@ -161,6 +179,11 @@ class InternVisionEmbeddings(nn.Module):
             .permute(0, 2, 1)
             .to(target_dtype)
         )
+        if use_cache:
+            self._pos_embed_cache[cache_key] = pos_embed
+            self._pos_embed_cache.move_to_end(cache_key)
+            while len(self._pos_embed_cache) > self._pos_embed_cache_max_size:
+                self._pos_embed_cache.popitem(last=False)
         return pos_embed
 
     def forward(self, pixel_values: torch.FloatTensor) -> torch.Tensor:
@@ -809,6 +832,10 @@ class InternVLChatModel(nn.Module):
                                 self.config, name, loaded_weight
                             )
                         weight_loader(param, loaded_weight)
+        self.vision_model.embeddings.clear_pos_embed_cache()
+
+    def _refresh_after_direct_weight_update(self) -> None:
+        self.vision_model.embeddings.clear_pos_embed_cache()
 
 
 EntryClass = InternVLChatModel

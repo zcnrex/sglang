@@ -693,6 +693,9 @@ class Gemma3nTextModel(PreTrainedModel):
             ),
             prefix=add_prefix("altup_unembed_projections", prefix),
         )
+        self._altup_unembed_stacked_w: Optional[torch.Tensor] = None
+        self._altup_unembed_tp_size = get_parallel().tp_size
+        self._altup_unembed_is_quantized = quant_config is not None
 
         self.register_buffer(
             "per_layer_projection_scale",
@@ -704,6 +707,39 @@ class Gemma3nTextModel(PreTrainedModel):
         )
 
         self.post_init()
+
+    def prepare_altup_unembed_stacked_weights(self) -> None:
+        """Stack AltUp unembed weights for batched matmul on single-GPU unquantized loads."""
+        if (
+            self.config.altup_num_inputs <= 1
+            or self._altup_unembed_tp_size != 1
+            or self._altup_unembed_is_quantized
+            or any(
+                type(proj.quant_method).__name__ != "UnquantizedLinearMethod"
+                or proj.bias is not None
+                or proj.weight.device.type != "cuda"
+                for proj in self.altup_unembed_projections
+            )
+        ):
+            self._altup_unembed_stacked_w = None
+            return
+        stacked = torch.stack(
+            [
+                proj.weight.transpose(0, 1).contiguous()
+                for proj in self.altup_unembed_projections
+            ],
+            dim=0,
+        )
+        if (
+            self._altup_unembed_stacked_w is not None
+            and self._altup_unembed_stacked_w.shape == stacked.shape
+            and self._altup_unembed_stacked_w.dtype == stacked.dtype
+            and self._altup_unembed_stacked_w.device == stacked.device
+        ):
+            # Update in place so captured CUDA graphs keep reading the same buffer.
+            self._altup_unembed_stacked_w.copy_(stacked)
+        else:
+            self._altup_unembed_stacked_w = stacked
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.embed_tokens
@@ -804,24 +840,40 @@ class Gemma3nTextModel(PreTrainedModel):
             torch.mean(hidden_states[0] ** 2, dim=-1, keepdim=True) ** 0.5
         )
 
-        temp_hidden_states = [hidden_states[0]]
+        if self._altup_unembed_stacked_w is not None:
+            # Run all unembed branch projections in one BMM and restore
+            # per-branch magnitude scaling before averaging. Use scalar clamp
+            # min to avoid a blocking CPU-to-GPU epsilon copy in the fast path.
+            projected = torch.bmm(
+                hidden_states[1:], self._altup_unembed_stacked_w
+            ).type(hidden_states_0.dtype)
+            new_magnitude = torch.mean(projected**2, dim=-1, keepdim=True) ** 0.5
+            scale = target_magnitude.unsqueeze(0) / new_magnitude.clamp_min(
+                float(torch.finfo(hidden_states_0.dtype).min)
+            )
+            scaled = projected * scale
+            hidden_states = torch.mean(
+                torch.cat([hidden_states[0:1], scaled], dim=0), dim=0
+            )
+        else:
+            temp_hidden_states = [hidden_states[0]]
 
-        for i in range(1, self.config.altup_num_inputs):
-            # altup_unembed_projections adapted from jax.numpy.einsum("btp,pd->btd", ...)
-            altup_unemb_proj, _ = self.altup_unembed_projections[i - 1](
-                hidden_states[i]
-            )
-            current_hidden_state = altup_unemb_proj.type(hidden_states_0.dtype)
-            new_magnitude = (
-                torch.mean(current_hidden_state**2, dim=-1, keepdim=True) ** 0.5
-            )
-            current_hidden_state = current_hidden_state * (
-                target_magnitude / torch.maximum(new_magnitude, epsilon_tensor)
-            )
-            temp_hidden_states.append(current_hidden_state)
+            for i in range(1, self.config.altup_num_inputs):
+                # altup_unembed_projections adapted from jax.numpy.einsum("btp,pd->btd", ...)
+                altup_unemb_proj, _ = self.altup_unembed_projections[i - 1](
+                    hidden_states[i]
+                )
+                current_hidden_state = altup_unemb_proj.type(hidden_states_0.dtype)
+                new_magnitude = (
+                    torch.mean(current_hidden_state**2, dim=-1, keepdim=True) ** 0.5
+                )
+                current_hidden_state = current_hidden_state * (
+                    target_magnitude / torch.maximum(new_magnitude, epsilon_tensor)
+                )
+                temp_hidden_states.append(current_hidden_state)
 
-        hidden_states = torch.stack(temp_hidden_states)
-        hidden_states = torch.mean(hidden_states, dim=0)
+            hidden_states = torch.stack(temp_hidden_states)
+            hidden_states = torch.mean(hidden_states, dim=0)
         hidden_states = self.norm(hidden_states)
 
         return hidden_states
@@ -980,7 +1032,11 @@ class Gemma3nForCausalLM(PreTrainedModel):
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
             loaded_params.add(name)
+        self.model.prepare_altup_unembed_stacked_weights()
         return loaded_params
+
+    def _refresh_after_direct_weight_update(self) -> None:
+        self.model.prepare_altup_unembed_stacked_weights()
 
 
 EntryClass = Gemma3nForCausalLM
