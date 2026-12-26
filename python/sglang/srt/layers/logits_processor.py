@@ -2346,31 +2346,31 @@ class LogitsProcessor(nn.Module):
             if chunk_size <= 0:
                 chunk_size = total
             # Only beat NVLink all-gather when chunk is large enough to amortize
-            # the two small NCCL all-reduces (B300 TP=2 crossover ~256..512 rows).
+            # the two small NCCL all-reduces (B300 TP=2 crossover ~512..1024 rows).
+            # Check hidden_states.is_cuda first and match exact pure-TP LM-head
+            # eligibility (exclude --enable-dp-lm-head and --lm-head-vp-size).
             _tp_sharded_anchors_ok = (
-                not self.do_tensor_parallel_all_gather_dp_attn
-                and get_parallel().tp_size > 1
+                hidden_states.is_cuda
                 and token_ids
                 and not top
                 and processor.enable_fast_input_logprobs
+                and self.do_tensor_parallel_all_gather
+                and not self.use_attn_tp_group
+                and not self.do_tensor_parallel_all_gather_dp_attn
+                and not self.use_tp_lm_head_all_to_all
+                and self._lm_head_vp_group is None
                 and self.final_logit_softcapping is None
                 and isinstance(lm_head, VocabParallelEmbedding)
                 and lm_head.shard_indices.num_added_elements_padded == 0
-                and hidden_states.is_cuda
             )
             # LoRA prepares separate routing metadata for each LM head pass.
             use_lora_pass = total > chunk_size and hasattr(lm_head, "set_lm_head_pass")
             for pass_idx, start in enumerate(range(0, total, chunk_size)):
                 chunk = pooled_indices[start : start + chunk_size]
+                # Keep eligibility rank-independent; zero-width padded shards
+                # emit neutral contributions inside tp_sharded_anchor_logprobs.
                 use_tp_sharded_anchors = (
-                    _tp_sharded_anchors_ok
-                    and not use_lora_pass
-                    and len(chunk) >= 512
-                    and self._shard_valid_width(
-                        lm_head.shard_indices.org_vocab_start_index,
-                        lm_head.shard_indices.num_org_elements,
-                    )
-                    > 0
+                    _tp_sharded_anchors_ok and not use_lora_pass and len(chunk) >= 1024
                 )
                 if use_lora_pass:
                     lm_head.set_lm_head_pass(pass_idx)
@@ -2498,14 +2498,26 @@ def tp_sharded_anchor_logprobs(
     if total_vals == 0:
         return [None for _ in req_token_ids]
 
-    shard = local_logits[:, :shard_valid]
-    local_max, local_log_sum = compute_row_log_normalizer(shard)
-    global_max = local_max.clone()
-    torch.distributed.all_reduce(
-        global_max, op=torch.distributed.ReduceOp.MAX, group=group
-    )
-    local_sumexp = torch.exp(local_log_sum + (local_max - global_max))
-    local_sumexp = torch.where(global_max.isinf(), 0.0, local_sumexp)
+    if shard_valid > 0:
+        shard = local_logits[:, :shard_valid]
+        local_max, local_log_sum = compute_row_log_normalizer(shard)
+        global_max = local_max.clone()
+        torch.distributed.all_reduce(
+            global_max, op=torch.distributed.ReduceOp.MAX, group=group
+        )
+        local_sumexp = torch.exp(local_log_sum + (local_max - global_max))
+        local_sumexp = torch.where(global_max.isinf(), 0.0, local_sumexp)
+    else:
+        # Empty padded shard contributes identity elements to MAX and SUM so
+        # every TP rank enters the exact same collectives.
+        shard = local_logits[:, :0]
+        global_max = torch.full(
+            (num_rows,), -torch.inf, dtype=torch.float32, device=device
+        )
+        torch.distributed.all_reduce(
+            global_max, op=torch.distributed.ReduceOp.MAX, group=group
+        )
+        local_sumexp = torch.zeros(num_rows, dtype=torch.float32, device=device)
 
     shard_end = shard_start + shard_valid
 
@@ -2513,23 +2525,24 @@ def tp_sharded_anchor_logprobs(
     buf[:num_rows].copy_(local_sumexp)
     owned_dst_pos: List[Tuple[int, int, int, int, int, int]] = []
     owned_cols: List[int] = []
-    for req_idx, r0, r1, v0, v1 in spans:
-        ids = req_token_ids[req_idx]
-        assert ids is not None
-        local_cols = [
-            tid - shard_start for tid in ids if shard_start <= tid < shard_end
-        ]
-        if local_cols:
-            owned_pos = [
-                pos for pos, tid in enumerate(ids) if shard_start <= tid < shard_end
+    if shard_valid > 0:
+        for req_idx, r0, r1, v0, v1 in spans:
+            ids = req_token_ids[req_idx]
+            assert ids is not None
+            local_cols = [
+                tid - shard_start for tid in ids if shard_start <= tid < shard_end
             ]
-            owned_dst_pos.append((r0, r1, v0, v1, len(ids), len(owned_pos)))
-            owned_cols.extend(owned_pos)
-            owned_cols.extend(local_cols)
+            if local_cols:
+                owned_pos = [
+                    pos for pos, tid in enumerate(ids) if shard_start <= tid < shard_end
+                ]
+                owned_dst_pos.append((r0, r1, v0, v1, len(ids), len(owned_pos)))
+                owned_cols.extend(owned_pos)
+                owned_cols.extend(local_cols)
 
     if owned_dst_pos:
-        # Single H2D index upload per chunk; zero per-row Python loop.
-        flat_idx = torch.tensor(owned_cols, dtype=torch.int64, device=device)
+        # Single async H2D index upload per chunk; zero per-row Python loop.
+        flat_idx = async_h2d_tensor(torch.tensor(owned_cols, dtype=torch.int64), device)
         off = 0
         for r0, r1, v0, v1, n_ids, n_own in owned_dst_pos:
             pos_t = flat_idx[off : off + n_own]

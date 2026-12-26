@@ -98,18 +98,13 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         maybe_detect_nan(logits_output.next_token_logits, "sampler: model logits")
         if observer is not None and not observer.is_active(sampling_info):
             observer = None
-        observer_state = _adjust_before_watermark(
-            logits_output.next_token_logits, sampling_info, observer=observer
-        )
-
         watermark = (
             self.watermark.bind_sample(forward_batch)
             if self.watermark is not None
             else None
         )
-        sampler_info = sampling_info
-        logprob_logits = None
-        next_token_ids = None
+        # Check before _adjust_before_watermark so full-vocab grammar mask
+        # allocation/H2D/apply are skipped when every row admits one token.
         if (
             watermark is None
             and observer is None
@@ -119,22 +114,35 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
             and not sampling_info.facts.sanitize
             and sampling_info.sampling_mask_batch_indices is None
             and sampling_info.grammars
-        ):
-            unique_ids = _try_unique_grammar_tokens(
-                sampling_info, logits_output.next_token_logits
+            and not (
+                sampling_info.penalties is not None
+                and sampling_info.penalties.has_min_new_tokens
             )
-            if unique_ids is not None:
-                # Read score of forced token so non-finite rows remain detectable
-                # while skipping full-vocab bitmask alloc/H2D/apply and softmax.
-                forced_scores = logits_output.next_token_logits.gather(
-                    1, unique_ids.long().unsqueeze(1)
+        ):
+            from sglang.srt.layers.sampler import Sampler
+
+            if type(self.sampler) is Sampler:
+                unique_ids = _try_unique_grammar_tokens(
+                    sampling_info, logits_output.next_token_logits
                 )
-                maybe_detect_inf(forced_scores, "sampler: unique grammar token")
-                self.sampler._sync_token_ids_across_tp(unique_ids, sampling_info)
-                next_token_ids = unique_ids
-                if sampling_info.penalties is not None:
-                    sampling_info.penalties.commit(next_token_ids)
-                return next_token_ids
+                if unique_ids is not None:
+                    # Read score of forced token so non-finite rows remain detectable
+                    # while skipping full-vocab bitmask alloc/H2D/apply and softmax.
+                    forced_scores = logits_output.next_token_logits.gather(
+                        1, unique_ids.long().unsqueeze(1)
+                    )
+                    maybe_detect_inf(forced_scores, "sampler: unique grammar token")
+                    self.sampler._sync_token_ids_across_tp(unique_ids, sampling_info)
+                    if sampling_info.penalties is not None:
+                        sampling_info.penalties.commit(unique_ids)
+                    return unique_ids
+
+        observer_state = _adjust_before_watermark(
+            logits_output.next_token_logits, sampling_info, observer=observer
+        )
+        sampler_info = sampling_info
+        logprob_logits = None
+        next_token_ids = None
         if watermark is not None:
             next_token_ids = watermark.sample_if_fused(
                 logits_output.next_token_logits,
