@@ -257,6 +257,10 @@ class InternS1ForConditionalGeneration(nn.Module):
                         param, "weight_loader", default_weight_loader
                     )
                     weight_loader(param, loaded_weight)
+        self.vision_model.embeddings.clear_pos_embed_cache()
+
+    def _refresh_after_direct_weight_update(self) -> None:
+        self.vision_model.embeddings.clear_pos_embed_cache()
 
 
 EntryClass = InternS1ForConditionalGeneration

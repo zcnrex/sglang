@@ -717,18 +717,29 @@ class Gemma3nTextModel(PreTrainedModel):
             or any(
                 type(proj.quant_method).__name__ != "UnquantizedLinearMethod"
                 or proj.bias is not None
+                or proj.weight.device.type != "cuda"
                 for proj in self.altup_unembed_projections
             )
         ):
             self._altup_unembed_stacked_w = None
             return
-        self._altup_unembed_stacked_w = torch.stack(
+        stacked = torch.stack(
             [
                 proj.weight.transpose(0, 1).contiguous()
                 for proj in self.altup_unembed_projections
             ],
             dim=0,
         )
+        if (
+            self._altup_unembed_stacked_w is not None
+            and self._altup_unembed_stacked_w.shape == stacked.shape
+            and self._altup_unembed_stacked_w.dtype == stacked.dtype
+            and self._altup_unembed_stacked_w.device == stacked.device
+        ):
+            # Update in place so captured CUDA graphs keep reading the same buffer.
+            self._altup_unembed_stacked_w.copy_(stacked)
+        else:
+            self._altup_unembed_stacked_w = stacked
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.embed_tokens
@@ -831,15 +842,15 @@ class Gemma3nTextModel(PreTrainedModel):
 
         if self._altup_unembed_stacked_w is not None:
             # Run all unembed branch projections in one BMM and restore
-            # per-branch magnitude scaling before averaging.
-            eps = epsilon_tensor.to(
-                device=hidden_states_0.device, dtype=hidden_states_0.dtype
-            )
+            # per-branch magnitude scaling before averaging. Use scalar clamp
+            # min to avoid a blocking CPU-to-GPU epsilon copy in the fast path.
             projected = torch.bmm(
                 hidden_states[1:], self._altup_unembed_stacked_w
             ).type(hidden_states_0.dtype)
             new_magnitude = torch.mean(projected**2, dim=-1, keepdim=True) ** 0.5
-            scale = target_magnitude.unsqueeze(0) / torch.maximum(new_magnitude, eps)
+            scale = target_magnitude.unsqueeze(0) / new_magnitude.clamp_min(
+                float(torch.finfo(hidden_states_0.dtype).min)
+            )
             scaled = projected * scale
             hidden_states = torch.mean(
                 torch.cat([hidden_states[0:1], scaled], dim=0), dim=0
@@ -1023,6 +1034,9 @@ class Gemma3nForCausalLM(PreTrainedModel):
             loaded_params.add(name)
         self.model.prepare_altup_unembed_stacked_weights()
         return loaded_params
+
+    def _refresh_after_direct_weight_update(self) -> None:
+        self.model.prepare_altup_unembed_stacked_weights()
 
 
 EntryClass = Gemma3nForCausalLM

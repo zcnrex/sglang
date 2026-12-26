@@ -439,6 +439,9 @@ class Gemma3nForConditionalGeneration(PreTrainedModel):
         self.language_model.prepare_altup_unembed_stacked_weights()
         return loaded_params
 
+    def _refresh_after_direct_weight_update(self) -> None:
+        self.language_model.prepare_altup_unembed_stacked_weights()
+
     lora_pattern = re.compile(
         r"^language_model\.layers\.(\d+)\.(?:self_attn|mlp)\.(?:qkv_proj|o_proj|down_proj|gate_up_proj)"
     )

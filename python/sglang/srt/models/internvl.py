@@ -834,5 +834,8 @@ class InternVLChatModel(nn.Module):
                         weight_loader(param, loaded_weight)
         self.vision_model.embeddings.clear_pos_embed_cache()
 
+    def _refresh_after_direct_weight_update(self) -> None:
+        self.vision_model.embeddings.clear_pos_embed_cache()
+
 
 EntryClass = InternVLChatModel
