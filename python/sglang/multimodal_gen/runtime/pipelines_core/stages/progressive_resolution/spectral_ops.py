@@ -38,7 +38,7 @@ if _HAS_TRITON:
         angle_step: float,
         BLOCK: tl.constexpr,
     ):
-        row = tl.program_id(0)
+        row = tl.program_id(0).to(tl.int64)
         tile = tl.program_id(1)
         k = tile * BLOCK + tl.arange(0, BLOCK)
         mask = k < K
@@ -72,7 +72,7 @@ if _HAS_TRITON:
         N: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        row = tl.program_id(0)
+        row = tl.program_id(0).to(tl.int64)
         tile = tl.program_id(1)
         j = tile * BLOCK + tl.arange(0, BLOCK)
         mask = j < N
@@ -150,6 +150,7 @@ def idct_1d(X: torch.Tensor, norm: str = "ortho") -> torch.Tensor:
     X_v = X.reshape(-1, N)
     rows = X_v.shape[0]
     if _HAS_TRITON and X_v.is_cuda and X_v.dtype == torch.float32:
+        X_v = X_v.contiguous()
         K = N // 2 + 1
         if norm == "ortho":
             scale_0 = math.sqrt(N)
