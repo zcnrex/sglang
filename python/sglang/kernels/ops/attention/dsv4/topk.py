@@ -162,6 +162,7 @@ def amax_bf16_128b(
     scores: torch.Tensor,
     seq_lens: torch.Tensor,
     block_tokens: int,
+    row_has_nan: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Coalesced 128-bit per-block BF16 max reduction (`block_tokens` in {8, 16})."""
     assert block_tokens in (8, 16), block_tokens
@@ -179,6 +180,7 @@ def amax_bf16_128b(
         lens_1d,
         amax_out,
         block_tokens,
+        row_has_nan,
     )
     return amax_out
 
@@ -192,10 +194,12 @@ def topk_transform_bf16_block_filtered_16(
 ) -> None:
     """Exact 2-stage BF16 top-k + page-table transform using 128-bit coalesced
     ``amax16`` followed by block-filtered gather (supports ``L <= 262144``, ``k <= 1024``)."""
-    if scores.shape[0] == 0:
+    rows = scores.shape[0]
+    if rows == 0:
         return
     lens_1d = seq_lens.reshape(-1).to(torch.int32).contiguous()
-    amax16 = amax_bf16_128b(scores, lens_1d, 16)
+    row_has_nan = torch.zeros((rows,), dtype=torch.int32, device=scores.device)
+    amax16 = amax_bf16_128b(scores, lens_1d, 16, row_has_nan=row_has_nan)
     _jit_topk_bf16_block_filtered_module().transform_filtered_16(
         scores,
         amax16,
@@ -203,6 +207,7 @@ def topk_transform_bf16_block_filtered_16(
         page_table,
         out_page_indices,
         page_size,
+        row_has_nan,
     )
 
 
@@ -225,7 +230,8 @@ def topk_and_publish_bf16_from_amax8(
     out_valid_lens = torch.empty((rows,), dtype=torch.int32, device=device)
     if rows == 0:
         return out_blocks, out_phys_blocks, out_valid_lens
-    amax8 = amax_bf16_128b(scores, lens_1d, 8)
+    row_has_nan = torch.zeros((rows,), dtype=torch.int32, device=device)
+    amax8 = amax_bf16_128b(scores, lens_1d, 8, row_has_nan=row_has_nan)
     _jit_topk_bf16_block_filtered_module().topk_and_publish_from_amax8(
         scores,
         amax8,
@@ -236,6 +242,7 @@ def topk_and_publish_bf16_from_amax8(
         out_phys_blocks,
         out_valid_lens,
         page_size,
+        row_has_nan,
     )
     return out_blocks, out_phys_blocks, out_valid_lens
 
@@ -366,6 +373,13 @@ def topk_transform_ragged_v2(
             row_starts,
         )
         return
+    if scores.dtype == torch.bfloat16 and (
+        scores.data_ptr() % 8 != 0
+        or (scores.shape[0] > 1 and (scores.stride(0) * 2) % 8 != 0)
+    ):
+        # TopKRadixBase::load_scores issues 8-byte AlignedVector<bf16_t, 4> loads;
+        # .clone() is required because PyTorch treats 1-row misaligned slices as contiguous().
+        scores = scores.clone(memory_format=torch.contiguous_format)
     module = _jit_topk_v2_module(deterministic, scores.dtype == torch.bfloat16)
     module.topk_transform_ragged(scores, seq_lens, row_starts, out_offsets, out_indices)
 
@@ -537,6 +551,13 @@ def topk_transform_paged_v2(
             metadata,
         )
         return
+    if scores.dtype == torch.bfloat16 and (
+        scores.data_ptr() % 8 != 0
+        or (scores.shape[0] > 1 and (scores.stride(0) * 2) % 8 != 0)
+    ):
+        # TopKRadixBase::load_scores issues 8-byte AlignedVector<bf16_t, 4> loads;
+        # .clone() is required because PyTorch treats 1-row misaligned slices as contiguous().
+        scores = scores.clone(memory_format=torch.contiguous_format)
     module = _jit_topk_v2_module(
         deterministic,
         bf16_scores=(scores.dtype == torch.bfloat16),

@@ -293,6 +293,7 @@ struct AmaxParams {
   bf16_t const* __restrict__ scores;
   int32_t const* __restrict__ seq_lens;
   bf16_t* __restrict__ amax_out;
+  int32_t* __restrict__ row_has_nan;
   int64_t score_stride;
   int64_t amax_stride;
   uint32_t max_blocks;
@@ -326,6 +327,7 @@ __global__ __launch_bounds__(256, 4) void amax_bf16_128b_kernel(__grid_constant_
   uint32_t const num_full = seq_len >> 3u;
   uint32_t const nblocks = (seq_len + kBlockTokens - 1u) / kBlockTokens;
 
+  bool row_nan = false;
 #pragma unroll
   for (uint32_t u = 0u; u < kUnroll; ++u) {
     uint32_t const v = vec_base + u * kThreads + tx;
@@ -333,6 +335,12 @@ __global__ __launch_bounds__(256, 4) void amax_bf16_128b_kernel(__grid_constant_
     if (v < num_full) {
       vec_t vec;
       vec.load(scores_row, v);
+#pragma unroll
+      for (uint32_t j = 0u; j < kVecSize / 2u; ++j) {
+        uint16_t const b0 = bitcast<uint16_t>(vec[j].x);
+        uint16_t const b1 = bitcast<uint16_t>(vec[j].y);
+        row_nan = row_nan || ((b0 & 0x7FFFu) > 0x7F80u) || ((b1 & 0x7FFFu) > 0x7F80u);
+      }
       mx = reduce_vec_max(vec);
     } else if (v < num_vecs) {
       uint16_t const* const ptr = reinterpret_cast<uint16_t const*>(scores_row) + v * kVecSize;
@@ -340,8 +348,11 @@ __global__ __launch_bounds__(256, 4) void amax_bf16_128b_kernel(__grid_constant_
       vec_t vec;
 #pragma unroll
       for (uint32_t j = 0u; j < kVecSize / 2u; ++j) {
-        vec[j].x = bitcast<bf16_t>((2u * j + 0u < n) ? ptr[2u * j + 0u] : kNegInfBits);
-        vec[j].y = bitcast<bf16_t>((2u * j + 1u < n) ? ptr[2u * j + 1u] : kNegInfBits);
+        uint16_t const b0 = (2u * j + 0u < n) ? ptr[2u * j + 0u] : kNegInfBits;
+        uint16_t const b1 = (2u * j + 1u < n) ? ptr[2u * j + 1u] : kNegInfBits;
+        row_nan = row_nan || ((b0 & 0x7FFFu) > 0x7F80u) || ((b1 & 0x7FFFu) > 0x7F80u);
+        vec[j].x = bitcast<bf16_t>(b0);
+        vec[j].y = bitcast<bf16_t>(b1);
       }
       mx = reduce_vec_max(vec);
     }
@@ -367,6 +378,10 @@ __global__ __launch_bounds__(256, 4) void amax_bf16_128b_kernel(__grid_constant_
     }
   }
 
+  if (row_nan && params.row_has_nan != nullptr) {
+    params.row_has_nan[bx] = 1;
+  }
+
   device::PDLTriggerSecondary<kUsePDL>();
 }
 
@@ -379,6 +394,7 @@ struct BlockFilteredParams {
   bf16_t const* __restrict__ scores;
   bf16_t const* __restrict__ amax;
   int32_t const* __restrict__ seq_lens;
+  int32_t const* __restrict__ row_has_nan;
   int32_t const* __restrict__ page_table;
   int32_t* __restrict__ page_indices;
   int64_t score_stride;
@@ -423,6 +439,13 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_bf16_block_filter
   device::PDLWaitPrimary<kUsePDL>();
 
   uint32_t const seq_len = static_cast<uint32_t>(params.seq_lens[bx]);
+  if (params.row_has_nan != nullptr && params.row_has_nan[bx] != 0) {
+    int32_t const fill = (seq_len > 0u) ? transform(0u) : -1;
+    for (uint32_t t = tx; t < topk; t += kBlockSize) {
+      out[t] = fill;
+    }
+    return device::PDLTriggerSecondary<kUsePDL>();
+  }
 
   if (seq_len <= topk) {
     for (uint32_t t = tx; t < topk; t += kBlockSize) {
@@ -508,6 +531,7 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_bf16_block_filter
   uint32_t num_my_tok = 0u;
   uint32_t const pair_idx = tx >> 1u;
   uint32_t const half = tx & 1u;
+  bool has_nan = false;
 #pragma unroll
   for (uint32_t i = 0u; i < kMaxVecs; ++i) {
     uint32_t const slot = pair_idx + i * (kBlockSize / 2u);
@@ -518,13 +542,24 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_bf16_block_filter
     tok_bases[i] = tok_base;
     if (tok_base + 8u <= seq_len) {
       tok_vecs[i].load(scores_row, vec_idx);
+#pragma unroll
+      for (uint32_t j = 0u; j < kVecSize / 2u; ++j) {
+        uint16_t const b0 = bitcast<uint16_t>(tok_vecs[i][j].x);
+        uint16_t const b1 = bitcast<uint16_t>(tok_vecs[i][j].y);
+        has_nan = has_nan || ((b0 & 0x7FFFu) > 0x7F80u) || ((b1 & 0x7FFFu) > 0x7F80u);
+      }
     } else if (tok_base < seq_len) {
       uint16_t const* const ptr = reinterpret_cast<uint16_t const*>(scores_row) + tok_base;
       uint32_t const n = seq_len - tok_base;
 #pragma unroll
       for (uint32_t j = 0u; j < kVecSize / 2u; ++j) {
-        tok_vecs[i][j].x = bitcast<bf16_t>((2u * j + 0u < n) ? ptr[2u * j + 0u] : static_cast<uint16_t>(kPadElem));
-        tok_vecs[i][j].y = bitcast<bf16_t>((2u * j + 1u < n) ? ptr[2u * j + 1u] : static_cast<uint16_t>(kPadElem));
+        bool const v0 = (2u * j + 0u) < n;
+        bool const v1 = (2u * j + 1u) < n;
+        uint16_t const b0 = v0 ? ptr[2u * j + 0u] : static_cast<uint16_t>(kPadElem);
+        uint16_t const b1 = v1 ? ptr[2u * j + 1u] : static_cast<uint16_t>(kPadElem);
+        has_nan = has_nan || (v0 && (b0 & 0x7FFFu) > 0x7F80u) || (v1 && (b1 & 0x7FFFu) > 0x7F80u);
+        tok_vecs[i][j].x = bitcast<bf16_t>(b0);
+        tok_vecs[i][j].y = bitcast<bf16_t>(b1);
       }
     } else {
       bf16_t const pad = bitcast<bf16_t>(static_cast<uint16_t>(kPadElem));
@@ -539,17 +574,6 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_bf16_block_filter
 
   __syncthreads();
 
-  bool has_nan = false;
-#pragma unroll
-  for (uint32_t i = 0u; i < kMaxVecs; ++i) {
-    if (i >= num_my_tok) break;
-#pragma unroll
-    for (uint32_t j = 0u; j < kVecSize / 2u; ++j) {
-      uint16_t const b0 = bitcast<uint16_t>(tok_vecs[i][j].x);
-      uint16_t const b1 = bitcast<uint16_t>(tok_vecs[i][j].y);
-      has_nan = has_nan || ((b0 & 0x7FFFu) > 0x7F80u) || ((b1 & 0x7FFFu) > 0x7F80u);
-    }
-  }
   if (__syncthreads_or(has_nan)) {
     int32_t const fill = (seq_len > 0u) ? transform(0u) : -1;
     for (uint32_t t = tx; t < topk; t += kBlockSize) {
@@ -609,6 +633,7 @@ struct FusedL20FromAmax8Params {
   bf16_t const* __restrict__ scores;
   bf16_t const* __restrict__ amax8;
   int32_t const* __restrict__ seq_lens;
+  int32_t const* __restrict__ row_has_nan;
   int32_t const* __restrict__ page_table;
   int32_t* __restrict__ page_indices;
   int32_t* __restrict__ out_blocks;
@@ -688,8 +713,10 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_and_publish_from_
   }
 
   if (seq_len <= topk && nblocks <= topk_b) {
+    bool const row_nan = params.row_has_nan != nullptr && params.row_has_nan[bx] != 0;
+    int32_t const fill = (seq_len > 0u) ? transform_tok(0u) : -1;
     for (uint32_t t = tx; t < topk; t += kBlockSize) {
-      out_tok[t] = (t < seq_len) ? transform_tok(t) : -1;
+      out_tok[t] = row_nan ? fill : ((t < seq_len) ? transform_tok(t) : -1);
     }
     for (uint32_t t = tx; t < topk_b; t += kBlockSize) {
       if (t < nblocks) {
@@ -801,11 +828,12 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_and_publish_from_
       }
     }
   } else {
-    // Reserve one slot for the newest block unconditionally so ties at +inf
-    // cannot evict it: mask it to -inf for selecting the other (topk_b - 1).
+    // Exclude the reserved newest block from radix selection using kPadElem
+    // (0xFFFF, which falls outside hist_msb[0..255] and compares false against
+    // every pivot including -inf), then insert it unconditionally.
     uint32_t const last_blk = nblocks - 1u;
     if (owns_last) {
-      bf16_t const neg_inf = bitcast<bf16_t>(kNegInfBits);
+      bf16_t const pad_elem = bitcast<bf16_t>(static_cast<uint16_t>(kPadElem));
       uint32_t const target_j = last_off >> 1u;
       bool const is_lo = (last_off & 1u) == 0u;
 #pragma unroll
@@ -816,9 +844,9 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_and_publish_from_
           for (uint32_t j = 0u; j < kVecSize / 2u; ++j) {
             if (j == target_j) {
               if (is_lo) {
-                amax_vecs[i][j].x = neg_inf;
+                amax_vecs[i][j].x = pad_elem;
               } else {
-                amax_vecs[i][j].y = neg_inf;
+                amax_vecs[i][j].y = pad_elem;
               }
             }
           }
@@ -826,9 +854,7 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_and_publish_from_
       }
       if (msb_built) {
         uint32_t const old_b = last_blk_old_bits >> 8u;
-        uint32_t const new_b = static_cast<uint32_t>(kNegInfBits) >> 8u;  // 0xFF
         atomicAdd(smem.histogram[0] + old_b + (old_b >> 7u) * kNegShift, static_cast<uint32_t>(-1));
-        atomicAdd(smem.histogram[0] + new_b + kNegShift, 1u);
       }
     }
     zero_hist_row<kBlockSize>(smem.histogram[1], tx);
@@ -908,6 +934,14 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_and_publish_from_
   }
 
   // Stage A2: Token top-k Phase 2 (gather only `num_sel_blocks * 8` tokens from scores into registers).
+  if (params.row_has_nan != nullptr && params.row_has_nan[bx] != 0) {
+    int32_t const fill = (seq_len > 0u) ? transform_tok(0u) : -1;
+    device::PDLTriggerSecondary<kUsePDL>();
+    for (uint32_t t = tx; t < topk; t += kBlockSize) {
+      out_tok[t] = fill;
+    }
+    return;
+  }
   if (seq_len <= topk) {
     device::PDLTriggerSecondary<kUsePDL>();
     for (uint32_t t = tx; t < topk; t += kBlockSize) {
@@ -920,6 +954,7 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_and_publish_from_
   zero_histograms<kBlockSize>(smem.histogram, tx);
   uint32_t tok_bases[kMaxVecs];
   uint32_t num_my_tok = 0u;
+  bool has_nan = false;
 #pragma unroll
   for (uint32_t i = 0u; i < kMaxVecs; ++i) {
     uint32_t const slot = tx + i * kBlockSize;
@@ -929,30 +964,30 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_and_publish_from_
     tok_bases[i] = tok_base;
     if (tok_base + 8u <= seq_len) {
       amax_vecs[i].load(scores_row, blk_id);
+#pragma unroll
+      for (uint32_t j = 0u; j < kVecSize / 2u; ++j) {
+        uint16_t const b0 = bitcast<uint16_t>(amax_vecs[i][j].x);
+        uint16_t const b1 = bitcast<uint16_t>(amax_vecs[i][j].y);
+        has_nan = has_nan || ((b0 & 0x7FFFu) > 0x7F80u) || ((b1 & 0x7FFFu) > 0x7F80u);
+      }
     } else {
       uint16_t const* const ptr = reinterpret_cast<uint16_t const*>(scores_row) + tok_base;
       uint32_t const n = (tok_base < seq_len) ? (seq_len - tok_base) : 0u;
 #pragma unroll
       for (uint32_t j = 0u; j < kVecSize / 2u; ++j) {
-        amax_vecs[i][j].x = bitcast<bf16_t>((2u * j + 0u < n) ? ptr[2u * j + 0u] : static_cast<uint16_t>(kPadElem));
-        amax_vecs[i][j].y = bitcast<bf16_t>((2u * j + 1u < n) ? ptr[2u * j + 1u] : static_cast<uint16_t>(kPadElem));
+        bool const v0 = (2u * j + 0u) < n;
+        bool const v1 = (2u * j + 1u) < n;
+        uint16_t const b0 = v0 ? ptr[2u * j + 0u] : static_cast<uint16_t>(kPadElem);
+        uint16_t const b1 = v1 ? ptr[2u * j + 1u] : static_cast<uint16_t>(kPadElem);
+        has_nan = has_nan || (v0 && (b0 & 0x7FFFu) > 0x7F80u) || (v1 && (b1 & 0x7FFFu) > 0x7F80u);
+        amax_vecs[i][j].x = bitcast<bf16_t>(b0);
+        amax_vecs[i][j].y = bitcast<bf16_t>(b1);
       }
     }
     num_my_tok = i + 1u;
   }
   __syncthreads();
 
-  bool has_nan = false;
-#pragma unroll
-  for (uint32_t i = 0u; i < kMaxVecs; ++i) {
-    if (i >= num_my_tok) break;
-#pragma unroll
-    for (uint32_t j = 0u; j < kVecSize / 2u; ++j) {
-      uint16_t const b0 = bitcast<uint16_t>(amax_vecs[i][j].x);
-      uint16_t const b1 = bitcast<uint16_t>(amax_vecs[i][j].y);
-      has_nan = has_nan || ((b0 & 0x7FFFu) > 0x7F80u) || ((b1 & 0x7FFFu) > 0x7F80u);
-    }
-  }
   if (__syncthreads_or(has_nan)) {
     int32_t const fill = (seq_len > 0u) ? transform_tok(0u) : -1;
     device::PDLTriggerSecondary<kUsePDL>();
@@ -1064,7 +1099,8 @@ struct TopKBF16BlockFilteredKernel {
       tvm::ffi::TensorView const scores,
       tvm::ffi::TensorView const seq_lens,
       tvm::ffi::TensorView const amax_out,
-      uint32_t const block_tokens) {
+      uint32_t const block_tokens,
+      tvm::ffi::Optional<tvm::ffi::TensorView> const row_has_nan = std::nullopt) {
     using namespace host;
     namespace impl = device::bf16_block_topk;
     auto B = SymbolicSize{"batch_size"};
@@ -1087,10 +1123,16 @@ struct TopKBF16BlockFilteredKernel {
     uint32_t const max_blocks = (max_len + block_tokens - 1u) / block_tokens;
     CHECK_HOST(static_cast<uint64_t>(NB.unwrap()) >= max_blocks);
 
+    int32_t* nan_ptr = nullptr;
+    if (row_has_nan.has_value()) {
+      TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(row_has_nan.value());
+      nan_ptr = static_cast<int32_t*>(row_has_nan.value().data_ptr());
+    }
     impl::AmaxParams const params{
         .scores = static_cast<bf16_t const*>(scores.data_ptr()),
         .seq_lens = static_cast<int32_t const*>(seq_lens.data_ptr()),
         .amax_out = static_cast<bf16_t*>(amax_out.data_ptr()),
+        .row_has_nan = nan_ptr,
         .score_stride = S.unwrap(),
         .amax_stride = AS.unwrap(),
         .max_blocks = max_blocks,
@@ -1115,7 +1157,8 @@ struct TopKBF16BlockFilteredKernel {
       tvm::ffi::TensorView const seq_lens,
       tvm::ffi::TensorView const page_table,
       tvm::ffi::TensorView const page_indices,
-      uint32_t const page_size) {
+      uint32_t const page_size,
+      tvm::ffi::Optional<tvm::ffi::TensorView> const row_has_nan = std::nullopt) {
     using namespace host;
     namespace impl = device::bf16_block_topk;
     auto B = SymbolicSize{"batch_size"};
@@ -1146,10 +1189,16 @@ struct TopKBF16BlockFilteredKernel {
     uint64_t const max_blocks = static_cast<uint64_t>(NB.unwrap());
     CHECK_HOST(topk > 0u && topk <= 1024u);
 
+    int32_t const* nan_ptr = nullptr;
+    if (row_has_nan.has_value()) {
+      TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(row_has_nan.value());
+      nan_ptr = static_cast<int32_t const*>(row_has_nan.value().data_ptr());
+    }
     impl::BlockFilteredParams const params{
         .scores = static_cast<bf16_t const*>(scores.data_ptr()),
         .amax = static_cast<bf16_t const*>(amax16.data_ptr()),
         .seq_lens = static_cast<int32_t const*>(seq_lens.data_ptr()),
+        .row_has_nan = nan_ptr,
         .page_table = static_cast<int32_t const*>(page_table.data_ptr()),
         .page_indices = static_cast<int32_t*>(page_indices.data_ptr()),
         .score_stride = S.unwrap(),
@@ -1183,7 +1232,8 @@ struct TopKBF16BlockFilteredKernel {
       tvm::ffi::TensorView const out_blocks,
       tvm::ffi::TensorView const out_phys_blocks,
       tvm::ffi::TensorView const out_valid_lens,
-      uint32_t const page_size) {
+      uint32_t const page_size,
+      tvm::ffi::Optional<tvm::ffi::TensorView> const row_has_nan = std::nullopt) {
     using namespace host;
     namespace impl = device::bf16_block_topk;
     auto B = SymbolicSize{"batch_size"};
@@ -1224,10 +1274,16 @@ struct TopKBF16BlockFilteredKernel {
     CHECK_HOST(topk_b > 0u && topk_b <= impl::kMaxTopK);
     CHECK_HOST(static_cast<uint64_t>(NB.unwrap()) >= max_blocks);
 
+    int32_t const* nan_ptr = nullptr;
+    if (row_has_nan.has_value()) {
+      TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(row_has_nan.value());
+      nan_ptr = static_cast<int32_t const*>(row_has_nan.value().data_ptr());
+    }
     impl::FusedL20FromAmax8Params const params{
         .scores = static_cast<bf16_t const*>(scores.data_ptr()),
         .amax8 = static_cast<bf16_t const*>(amax8.data_ptr()),
         .seq_lens = static_cast<int32_t const*>(seq_lens.data_ptr()),
+        .row_has_nan = nan_ptr,
         .page_table = static_cast<int32_t const*>(page_table.data_ptr()),
         .page_indices = static_cast<int32_t*>(page_indices.data_ptr()),
         .out_blocks = static_cast<int32_t*>(out_blocks.data_ptr()),
