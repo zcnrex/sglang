@@ -56,8 +56,8 @@ if _HAS_TRITON:
         HAS_PREV: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        row = tl.program_id(0)
-        tile = tl.program_id(1)
+        tile = tl.program_id(0)
+        row = tl.program_id(1).to(tl.int64)
         offs = tile * BLOCK + tl.arange(0, BLOCK)
         mask = offs < CHW
 
@@ -66,7 +66,8 @@ if _HAS_TRITON:
 
         x_base = row * CHW
         cur = tl.load(x_ptr + x_base + offs, mask=mask, other=0.0)
-        packed_base = row * (2 * CHW)
+        # Multiply row by 2 in int64 first so 2 * CHW cannot overflow int32.
+        packed_base = (row * 2) * CHW
         tl.store(packed_ptr + packed_base + offs, cur, mask=mask)
 
         if t == 0:
@@ -80,6 +81,43 @@ if _HAS_TRITON:
 
         if t == T - 1:
             tl.store(carry_out_ptr + b * CHW + offs, cur, mask=mask)
+
+
+def _forward_memblock_fused(layer, x, b, index, carry):
+    """Pack current and past frames for ``layer`` and release temporaries promptly."""
+    x_c = x if x.is_contiguous() else x.contiguous()
+    bt, c, h, w = x_c.shape
+    # TemporalGrow multiplies the frame count between MemBlock groups.
+    t = bt // b
+    chw = c * h * w
+    prev = carry.get(index)
+    has_prev = prev is not None
+    if has_prev and not prev.is_contiguous():
+        prev = prev.contiguous()
+    packed = torch.empty((bt, 2 * c, h, w), dtype=x_c.dtype, device=x_c.device)
+    # Ping-pong carry buffer avoids allocating every chunk after the first.
+    spare_key = (index, "spare")
+    carry_out = carry.pop(spare_key, None)
+    if carry_out is None or carry_out.shape != (b, c, h, w):
+        carry_out = torch.empty((b, c, h, w), dtype=x_c.dtype, device=x_c.device)
+    block = 1024
+    # Place spatial tiles on grid.x (limit 2^31-1) instead of grid.y (65,535).
+    grid = (triton.cdiv(chw, block), bt)
+    with torch.cuda.device(x_c.device):
+        _taehv_pack_memblock_kernel[grid](
+            x_c,
+            prev if has_prev else x_c,
+            packed,
+            carry_out,
+            T=t,
+            CHW=chw,
+            HAS_PREV=has_prev,
+            BLOCK=block,
+        )
+    if has_prev:
+        carry[spare_key] = prev
+    carry[index] = carry_out
+    return layer.forward_packed(x_c, packed)
 
 
 def conv(n_in, n_out, **kwargs):
@@ -287,41 +325,7 @@ class TinyVideoDecoder(nn.Module):
         for index, layer in enumerate(self.decoder):
             if isinstance(layer, MemBlock):
                 if use_fused:
-                    x_c = x if x.is_contiguous() else x.contiguous()
-                    bt, c, h, w = x_c.shape
-                    # TemporalGrow multiplies the frame count between MemBlock groups.
-                    t = bt // b
-                    chw = c * h * w
-                    prev = carry.get(index)
-                    has_prev = prev is not None
-                    if has_prev and not prev.is_contiguous():
-                        prev = prev.contiguous()
-                    packed = torch.empty(
-                        (bt, 2 * c, h, w), dtype=x_c.dtype, device=x_c.device
-                    )
-                    # Ping-pong carry buffer avoids allocating every chunk after the first.
-                    spare_key = (index, "spare")
-                    carry_out = carry.pop(spare_key, None)
-                    if carry_out is None or carry_out.shape != (b, c, h, w):
-                        carry_out = torch.empty(
-                            (b, c, h, w), dtype=x_c.dtype, device=x_c.device
-                        )
-                    block = 1024
-                    grid = (bt, triton.cdiv(chw, block))
-                    _taehv_pack_memblock_kernel[grid](
-                        x_c,
-                        prev if has_prev else x_c,
-                        packed,
-                        carry_out,
-                        T=t,
-                        CHW=chw,
-                        HAS_PREV=has_prev,
-                        BLOCK=block,
-                    )
-                    if has_prev:
-                        carry[spare_key] = prev
-                    carry[index] = carry_out
-                    x = layer.forward_packed(x_c, packed)
+                    x = _forward_memblock_fused(layer, x, b, index, carry)
                 else:
                     frames = x.unflatten(0, (b, -1))
                     first = carry.get(index)
