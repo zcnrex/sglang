@@ -490,6 +490,13 @@ class FlashInferAttnBackend(AttentionBackend):
             )
             self.disable_cuda_graph_kv_split = True
             envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.set(2048 * 1024 * 1024)
+        elif (
+            self.decode_use_tensor_cores
+            and self.decode_backend == "fa2"
+            and self.max_kv_len <= 512
+        ):
+            # Short-context FA2 tensor-core decode graphs avoid split-KV reduction overhead.
+            self.disable_cuda_graph_kv_split = True
 
         self.use_paged = envs.SGLANG_FLASHINFER_USE_PAGED.get()
         # Read by prefill_cp_unsupported_reason; the CP strategy owns the check.
@@ -1327,8 +1334,10 @@ class FlashInferAttnBackend(AttentionBackend):
                 self.cuda_graph_kv_indices[i][0] = 0
 
         if not self.skip_prefill:
+            # FlashInfer packs verify custom masks 1 bit per (q, kv) entry with
+            # per-request byte rounding (+max_num_tokens) and an 8-byte SM90 tail guard.
             self.cuda_graph_custom_mask = torch.zeros(
-                (max_num_tokens * self.max_kv_len),
+                ((max_num_tokens * self.max_kv_len + 7) // 8 + max_num_tokens + 8,),
                 dtype=torch.uint8,
                 device="cuda",
             )
