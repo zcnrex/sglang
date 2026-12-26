@@ -249,6 +249,7 @@ class SamplingParamsPool:
                 hi,
                 need_top_p=bool(self.uses_top_p_host[slots].any()),
                 need_min_p=bool(self.uses_min_p_host[slots].any()),
+                all_min_p_positive=bool(self.uses_min_p_host[slots].all()),
             ),
             sampling_seeds=seeds,
             penalties=PenaltyRows.build(
