@@ -446,10 +446,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
     def _split_target_hidden(self, hidden):
         if hidden is None:
             return None, None
-        return (
-            hidden[:, : self._aux_width].contiguous(),
-            hidden[:, self._aux_width :].contiguous(),
-        )
+        return hidden[:, : self._aux_width], hidden[:, self._aux_width :]
 
     def _fill_draft_block(self, batch, block_ids):
         if block_ids.is_cuda:

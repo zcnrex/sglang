@@ -797,3 +797,103 @@ def fill_draft_extend_prepare_buffers_native(
 
     if src_hidden_states is not None:
         hidden_states[:num_tokens].copy_(src_hidden_states)
+
+
+@triton.jit
+def _rotate_mm_input_embeds_kernel(
+    src_ptr,
+    dst_ptr,
+    extend_start_loc_ptr,
+    extend_seq_lens_ptr,
+    bs,
+    src_row_stride,
+    dst_row_stride,
+    hidden_dim,
+    BLOCK_H: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    h_blk = tl.program_id(1)
+    # Upper-bound binary search for the last request starting at or before row.
+    lo = 0
+    hi = bs
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        mid_start = tl.load(extend_start_loc_ptr + mid).to(tl.int64)
+        if mid_start <= row:
+            lo = mid + 1
+        else:
+            hi = mid
+    req_id = lo - 1
+    if req_id < 0:
+        return
+    start_loc = tl.load(extend_start_loc_ptr + req_id).to(tl.int64)
+    seq_len = tl.load(extend_seq_lens_ptr + req_id).to(tl.int64)
+    if row >= start_loc + seq_len - 1:
+        return
+    h_offs = h_blk * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = h_offs < hidden_dim
+    val = tl.load(src_ptr + (row + 1) * src_row_stride + h_offs, mask=h_mask)
+    tl.store(dst_ptr + row * dst_row_stride + h_offs, val, mask=h_mask)
+
+
+def rotate_mm_input_embeds(
+    mm_input_embeds: torch.Tensor,
+    extend_start_loc: torch.Tensor,
+    extend_seq_lens: torch.Tensor,
+) -> torch.Tensor:
+    """Shift multimodal embeddings left by 1 per request in a single launch.
+
+    Leaves each request's final slot uninitialized (overwritten by the draft
+    model's own token embedding lookup).
+    """
+    if mm_input_embeds.ndim < 2:
+        raise ValueError(
+            f"mm_input_embeds must be at least 2D, got shape {tuple(mm_input_embeds.shape)}"
+        )
+    if mm_input_embeds.ndim == 2:
+        if mm_input_embeds.stride(1) != 1:
+            raise ValueError(
+                f"mm_input_embeds must have unit inner stride, got {mm_input_embeds.stride()}"
+            )
+    elif not mm_input_embeds.is_contiguous():
+        raise ValueError(
+            f"mm_input_embeds with ndim > 2 must be contiguous, got stride {mm_input_embeds.stride()}"
+        )
+    if extend_start_loc.ndim != 1 or not extend_start_loc.is_contiguous():
+        raise ValueError(
+            f"extend_start_loc must be 1D contiguous, got shape={tuple(extend_start_loc.shape)}, stride={extend_start_loc.stride()}"
+        )
+    if extend_seq_lens.ndim != 1 or not extend_seq_lens.is_contiguous():
+        raise ValueError(
+            f"extend_seq_lens must be 1D contiguous, got shape={tuple(extend_seq_lens.shape)}, stride={extend_seq_lens.stride()}"
+        )
+    if extend_start_loc.numel() != extend_seq_lens.numel():
+        raise ValueError(
+            f"extend_start_loc and extend_seq_lens length mismatch: "
+            f"{extend_start_loc.numel()} vs {extend_seq_lens.numel()}"
+        )
+    rotated = torch.empty_like(mm_input_embeds, memory_format=torch.contiguous_format)
+    bs = extend_seq_lens.shape[0]
+    total_rows = mm_input_embeds.shape[0]
+    if bs == 0 or total_rows == 0:
+        return rotated
+    src_2d = mm_input_embeds.view(total_rows, -1)
+    dst_2d = rotated.view(total_rows, -1)
+    hidden_dim = src_2d.shape[1]
+    if hidden_dim == 0:
+        return rotated
+    block_h = min(triton.next_power_of_2(hidden_dim), 1024)
+    grid = (total_rows, triton.cdiv(hidden_dim, block_h))
+    _rotate_mm_input_embeds_kernel[grid](
+        src_2d,
+        dst_2d,
+        extend_start_loc,
+        extend_seq_lens,
+        bs,
+        src_2d.stride(0),
+        dst_2d.stride(0),
+        hidden_dim,
+        BLOCK_H=block_h,
+        num_warps=4 if block_h <= 512 else 8,
+    )
+    return rotated
