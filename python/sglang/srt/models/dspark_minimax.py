@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     MultimemAllGatherer,
     recommended_max_tokens,
@@ -176,7 +177,22 @@ class MiniMaxDraftBackbone(DFlashDraftModel):
             raise ValueError(
                 "DSpark target hidden features do not match checkpoint projection"
             )
-        return self.hidden_norm(self._fc_gatherer(self.fc(target_hidden)[0]))
+        proj = self.fc(target_hidden)[0]
+        is_gemma = isinstance(self.hidden_norm, GemmaRMSNorm)
+        can_fuse = is_gemma or (
+            isinstance(self.hidden_norm, RMSNorm)
+            and self.hidden_norm.variance_size_override is None
+        )
+        if can_fuse and not is_batch_invariant_mode_enabled():
+            fused = self._fc_gatherer.gather_and_rmsnorm(
+                proj,
+                self.hidden_norm.weight,
+                self.hidden_norm.variance_epsilon,
+                gemma_norm=is_gemma,
+            )
+            if fused is not None:
+                return fused
+        return self.hidden_norm(self._fc_gatherer(proj))
 
 
 class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):

@@ -16,6 +16,9 @@ import torch.distributed._symmetric_memory as symm_mem
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.communication.symm_mem_ag_rmsnorm import (
+    all_gather_rmsnorm_inner,
+)
 from sglang.srt.runtime_context import (
     get_parallel,
     get_platform,
@@ -32,6 +35,8 @@ _BLOCK_THREADS = 1024
 _NUMEL_PER_THREAD = 8
 _MIN_BLOCKS = 4
 _MAX_BLOCKS = 32
+_FUSED_GEMMA_NORM_MAX_TOKENS = 8
+_FUSED_NORM_MAX_HIDDEN = 8192
 
 
 # ------------------------------------------------------------------------------
@@ -538,6 +543,49 @@ class MultimemAllGatherer:
         from sglang.srt.distributed import tensor_model_parallel_all_gather
 
         return tensor_model_parallel_all_gather(x, dim=-1)
+
+    def gather_and_rmsnorm(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        *,
+        gemma_norm: bool = False,
+    ) -> torch.Tensor | None:
+        """Fused multimem all-gather + RMSNorm for small BF16 batches; returns
+        ``None`` when the caller should fall back to separate gather + norm."""
+        state = self._state
+        if state is self._UNINIT:
+            state = self._build(x)
+            if state is not self._UNINIT:
+                self._state = state
+        max_tokens = _FUSED_GEMMA_NORM_MAX_TOKENS if gemma_norm else 1
+        if (
+            state is not None
+            and state is not self._UNINIT
+            and x.dtype == torch.bfloat16
+            and weight.dtype == torch.bfloat16
+            and x.dim() == 2
+            and weight.dim() == 1
+            and x.is_contiguous()
+            and weight.is_contiguous()
+            and 0 < x.shape[0] <= min(state.max_token_num, max_tokens)
+            and x.data_ptr() % 16 == 0
+            and x.shape[-1] % _NUMEL_PER_THREAD == 0
+            and x.shape[-1] * state.world_size
+            <= min(state.hidden_dim, _FUSED_NORM_MAX_HIDDEN)
+            and weight.shape[0] == x.shape[-1] * state.world_size
+        ):
+            return all_gather_rmsnorm_inner(
+                state,
+                x,
+                weight,
+                eps,
+                tp_hidden_dim=x.shape[-1] * state.world_size,
+                gemma_norm=gemma_norm,
+                skip_entry_sync=self._skip_entry_sync,
+            )
+        return None
 
     @property
     def prebuild_pending(self) -> bool:
