@@ -300,7 +300,7 @@ class MegaMoeTunedForward:
             raise RuntimeError("MegaMoE autotune did not return its selected knobs")
         return knobs
 
-    def _profile_knobs(self, profile_inputs, capacity: int) -> dict:
+    def _profile_knobs(self, make_inputs, capacity: int) -> dict:
         context = _active_context
         assert context is not None
         profile_key = f"{self._geometry_key}:{capacity}"
@@ -309,7 +309,9 @@ class MegaMoeTunedForward:
             context.lookup(profile_key) if self.bootstrap.rank == 0 else None
         )
         if not _valid_knobs(knobs):
+            profile_inputs = make_inputs()
             knobs = self._tune(profile_inputs, capacity)
+            del profile_inputs
             if self.bootstrap.rank == 0:
                 logger.info("MegaMoE tuned: capacity=%s, knobs=%s", capacity, knobs)
         context.publish(profile_key, knobs)
@@ -327,21 +329,31 @@ class MegaMoeTunedForward:
         share = self._share_scratch and len(capacities) > 1
         try:
             for capacity in capacities:
-                inputs = _profile_inputs(tensors, capacity, num_experts)
-                knobs = self._profile_knobs(inputs, capacity)
+                inputs = None
+
+                def _make_inputs(cap=capacity):
+                    nonlocal inputs
+                    if inputs is None:
+                        inputs = _profile_inputs(tensors, cap, num_experts)
+                    return inputs
+
+                knobs = self._profile_knobs(_make_inputs, capacity)
                 if share:
                     # FlashInfer 0.7.8 needs fixed knobs for the entire group.
                     profiles.append({"max_tokens_per_rank": capacity, "knobs": knobs})
+                    inputs = None
                 else:
                     workspace = mega.create_workspace(capacity, knobs=knobs)
                     workspaces[capacity] = workspace
-                    mega.warmup(inputs, workspace=workspace)
+                    mega.warmup(_make_inputs(), workspace=workspace)
+                    inputs = None
             if share:
                 handles = _create_workspace_group(mega, profiles)
                 workspaces.update(zip(capacities, handles, strict=True))
                 for capacity, workspace in workspaces.items():
                     inputs = _profile_inputs(tensors, capacity, num_experts)
                     mega.warmup(inputs, workspace=workspace)
+                    del inputs
         except Exception:
             for workspace in reversed(workspaces.values()):
                 workspace.destroy()

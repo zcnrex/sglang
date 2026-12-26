@@ -359,6 +359,8 @@ def _ensure_flashinfer_megamoe_layer(
             share_scratch=(
                 envs.SGLANG_FLASHINFER_MEGAMOE_SHARE_SCRATCH.get()
                 and not layer.is_draft
+                and not envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get()
+                and not envs.SGLANG_FLASHINFER_MEGAMOE_IN_KERNEL_FC2_REDUCE.get()
             ),
         )
     else:
