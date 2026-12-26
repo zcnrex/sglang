@@ -607,7 +607,7 @@ class LlamaForCausalLM(nn.Module):
         # Llama 3.1 8B Instruct set tie_word_embeddings to False
         if self.config.tie_word_embeddings:
             self.lm_head = self.model.embed_tokens
-        else:
+        elif self.pp_group.is_last_rank:
             self.lm_head = ParallelLMHead(
                 config.vocab_size,
                 config.hidden_size,
@@ -615,6 +615,9 @@ class LlamaForCausalLM(nn.Module):
                 prefix=add_prefix("lm_head", prefix),
                 use_attn_tp_group=get_parallel().enable_dp_lm_head,
             )
+        else:
+            # Non-last PP ranks never compute logits; avoid allocating lm_head.
+            self.lm_head = PPMissingLayer()
         self.logits_processor = LogitsProcessor(config)
         self.pooler = Pooler(pooling_type=PoolingType.LAST, normalize=True)
         self.stacked_params_mapping = [
@@ -727,6 +730,8 @@ class LlamaForCausalLM(nn.Module):
             if name.startswith("model.vision_tower") and name not in params_dict:
                 continue
             if self.config.tie_word_embeddings and "lm_head.weight" in name:
+                continue
+            if name.startswith("lm_head.") and not self.pp_group.is_last_rank:
                 continue
             # Handle FP8 kv-scale remapping
             if "scale" in name:

@@ -25,6 +25,7 @@ import torch
 from torch import nn
 from transformers import GPTJConfig
 
+from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.layers.activation import get_act_fn
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -78,6 +79,7 @@ class GPTJAttention(nn.Module):
             hidden_size,
             bias=False,
             quant_config=quant_config,
+            reduce_results=False,
             prefix=add_prefix("out_proj", prefix),
         )
 
@@ -140,6 +142,7 @@ class GPTJMLP(nn.Module):
             intermediate_size,
             hidden_size,
             quant_config=quant_config,
+            reduce_results=False,
             prefix=add_prefix("fc_out", prefix),
         )
 
@@ -169,6 +172,7 @@ class GPTJBlock(nn.Module):
             quant_config,
             prefix=add_prefix("attn", prefix),
         )
+        self.tp_size = get_parallel().tp_size
         self.mlp = GPTJMLP(
             inner_dim,
             config,
@@ -190,8 +194,12 @@ class GPTJBlock(nn.Module):
             forward_batch=forward_batch,
         )
         mlp_output = self.mlp(hidden_states)
-        hidden_states = attn_output + mlp_output + residual
-        return hidden_states
+        # Both branches run with reduce_results=False (bias added on rank 0 only),
+        # so fuse the parallel residual all-reduces into a single collective.
+        combined = attn_output + mlp_output
+        if self.tp_size > 1:
+            combined = tensor_model_parallel_all_reduce(combined)
+        return combined + residual
 
 
 class GPTJModel(nn.Module):

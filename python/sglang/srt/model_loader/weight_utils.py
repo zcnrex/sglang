@@ -18,6 +18,7 @@ import re
 import struct
 import tempfile
 import threading
+import warnings
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -1920,6 +1921,18 @@ def gguf_quant_weights_iterator(
                 weight_type_name = name.replace("weight", "qweight_type")
                 yield weight_type_name, torch.tensor(weight_type)
 
+    def _mmap_tensor_view(arr) -> torch.Tensor:
+        if not isinstance(arr, np.ndarray):
+            return torch.tensor(arr)
+        # Share the mmap backing page instead of copying every GGUF tensor to heap.
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message="The given NumPy array is not writable",
+                category=UserWarning,
+            )
+            return torch.from_numpy(arr)
+
     # Second pass: yield actual weights
     for tensor in reader.tensors:
         weight = tensor.data
@@ -1952,14 +1965,14 @@ def gguf_quant_weights_iterator(
                         else:
                             hf_name = f"model.layers.{layer_id}.mlp.experts.{expert_id}.{hf_weight_name}.weight"
 
-                        yield hf_name, torch.tensor(expert_weight)
+                        yield hf_name, _mmap_tensor_view(expert_weight)
         elif tensor_name in gguf_to_hf_name_map:
             # Normal weight handling
             name = gguf_to_hf_name_map[tensor_name]
 
             if weight_type.name != "F32":
                 name = name.replace("weight", "qweight")
-            param = torch.tensor(weight)
+            param = _mmap_tensor_view(weight)
             if weight_type == gguf.GGMLQuantizationType.BF16:
                 # gguf-py exposes BF16 data as raw bytes.
                 param = param.view(torch.bfloat16)
