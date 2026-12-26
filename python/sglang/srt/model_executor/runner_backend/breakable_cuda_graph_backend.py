@@ -271,6 +271,11 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         if output is None:
             return None
         if torch.is_tensor(output):
+            prealloc = self._cuda_graph_runner.cuda_graph_preallocated_output_buffer(
+                output
+            )
+            if prealloc is not None and prealloc.shape[0] >= size:
+                return prealloc
             return output.new_empty((size, *output.shape[1:]))
         if isinstance(output, PPProxyTensors):
             return PPProxyTensors(
@@ -315,7 +320,16 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 f"{type(output)} vs {type(output_buffer)}"
             )
         if torch.is_tensor(output) and torch.is_tensor(output_buffer):
-            output_buffer[:num_tokens].copy_(output[:num_tokens])
+            dst = output_buffer[:num_tokens]
+            src = output[:num_tokens]
+            if (
+                src.data_ptr() == dst.data_ptr()
+                and src.shape == dst.shape
+                and src.stride() == dst.stride()
+                and src.dtype == dst.dtype
+            ):
+                return
+            dst.copy_(src)
             return
         if isinstance(output, PPProxyTensors) and isinstance(
             output_buffer, PPProxyTensors

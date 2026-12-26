@@ -92,6 +92,7 @@ class TestBreakableCudaGraphRelease(CustomTestCase):
     def test_prefill_flushes_each_shape_only_when_recapturing_in_decode_pool(self):
         self.runner.cuda_graph_output_capacity_rows = lambda out: None
         self.runner.cuda_graph_output_rows = lambda out: None
+        self.runner.cuda_graph_preallocated_output_buffer = lambda out: None
 
         def capture_prefill(expected_pool):
             backend = bcg.BreakableCudaGraphBackend(self.runner)

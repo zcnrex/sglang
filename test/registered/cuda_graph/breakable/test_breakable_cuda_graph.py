@@ -485,6 +485,7 @@ class TestBreakableCudaGraphRecapture(CustomTestCase):
             device_module=torch.cuda,
             cuda_graph_output_capacity_rows=lambda output: None,
             cuda_graph_output_rows=lambda output: None,
+            cuda_graph_preallocated_output_buffer=lambda output: None,
         )
         shape = ShapeKey(size=4)
         with get_parallel().override(tp_group=SimpleNamespace(barrier=lambda: None)):

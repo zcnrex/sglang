@@ -348,6 +348,7 @@ class TestXPUGraphMetadata(CustomTestCase):
                     get_pp_proxy_topk_size = lambda self: 0
                     get_pp_proxy_residual_num_blocks = lambda self: 0
                     get_pp_proxy_dspark_hidden_size = lambda self: 0
+                    get_aux_hidden_states_width = lambda self: 0
                     attn_tp_sequence_sharded = lambda self: False
                     attention_layers = []
                     mha_companion_layers = []
@@ -1651,6 +1652,7 @@ class TestXPUGraphMetadata(CustomTestCase):
             device_module=dm,
             cuda_graph_output_rows=lambda out: None,
             cuda_graph_output_capacity_rows=lambda out: None,
+            cuda_graph_preallocated_output_buffer=lambda out: None,
         )
         tp_patch = SimpleNamespace(tp_group=SimpleNamespace(barrier=lambda: None))
         with (
