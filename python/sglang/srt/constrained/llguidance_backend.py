@@ -45,6 +45,87 @@ logger = logging.getLogger(__name__)
 _LLGUIDANCE_LOG_LEVEL = get_int_env_var("LLGUIDANCE_LOG_LEVEL", 1)
 
 
+_RING_SIZE = 2
+# Each slot stores [buffer, last_copy_done_event(s)]. A slot is reused only
+# once its last async copy event has completed; otherwise an independent buffer
+# is allocated so in-flight non-blocking H2D copies and live masks cannot race.
+_CPU_BITMAP_RINGS: dict[int, tuple[int, list[Optional[list]]]] = {}
+_GPU_BITMAP_RINGS: dict[tuple[torch.device, int], tuple[int, list[Optional[list]]]] = {}
+_CPU_BUF_EVENTS: dict[int, list[torch.cuda.Event]] = {}
+
+
+def _event_ready(event: Optional[torch.cuda.Event]) -> bool:
+    return event is None or event.query()
+
+
+def _get_ring_cpu_bitmask(batch_size: int, vocab_size: int) -> torch.Tensor:
+    vocab_words = (vocab_size + 31) // 32
+    cursor, slots = _CPU_BITMAP_RINGS.get(vocab_words, (0, [None] * _RING_SIZE))
+    slot_idx = cursor % _RING_SIZE
+    _CPU_BITMAP_RINGS[vocab_words] = (cursor + 1, slots)
+    entry = slots[slot_idx]
+    if entry is not None:
+        buf, events = entry
+        if not all(_event_ready(ev) for ev in events):
+            return allocate_token_bitmask(batch_size, vocab_size)
+        if buf.shape[0] >= batch_size:
+            events.clear()
+            view = buf[:batch_size]
+            view.fill_(-1)
+            return view
+        new_rows = max(batch_size, buf.shape[0])
+        _CPU_BUF_EVENTS.pop(buf.untyped_storage().data_ptr(), None)
+        buf = allocate_token_bitmask(new_rows, vocab_size)
+        events = []
+        slots[slot_idx] = [buf, events]
+        _CPU_BUF_EVENTS[buf.untyped_storage().data_ptr()] = events
+        return buf[:batch_size]
+    buf = allocate_token_bitmask(batch_size, vocab_size)
+    events: list[torch.cuda.Event] = []
+    slots[slot_idx] = [buf, events]
+    _CPU_BUF_EVENTS[buf.untyped_storage().data_ptr()] = events
+    return buf[:batch_size]
+
+
+def _move_ring_gpu_bitmask(vocab_mask: torch.Tensor, device) -> torch.Tensor:
+    target = torch.device(device)
+    if target.type == "cpu":
+        return vocab_mask
+    batch_size, vocab_words = vocab_mask.shape
+    key = (target, vocab_words)
+    cursor, slots = _GPU_BITMAP_RINGS.get(key, (0, [None] * _RING_SIZE))
+    slot_idx = cursor % _RING_SIZE
+    _GPU_BITMAP_RINGS[key] = (cursor + 1, slots)
+    entry = slots[slot_idx]
+    if entry is not None and not _event_ready(entry[1]):
+        out = torch.empty(
+            (batch_size, vocab_words), dtype=vocab_mask.dtype, device=target
+        )
+        out.copy_(vocab_mask, non_blocking=True)
+        cpu_events = _CPU_BUF_EVENTS.get(vocab_mask.untyped_storage().data_ptr())
+        if cpu_events is not None:
+            ev = torch.cuda.Event()
+            ev.record(torch.cuda.current_stream(target))
+            cpu_events.append(ev)
+        return out
+    if entry is None or entry[0].shape[0] < batch_size:
+        new_rows = batch_size if entry is None else max(batch_size, entry[0].shape[0])
+        buf = torch.empty(
+            (new_rows, vocab_words), dtype=vocab_mask.dtype, device=target
+        )
+        entry = [buf, None]
+        slots[slot_idx] = entry
+    view = entry[0][:batch_size]
+    view.copy_(vocab_mask, non_blocking=True)
+    ev = torch.cuda.Event()
+    ev.record(torch.cuda.current_stream(target))
+    entry[1] = ev
+    cpu_events = _CPU_BUF_EVENTS.get(vocab_mask.untyped_storage().data_ptr())
+    if cpu_events is not None:
+        cpu_events.append(ev)
+    return view
+
+
 @cache
 def _get_or_init_mask_executor() -> LLExecutor:
     return LLExecutor()
@@ -193,11 +274,11 @@ class GuidanceGrammar(BaseGrammarObject):
     def allocate_vocab_mask(
         self, vocab_size: int, batch_size: int, device
     ) -> torch.Tensor:
-        return allocate_token_bitmask(batch_size, self.llguidance_tokenizer.vocab_size)
+        return _get_ring_cpu_bitmask(batch_size, self.llguidance_tokenizer.vocab_size)
 
     @staticmethod
     def move_vocab_mask(vocab_mask: torch.Tensor, device) -> torch.Tensor:
-        return vocab_mask.to(device, non_blocking=True)
+        return _move_ring_gpu_bitmask(vocab_mask, device)
 
     @staticmethod
     def apply_vocab_mask(logits: torch.Tensor, vocab_mask: torch.Tensor) -> None:

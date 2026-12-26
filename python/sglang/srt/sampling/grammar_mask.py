@@ -50,12 +50,6 @@ def build_grammar_mask(
 
     first_grammar = next(grammar for grammar in grammars if grammar)
 
-    vocab_mask = first_grammar.allocate_vocab_mask(
-        vocab_size=vocab_size,
-        batch_size=len(grammars),
-        device=device,
-    )
-
     # Rows omitted here (finished / terminated / non-grammar requests) retain
     # the freshly allocated buffer's unconstrained value.
     entries = [
@@ -63,6 +57,24 @@ def build_grammar_mask(
         for row, grammar in enumerate(grammars)
         if grammar and not grammar.finished and not grammar.is_terminated()
     ]
+    if (
+        entries
+        and torch.device(device).type == "cuda"
+        and type(entries[0].grammar).__name__ == "ReasonerGrammarObject"
+    ):
+        from sglang.srt.constrained.reasoner_grammar_backend import (
+            try_build_strict_think_grammar_mask,
+        )
+
+        handled, strict_mask = try_build_strict_think_grammar_mask(entries, device)
+        if handled:
+            return strict_mask
+
+    vocab_mask = first_grammar.allocate_vocab_mask(
+        vocab_size=vocab_size,
+        batch_size=len(grammars),
+        device=device,
+    )
     dispatcher = next(
         (
             entry.grammar
