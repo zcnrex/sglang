@@ -300,6 +300,18 @@ class DedupedCudaGraphRegistry:
             group.lru_slot = 0
             checkCudaErrors(cuda_rt.cudaGraphLaunch(group.alt_graph_exec, stream))
             return
+        if not group.uploaded:
+            # Reuse the unlaunched primary executable on cold replay.
+            ok, detail = dedup_update(group.graph_exec, raw_graph)
+            assert ok, (
+                "CUDA graph dedup replay update failed "
+                f"({detail}); captured graph is not compatible with its dedup group"
+            )
+            group.current_raw_graph = raw_graph
+            self.upload(group, stream)
+            group.lru_slot = 1
+            checkCudaErrors(cuda_rt.cudaGraphLaunch(group.graph_exec, stream))
+            return
         if group.alt_graph_exec is None:
             group.alt_graph_exec = self.instantiate(raw_graph)
             group.alt_raw_graph = raw_graph
