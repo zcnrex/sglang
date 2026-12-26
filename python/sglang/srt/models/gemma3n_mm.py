@@ -436,6 +436,7 @@ class Gemma3nForConditionalGeneration(PreTrainedModel):
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
             loaded_params.add(name)
+        self.language_model.prepare_altup_unembed_stacked_weights()
         return loaded_params
 
     lora_pattern = re.compile(
