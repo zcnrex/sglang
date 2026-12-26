@@ -1928,6 +1928,8 @@ class Envs:
     # residency margin so every cluster can launch beside other streams.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
+    # SM103a (GB300) fast JIT MegaGate for decode batches (M<=1024, N in {128,384}, K=5120, top_k in {6,8}).
+    SGLANG_OPT_SM103_FAST_MEGA_GATE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
 
     # ===================================================================
