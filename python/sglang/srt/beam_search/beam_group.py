@@ -256,18 +256,30 @@ class BeamGroup:
     def _commit_final(self, sel: FinalSelect) -> bool:
         new_len = self.num_committed + 1
         if self.device_history:
-            parent_idx = sel.parent_idx
-            reversed_tokens = [sel.tokens]
-            for tokens, parents in zip(
-                reversed(self._device_tokens),
-                reversed(self._device_parents),
-            ):
-                reversed_tokens.append(tokens[parent_idx])
-                parent_idx = parents[parent_idx]
-            self._device_final_tokens = torch.stack(
-                list(reversed(reversed_tokens)),
-                dim=1,
-            )
+            if self._device_tokens and sel.tokens.is_cuda:
+                from sglang.kernels.ops.sampling.beam_search_triton import (
+                    beam_traceback_triton,
+                )
+
+                self._device_final_tokens = beam_traceback_triton(
+                    torch.stack(self._device_tokens, dim=0),
+                    torch.stack(self._device_parents, dim=0),
+                    sel.tokens,
+                    sel.parent_idx,
+                )
+            else:
+                parent_idx = sel.parent_idx
+                reversed_tokens = [sel.tokens]
+                for tokens, parents in zip(
+                    reversed(self._device_tokens),
+                    reversed(self._device_parents),
+                ):
+                    reversed_tokens.append(tokens[parent_idx])
+                    parent_idx = parents[parent_idx]
+                self._device_final_tokens = torch.stack(
+                    list(reversed(reversed_tokens)),
+                    dim=1,
+                )
             self._device_final_cum_logprobs = sel.cum_logprobs
             self._device_tokens.clear()
             self._device_parents.clear()
