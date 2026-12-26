@@ -952,6 +952,35 @@ def top_k_top_p_min_p_filter_sorted_probs_torch(
         probs_sort[probs_sort < min_p_thresholds.view(-1, 1)] = 0.0
 
 
+def _tie_cut_topk_probs(
+    probs: torch.Tensor, max_top_k: int
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """Top-k with canonical (-prob, +token_id) tie order for batch-invariant seeded draws.
+
+    Returns None if any row has a probability tie crossing the max_top_k boundary,
+    so the caller can fall back to the full-vocab sort without dropping mass or
+    introducing batch-composition dependence.
+    """
+    probs_sort, probs_idx = torch.topk(probs, k=max_top_k, dim=-1, sorted=True)
+    cutoff = probs_sort[:, -1:]
+    has_ext_tie = (cutoff.squeeze(-1) > 0) & (
+        (probs == cutoff).sum(dim=-1) > (probs_sort == cutoff).sum(dim=-1)
+    )
+    if bool(has_ext_tie.any().item()):
+        return None
+    has_intra_tie = (
+        (probs_sort[:, :-1] == probs_sort[:, 1:]) & (probs_sort[:, :-1] > 0)
+    ).any()
+    if bool(has_intra_tie.item()):
+        id_order = probs_idx.argsort(dim=-1)
+        idx_asc = torch.gather(probs_idx, 1, id_order)
+        vals_asc = torch.gather(probs_sort, 1, id_order)
+        val_order = vals_asc.argsort(dim=-1, descending=True, stable=True)
+        probs_sort = torch.gather(vals_asc, 1, val_order)
+        probs_idx = torch.gather(idx_asc, 1, val_order)
+    return probs_sort, probs_idx
+
+
 def top_k_top_p_min_p_sampling_from_probs_torch(
     probs: torch.Tensor,
     top_ks: torch.Tensor,
@@ -975,18 +1004,19 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
     max_top_k, when given, must be >= every value in top_ks.
     """
     # The top-k mask below zeroes every column at rank >= top_k, so the max_top_k
-    # leading columns carry all the mass that survives and sorting only those is
-    # exact. The seeded path keeps the full sort because the order of tied
-    # probabilities may depend on k, which is a batch-wide value, and a seeded draw
-    # must not depend on the batch composition.
-    if (
-        max_top_k is not None
-        and max_top_k < probs.shape[-1]
-        and sampling_seeds is None
-        and not return_filtered_probs
-    ):
-        probs_sort, probs_idx = torch.topk(probs, k=max_top_k, dim=-1, sorted=True)
-    else:
+    # leading columns carry all the mass that survives (including for
+    # return_filtered_probs=True, whose consumer packs min(cap, weights.shape[-1])).
+    # Seeded draws use _tie_cut_topk_probs to keep tie order independent of the
+    # batch-wide max_top_k and fall back on boundary ties.
+    probs_sort = None
+    if max_top_k is not None and max_top_k < probs.shape[-1]:
+        if sampling_seeds is None:
+            probs_sort, probs_idx = torch.topk(probs, k=max_top_k, dim=-1, sorted=True)
+        elif not (probs.is_cuda and torch.cuda.is_current_stream_capturing()):
+            tie_cut = _tie_cut_topk_probs(probs, max_top_k)
+            if tie_cut is not None:
+                probs_sort, probs_idx = tie_cut
+    if probs_sort is None:
         probs_sort, probs_idx = probs.sort(dim=-1, descending=True)
     top_k_top_p_min_p_filter_sorted_probs_torch(
         probs_sort, top_ks, top_ps, min_ps, need_min_p_sampling
