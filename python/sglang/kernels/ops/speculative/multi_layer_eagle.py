@@ -805,24 +805,35 @@ def _rotate_mm_input_embeds_kernel(
     dst_ptr,
     extend_start_loc_ptr,
     extend_seq_lens_ptr,
-    row_stride,
+    bs,
+    src_row_stride,
+    dst_row_stride,
     hidden_dim,
     BLOCK_H: tl.constexpr,
 ):
-    req_id = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     h_blk = tl.program_id(1)
+    # Upper-bound binary search for the last request starting at or before row.
+    lo = 0
+    hi = bs
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        mid_start = tl.load(extend_start_loc_ptr + mid).to(tl.int64)
+        if mid_start <= row:
+            lo = mid + 1
+        else:
+            hi = mid
+    req_id = lo - 1
+    if req_id < 0:
+        return
     start_loc = tl.load(extend_start_loc_ptr + req_id).to(tl.int64)
     seq_len = tl.load(extend_seq_lens_ptr + req_id).to(tl.int64)
-    num_shift = seq_len - 1
-    if num_shift <= 0:
+    if row >= start_loc + seq_len - 1:
         return
     h_offs = h_blk * BLOCK_H + tl.arange(0, BLOCK_H)
     h_mask = h_offs < hidden_dim
-    for t in range(0, num_shift):
-        src_off = (start_loc + t + 1) * row_stride + h_offs
-        dst_off = (start_loc + t) * row_stride + h_offs
-        val = tl.load(src_ptr + src_off, mask=h_mask)
-        tl.store(dst_ptr + dst_off, val, mask=h_mask)
+    val = tl.load(src_ptr + (row + 1) * src_row_stride + h_offs, mask=h_mask)
+    tl.store(dst_ptr + row * dst_row_stride + h_offs, val, mask=h_mask)
 
 
 def rotate_mm_input_embeds(
@@ -835,7 +846,33 @@ def rotate_mm_input_embeds(
     Leaves each request's final slot uninitialized (overwritten by the draft
     model's own token embedding lookup).
     """
-    rotated = torch.empty_like(mm_input_embeds)
+    if mm_input_embeds.ndim < 2:
+        raise ValueError(
+            f"mm_input_embeds must be at least 2D, got shape {tuple(mm_input_embeds.shape)}"
+        )
+    if mm_input_embeds.ndim == 2:
+        if mm_input_embeds.stride(1) != 1:
+            raise ValueError(
+                f"mm_input_embeds must have unit inner stride, got {mm_input_embeds.stride()}"
+            )
+    elif not mm_input_embeds.is_contiguous():
+        raise ValueError(
+            f"mm_input_embeds with ndim > 2 must be contiguous, got stride {mm_input_embeds.stride()}"
+        )
+    if extend_start_loc.ndim != 1 or not extend_start_loc.is_contiguous():
+        raise ValueError(
+            f"extend_start_loc must be 1D contiguous, got shape={tuple(extend_start_loc.shape)}, stride={extend_start_loc.stride()}"
+        )
+    if extend_seq_lens.ndim != 1 or not extend_seq_lens.is_contiguous():
+        raise ValueError(
+            f"extend_seq_lens must be 1D contiguous, got shape={tuple(extend_seq_lens.shape)}, stride={extend_seq_lens.stride()}"
+        )
+    if extend_start_loc.numel() != extend_seq_lens.numel():
+        raise ValueError(
+            f"extend_start_loc and extend_seq_lens length mismatch: "
+            f"{extend_start_loc.numel()} vs {extend_seq_lens.numel()}"
+        )
+    rotated = torch.empty_like(mm_input_embeds, memory_format=torch.contiguous_format)
     bs = extend_seq_lens.shape[0]
     total_rows = mm_input_embeds.shape[0]
     if bs == 0 or total_rows == 0:
@@ -843,86 +880,20 @@ def rotate_mm_input_embeds(
     src_2d = mm_input_embeds.view(total_rows, -1)
     dst_2d = rotated.view(total_rows, -1)
     hidden_dim = src_2d.shape[1]
+    if hidden_dim == 0:
+        return rotated
     block_h = min(triton.next_power_of_2(hidden_dim), 1024)
-    grid = (bs, triton.cdiv(hidden_dim, block_h))
+    grid = (total_rows, triton.cdiv(hidden_dim, block_h))
     _rotate_mm_input_embeds_kernel[grid](
         src_2d,
         dst_2d,
         extend_start_loc,
         extend_seq_lens,
+        bs,
         src_2d.stride(0),
+        dst_2d.stride(0),
         hidden_dim,
         BLOCK_H=block_h,
         num_warps=4 if block_h <= 512 else 8,
     )
     return rotated
-
-
-@triton.jit
-def _grouped_rmsnorm3_direct_kernel(
-    x_ptr,
-    w0_ptr,
-    w1_ptr,
-    w2_ptr,
-    out_ptr,
-    x_row_stride,
-    out_row_stride,
-    group_dim,
-    eps,
-    BLOCK: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    g = tl.program_id(1)
-    w_ptr = tl.where(g == 0, w0_ptr, tl.where(g == 1, w1_ptr, w2_ptr))
-    base_off = g.to(tl.int64) * group_dim
-    sum_sq = tl.zeros((BLOCK,), dtype=tl.float32)
-    for col_start in range(0, group_dim, BLOCK):
-        cols = col_start + tl.arange(0, BLOCK)
-        mask = cols < group_dim
-        x = tl.load(
-            x_ptr + row * x_row_stride + base_off + cols, mask=mask, other=0.0
-        ).to(tl.float32)
-        sum_sq += x * x
-    inv_rms = tl.rsqrt(tl.sum(sum_sq, axis=0) / group_dim + eps)
-    for col_start in range(0, group_dim, BLOCK):
-        cols = col_start + tl.arange(0, BLOCK)
-        mask = cols < group_dim
-        x = tl.load(
-            x_ptr + row * x_row_stride + base_off + cols, mask=mask, other=0.0
-        ).to(tl.float32)
-        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        y = (x * inv_rms * w).to(out_ptr.dtype.element_ty)
-        tl.store(out_ptr + row * out_row_stride + base_off + cols, y, mask=mask)
-
-
-def grouped_rmsnorm3_direct(
-    hidden_states: torch.Tensor,
-    w0: torch.Tensor,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    eps: float,
-) -> torch.Tensor:
-    """Normalize 3 contiguous feature chunks directly into one output buffer.
-
-    Eliminates per-chunk RMSNorm intermediates and the trailing ``torch.cat``.
-    """
-    m, total_dim = hidden_states.shape
-    group_dim = total_dim // 3
-    out = torch.empty_like(hidden_states)
-    if m == 0:
-        return out
-    block = min(triton.next_power_of_2(group_dim), 4096)
-    _grouped_rmsnorm3_direct_kernel[(m, 3)](
-        hidden_states,
-        w0,
-        w1,
-        w2,
-        out,
-        hidden_states.stride(0),
-        out.stride(0),
-        group_dim,
-        eps,
-        BLOCK=block,
-        num_warps=4 if block <= 1024 else 8,
-    )
-    return out

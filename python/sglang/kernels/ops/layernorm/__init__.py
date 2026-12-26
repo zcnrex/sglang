@@ -136,3 +136,9 @@ register_op(
     spec.CUDA_ONLY,
     module="ergo_norm_residual",
 )
+register_op(
+    "layernorm.grouped_rmsnorm3_direct",
+    KernelBackend.TRITON,
+    spec.CUDA_OR_HIP,
+    module="grouped_rmsnorm",
+)

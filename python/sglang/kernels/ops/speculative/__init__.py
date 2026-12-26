@@ -56,12 +56,6 @@ register_op(
     spec.CUDA_OR_HIP,
     module="multi_layer_eagle",
 )
-register_op(
-    "speculative.grouped_rmsnorm3_direct",
-    KernelBackend.TRITON,
-    spec.CUDA_OR_HIP,
-    module="multi_layer_eagle",
-)
 register_op("speculative.simulated_accept", KernelBackend.TRITON, spec.CUDA_ONLY)
 register_op("speculative.dflash_simulated_accept", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("speculative.div_argmax", KernelBackend.TRITON, module="row_argmax")

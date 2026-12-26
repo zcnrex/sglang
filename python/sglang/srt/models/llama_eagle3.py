@@ -246,7 +246,7 @@ class LlamaModel(nn.Module):
                     and hidden_states.ndim == 2
                     and hidden_states.stride(-1) == 1
                 ):
-                    from sglang.kernels.ops.speculative.multi_layer_eagle import (
+                    from sglang.kernels.ops.layernorm.grouped_rmsnorm import (
                         grouped_rmsnorm3_direct,
                     )
 

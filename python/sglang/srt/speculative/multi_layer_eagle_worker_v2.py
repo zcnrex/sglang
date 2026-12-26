@@ -122,6 +122,7 @@ def _rotate_mm_input_embeds(
         and mm_input_embeds.is_contiguous()
         and extend_start_loc.is_cuda
         and extend_seq_lens.is_cuda
+        and (extend_seq_lens_cpu is None or len(extend_seq_lens_cpu) > 2)
     ):
         from sglang.kernels.ops.speculative.multi_layer_eagle import (
             rotate_mm_input_embeds,
