@@ -44,6 +44,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_ut
 )
 from sglang.srt.utils import (
     get_device_module,
+    is_cuda,
     is_cuda_alike,
     is_hip,
     is_mlu,
@@ -58,6 +59,24 @@ if TYPE_CHECKING:
     )
 
 _is_xpu = is_xpu()
+_is_cuda = is_cuda()
+
+
+def _is_empty_cuda_graph(graph: Any) -> bool:
+    """Return True only when a retained raw CUDA graph has zero nodes."""
+    if not _is_cuda or rt is None or not isinstance(graph, torch.cuda.CUDAGraph):
+        return False
+    try:
+        raw_graph = graph.raw_cuda_graph()
+        if not raw_graph:
+            return False
+        err, _, num_nodes = rt.cudaGraphGetNodes(raw_graph, 0)
+        return err == rt.cudaError_t.cudaSuccess and num_nodes == 0
+    except RuntimeError:
+        rt.cudaGetLastError()
+        return False
+
+
 _is_mlu = is_mlu()
 
 __all__ = [
@@ -388,6 +407,7 @@ class BreakableCUDAGraph:
         self._deduped_cuda_graph = deduped_cuda_graph
         self._hicache_graph_events = hicache_graph_events
         self._hicache_wait_nodes = []
+        self._empty_segments: set[int] = set()
 
     def replay(self) -> None:
         stream = get_device_module().current_stream()
@@ -397,14 +417,19 @@ class BreakableCUDAGraph:
                 self._hicache_graph_events.bind(
                     self._segments, self._hicache_wait_nodes
                 )
+            empty_segments = self._empty_segments
             for i, seg in enumerate(self._segments):
-                seg.replay()
+                if not empty_segments or i not in empty_segments:
+                    seg.replay()
                 if i < len(self._break_fns):
                     self._break_fns[i]()
         finally:
             _current_stream_var.reset(token)
 
     def _append_segment(self, graph, needs_instantiate: bool) -> None:
+        idx = len(self._segments)
+        if _is_empty_cuda_graph(graph):
+            self._empty_segments.add(idx)
         if self._deduped_cuda_graph is not None:
             self._segments.append(self._deduped_cuda_graph.register(graph))
             return
@@ -426,6 +451,7 @@ class BreakableCUDAGraph:
         self._segments.clear()
         self._break_fns.clear()
         self._hicache_wait_nodes.clear()
+        self._empty_segments.clear()
 
 
 class BreakableCUDAGraphCapture:
@@ -539,6 +565,10 @@ class BreakableCUDAGraphCapture:
             except TypeError:
                 graph = graph_cls()
                 self._current_graph_needs_instantiate = False
+        elif _is_cuda and rt is not None and self._segment_graph_factory is None:
+            # Retain the raw graph so emptiness can be checked via node count.
+            graph = graph_cls(keep_graph=True)
+            self._current_graph_needs_instantiate = True
         elif self._segment_graph_factory is not None:
             graph = self._segment_graph_factory()
             self._current_graph_needs_instantiate = False
