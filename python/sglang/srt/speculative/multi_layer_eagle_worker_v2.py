@@ -57,6 +57,7 @@ from sglang.srt.speculative.eagle_info import (
     EagleVerifyInput,
 )
 from sglang.srt.speculative.eagle_utils import (
+    _eagle_prefill_tail_tokens,
     default_tree_mask_mode,
     get_draft_recurrent_hidden_state_spec,
     organize_draft_results,
@@ -116,6 +117,19 @@ def _rotate_mm_input_embeds(
     extend_seq_lens: torch.Tensor,
     extend_seq_lens_cpu: Optional[list[int]] = None,
 ) -> torch.Tensor:
+    if (
+        mm_input_embeds.is_cuda
+        and mm_input_embeds.is_contiguous()
+        and extend_start_loc.is_cuda
+        and extend_seq_lens.is_cuda
+    ):
+        from sglang.kernels.ops.speculative.multi_layer_eagle import (
+            rotate_mm_input_embeds,
+        )
+
+        return rotate_mm_input_embeds(
+            mm_input_embeds, extend_start_loc, extend_seq_lens
+        )
     rotated = torch.empty_like(mm_input_embeds)
     if extend_seq_lens_cpu is not None:
         start = 0
@@ -717,13 +731,14 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         self._apply_deferred_mamba_init_to_draft_pools(forward_batch)
 
         # Construct input_ids
-        # TODO: same chunked-prefill chain divergence as PR #26329.
         if not batch.forward_mode.is_idle():
+            # Chunked-prefill-aware tail tokens (matches eagle_worker_v2 / PR #26329).
+            tail_tokens = _eagle_prefill_tail_tokens(batch, next_token_ids)
             rotate_input_ids(
                 forward_batch.input_ids,
                 forward_batch.extend_start_loc,
                 forward_batch.extend_seq_lens,
-                next_token_ids,
+                tail_tokens,
             )
             if self.draft_consumes_mm_input_embeds and mm_input_embeds is not None:
                 forward_batch.mm_input_embeds = _rotate_mm_input_embeds(

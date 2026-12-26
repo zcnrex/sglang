@@ -797,3 +797,132 @@ def fill_draft_extend_prepare_buffers_native(
 
     if src_hidden_states is not None:
         hidden_states[:num_tokens].copy_(src_hidden_states)
+
+
+@triton.jit
+def _rotate_mm_input_embeds_kernel(
+    src_ptr,
+    dst_ptr,
+    extend_start_loc_ptr,
+    extend_seq_lens_ptr,
+    row_stride,
+    hidden_dim,
+    BLOCK_H: tl.constexpr,
+):
+    req_id = tl.program_id(0)
+    h_blk = tl.program_id(1)
+    start_loc = tl.load(extend_start_loc_ptr + req_id).to(tl.int64)
+    seq_len = tl.load(extend_seq_lens_ptr + req_id).to(tl.int64)
+    num_shift = seq_len - 1
+    if num_shift <= 0:
+        return
+    h_offs = h_blk * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = h_offs < hidden_dim
+    for t in range(0, num_shift):
+        src_off = (start_loc + t + 1) * row_stride + h_offs
+        dst_off = (start_loc + t) * row_stride + h_offs
+        val = tl.load(src_ptr + src_off, mask=h_mask)
+        tl.store(dst_ptr + dst_off, val, mask=h_mask)
+
+
+def rotate_mm_input_embeds(
+    mm_input_embeds: torch.Tensor,
+    extend_start_loc: torch.Tensor,
+    extend_seq_lens: torch.Tensor,
+) -> torch.Tensor:
+    """Shift multimodal embeddings left by 1 per request in a single launch.
+
+    Leaves each request's final slot uninitialized (overwritten by the draft
+    model's own token embedding lookup).
+    """
+    rotated = torch.empty_like(mm_input_embeds)
+    bs = extend_seq_lens.shape[0]
+    total_rows = mm_input_embeds.shape[0]
+    if bs == 0 or total_rows == 0:
+        return rotated
+    src_2d = mm_input_embeds.view(total_rows, -1)
+    dst_2d = rotated.view(total_rows, -1)
+    hidden_dim = src_2d.shape[1]
+    block_h = min(triton.next_power_of_2(hidden_dim), 1024)
+    grid = (bs, triton.cdiv(hidden_dim, block_h))
+    _rotate_mm_input_embeds_kernel[grid](
+        src_2d,
+        dst_2d,
+        extend_start_loc,
+        extend_seq_lens,
+        src_2d.stride(0),
+        hidden_dim,
+        BLOCK_H=block_h,
+        num_warps=4 if block_h <= 512 else 8,
+    )
+    return rotated
+
+
+@triton.jit
+def _grouped_rmsnorm3_direct_kernel(
+    x_ptr,
+    w0_ptr,
+    w1_ptr,
+    w2_ptr,
+    out_ptr,
+    x_row_stride,
+    out_row_stride,
+    group_dim,
+    eps,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    g = tl.program_id(1)
+    w_ptr = tl.where(g == 0, w0_ptr, tl.where(g == 1, w1_ptr, w2_ptr))
+    base_off = g.to(tl.int64) * group_dim
+    sum_sq = tl.zeros((BLOCK,), dtype=tl.float32)
+    for col_start in range(0, group_dim, BLOCK):
+        cols = col_start + tl.arange(0, BLOCK)
+        mask = cols < group_dim
+        x = tl.load(
+            x_ptr + row * x_row_stride + base_off + cols, mask=mask, other=0.0
+        ).to(tl.float32)
+        sum_sq += x * x
+    inv_rms = tl.rsqrt(tl.sum(sum_sq, axis=0) / group_dim + eps)
+    for col_start in range(0, group_dim, BLOCK):
+        cols = col_start + tl.arange(0, BLOCK)
+        mask = cols < group_dim
+        x = tl.load(
+            x_ptr + row * x_row_stride + base_off + cols, mask=mask, other=0.0
+        ).to(tl.float32)
+        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        y = (x * inv_rms * w).to(out_ptr.dtype.element_ty)
+        tl.store(out_ptr + row * out_row_stride + base_off + cols, y, mask=mask)
+
+
+def grouped_rmsnorm3_direct(
+    hidden_states: torch.Tensor,
+    w0: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """Normalize 3 contiguous feature chunks directly into one output buffer.
+
+    Eliminates per-chunk RMSNorm intermediates and the trailing ``torch.cat``.
+    """
+    m, total_dim = hidden_states.shape
+    group_dim = total_dim // 3
+    out = torch.empty_like(hidden_states)
+    if m == 0:
+        return out
+    block = min(triton.next_power_of_2(group_dim), 4096)
+    _grouped_rmsnorm3_direct_kernel[(m, 3)](
+        hidden_states,
+        w0,
+        w1,
+        w2,
+        out,
+        hidden_states.stride(0),
+        out.stride(0),
+        group_dim,
+        eps,
+        BLOCK=block,
+        num_warps=4 if block <= 1024 else 8,
+    )
+    return out

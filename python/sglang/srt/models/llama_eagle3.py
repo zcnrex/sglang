@@ -240,11 +240,29 @@ class LlamaModel(nn.Module):
             if self.input_norm is not None:
                 hidden_states = self.input_norm(hidden_states)
             if self.fc_norm is not None:
-                chunks = hidden_states.chunk(self.num_aux_hidden_states, dim=-1)
-                hidden_states = torch.cat(
-                    [norm(chunk) for norm, chunk in zip(self.fc_norm, chunks)],
-                    dim=-1,
-                )
+                if (
+                    self.num_aux_hidden_states == 3
+                    and hidden_states.is_cuda
+                    and hidden_states.ndim == 2
+                    and hidden_states.stride(-1) == 1
+                ):
+                    from sglang.kernels.ops.speculative.multi_layer_eagle import (
+                        grouped_rmsnorm3_direct,
+                    )
+
+                    hidden_states = grouped_rmsnorm3_direct(
+                        hidden_states,
+                        self.fc_norm[0].weight,
+                        self.fc_norm[1].weight,
+                        self.fc_norm[2].weight,
+                        self.fc_norm[0].variance_epsilon,
+                    )
+                else:
+                    chunks = hidden_states.chunk(self.num_aux_hidden_states, dim=-1)
+                    hidden_states = torch.cat(
+                        [norm(chunk) for norm, chunk in zip(self.fc_norm, chunks)],
+                        dim=-1,
+                    )
             hidden_states = self.fc(hidden_states)
 
         # idle batch
