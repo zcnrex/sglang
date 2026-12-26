@@ -367,6 +367,51 @@ class SchedulerWeightUpdaterManager:
                 recv_req.serialized_named_tensors
             )
             runners = self._select_runners(recv_req.selector)
+            load_format = recv_req.load_format
+            # Decide participation uniformly across ranks (including PP stages
+            # with no selected runners) so control_request_all_gather_object
+            # cannot hang if only active ranks have packed HC weights.
+            target_loaders = (
+                self.tp_worker.model_runner.weight_updater.custom_weight_loaders
+            )
+            check_direct = load_format == "direct" or (
+                load_format is not None and load_format in target_loaders
+            )
+            if check_direct:
+                from sglang.srt.model_executor.model_runner_components.weight_updater import (
+                    _direct_weight_update_error,
+                    _is_direct_weight_loader,
+                )
+
+                direct_error: Optional[str] = None
+                for _, runner in runners:
+                    if _is_direct_weight_loader(
+                        load_format, runner.weight_updater.custom_weight_loaders
+                    ):
+                        if err := _direct_weight_update_error(
+                            runner.weight_updater.get_model()
+                        ):
+                            direct_error = err
+                            break
+                errors = [
+                    e
+                    for e in control_request_all_gather_object(direct_error)
+                    if e is not None
+                ]
+                err_msg: Optional[str] = errors[0] if errors else None
+                # Also coordinate across PP stages so an earlier stage cannot
+                # commit direct writes when only a later stage holds packed HC weights.
+                pp_group = get_parallel().pp_group
+                if pp_group is not None and pp_group.world_size > 1:
+                    per_stage = [None] * pp_group.world_size
+                    torch.distributed.all_gather_object(
+                        per_stage, err_msg, group=pp_group.cpu_group
+                    )
+                    err_msg = next((e for e in per_stage if e is not None), None)
+                if err_msg is not None:
+                    return UpdateWeightsFromTensorReqOutput(
+                        success=False, message=err_msg
+                    )
             if error := self._derived_copy_write_error(
                 runners, named_tensors, recv_req.load_format, recv_req.selector
             ):

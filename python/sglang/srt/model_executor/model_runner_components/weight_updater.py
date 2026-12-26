@@ -112,6 +112,19 @@ def derived_weight_copy_names(model: torch.nn.Module) -> frozenset:
     )
 
 
+def _is_direct_weight_loader(
+    load_format: Optional[str], custom_weight_loaders: List[str]
+) -> bool:
+    """Whether ``load_format`` resolves to the direct parameter-copy loader."""
+    if load_format == "direct":
+        return True
+    return (
+        load_format is not None
+        and load_format in custom_weight_loaders
+        and dynamic_import(load_format) is _model_load_weights_direct
+    )
+
+
 def _direct_weight_update_error(model: torch.nn.Module) -> Optional[str]:
     """Direct updates skip the model's ``load_weights`` and ``post_load_weights``,
     so buffers those hooks rebuild in place would keep serving the old weights."""
@@ -479,7 +492,9 @@ class WeightUpdater:
         load_format: Optional[str] = None,
     ):
         error = _unsupported_derived_weight_cache_error(self.get_model())
-        if error is None and load_format == "direct":
+        if error is None and _is_direct_weight_loader(
+            load_format, self.custom_weight_loaders
+        ):
             error = _direct_weight_update_error(self.get_model())
         if error is not None:
             return False, error
@@ -521,6 +536,9 @@ class WeightUpdater:
             custom_loader = dynamic_import(load_format)
             with _partial_weight_update_scope():
                 custom_loader(self.get_model(), named_tensors)
+            from sglang.srt.layers.hyperconnection import prepare_hc_weights
+
+            prepare_hc_weights(self.get_model(), refresh_only=True)
         elif load_format is None:
             with _partial_weight_update_scope():
                 self.get_model().load_weights(named_tensors)
