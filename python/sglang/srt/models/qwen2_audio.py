@@ -108,14 +108,29 @@ class Qwen2AudioForConditionalGeneration(nn.Module):
         )
 
         audio_embeds = self.audio_tower(input_features).last_hidden_state
-        audio_feature_lens = torch.cat([item.audio_feature_lens for item in items]).to(
-            audio_embeds.device
+        audio_feature_lens = torch.cat([item.audio_feature_lens for item in items])
+        num_clips, max_frames = audio_embeds.shape[:2]
+        # Align lengths to encoded clip rows (chunked prefill may pass extra lengths)
+        # and slice with host-known ints to avoid blocking H2D and boolean-index syncs.
+        if audio_feature_lens.numel() < num_clips:
+            raise ValueError(
+                f"Expected at least {num_clips} audio_feature_lens entries, "
+                f"got {audio_feature_lens.numel()}."
+            )
+        clip_lens = [
+            max(0, min(int(length), max_frames))
+            for length in audio_feature_lens[:num_clips].tolist()
+        ]
+        # Compact valid frames before projecting to skip padded-frame GEMMs.
+        valid_embeds = (
+            torch.cat(
+                [audio_embeds[i, :length] for i, length in enumerate(clip_lens)],
+                dim=0,
+            )
+            if num_clips > 0
+            else audio_embeds.new_empty((0, audio_embeds.shape[-1]))
         )
-        # Compact valid frames before projecting to skip padded-frame GEMMs and
-        # per-clip .item() device syncs.
-        frame_idx = torch.arange(audio_embeds.shape[1], device=audio_embeds.device)
-        valid_mask = frame_idx.unsqueeze(0) < audio_feature_lens.unsqueeze(1)
-        return self.multi_modal_projector(audio_embeds[valid_mask])
+        return self.multi_modal_projector(valid_embeds)
 
     def forward(
         self,
