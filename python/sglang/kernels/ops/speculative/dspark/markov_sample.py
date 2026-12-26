@@ -12,8 +12,9 @@ from triton.language.extra import libdevice
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
-from sglang.srt.utils import is_hip, is_npu
+from sglang.srt.utils import is_cuda, is_hip, is_npu
 
+_is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
 
@@ -697,9 +698,11 @@ class MarkovSampleStep:
             full = gather_logits(local)[:, : logits_out.shape[1]]
             gathered = launch(full, None, width=full.shape[1], store=logits_out)
         else:
-            # Kept shards on ROCm: candidate rows of 16-byte multiples, which aiter's
-            # all-gather requires.
-            keeps_shard = _is_hip and gather is not None and logits_out is not None
+            # Kept shards: candidate rows of 16-byte multiples, which aligned
+            # all-gather collectives require (aiter on ROCm, NVLink push on CUDA).
+            keeps_shard = (
+                (_is_hip or _is_cuda) and gather is not None and logits_out is not None
+            )
             partial = launch(
                 base_logits,
                 bias,
