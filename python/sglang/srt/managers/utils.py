@@ -168,6 +168,68 @@ class PinnedSmallD2HRing:
         tensor.record_stream(stream)
         return host
 
+    def copy_many(
+        self,
+        slot_idx: int,
+        name: str,
+        tensors: List[torch.Tensor],
+        stream,
+    ) -> List[torch.Tensor]:
+        """Pack multiple small same-dtype contiguous CUDA tensors into one
+        device buffer and copy them to host in a single pinned async D2H."""
+        if len(tensors) <= 1:
+            return [
+                self.copy(slot_idx, name, t, stream) if tensors else t for t in tensors
+            ]
+        first = tensors[0]
+        dev = first.device
+        dtype = first.dtype
+        dev_type = dev.type
+        pin_ok = self._pin_available.get(dev_type)
+        if pin_ok is None:
+            pin_ok = is_pin_memory_available(dev)
+            self._pin_available[dev_type] = pin_ok
+        total_numel = sum(t.numel() for t in tensors)
+        if (
+            dev_type == "cpu"
+            or not pin_ok
+            or total_numel > self._MAX_NUMEL
+            or not all(
+                t.device == dev and t.dtype == dtype and t.is_contiguous()
+                for t in tensors
+            )
+        ):
+            return [
+                self.copy(slot_idx, f"{name}_{i}", t, stream)
+                for i, t in enumerate(tensors)
+            ]
+        packed = torch.cat([t.reshape(-1) for t in tensors])
+        for t in tensors:
+            t.record_stream(stream)
+        key = (name, dtype)
+        ring = self._slots.get(key)
+        if ring is None:
+            cap = max(total_numel, 64)
+            ring = [
+                torch.empty((cap,), dtype=dtype, pin_memory=True)
+                for _ in range(self._RING_SIZE)
+            ]
+            self._slots[key] = ring
+        buf = ring[slot_idx]
+        if buf.numel() < total_numel:
+            buf = torch.empty((total_numel,), dtype=dtype, pin_memory=True)
+            ring[slot_idx] = buf
+        host = buf[:total_numel]
+        host.copy_(packed, non_blocking=True)
+        packed.record_stream(stream)
+        views: List[torch.Tensor] = []
+        offset = 0
+        for t in tensors:
+            n = t.numel()
+            views.append(host[offset : offset + n].view(t.shape))
+            offset += n
+        return views
+
 
 class PrefillDraftHostRows(msgspec.Struct, frozen=True, kw_only=True):
     """Host copies of a PD prefill result's EAGLE draft rows, one row per request."""
@@ -384,21 +446,28 @@ class GenerationBatchResult:
                 self.dllm_decision_ready.record()
         if pinned_ring is not None and copy_stream is not None:
             slot_idx = pinned_ring.next_slot()
-            self.next_token_ids = pinned_ring.copy(
-                slot_idx, "next_token_ids", self.next_token_ids, copy_stream
+            tail_tensors = [
+                t
+                for t in (
+                    self.next_token_ids,
+                    self.accept_lens,
+                    self.block_accept_lens,
+                    self.cap_lens,
+                )
+                if t is not None
+            ]
+            copied = iter(
+                pinned_ring.copy_many(
+                    slot_idx, "verify_tail", tail_tensors, copy_stream
+                )
             )
+            self.next_token_ids = next(copied)
             if self.accept_lens is not None:
-                self.accept_lens = pinned_ring.copy(
-                    slot_idx, "accept_lens", self.accept_lens, copy_stream
-                )
+                self.accept_lens = next(copied)
             if self.block_accept_lens is not None:
-                self.block_accept_lens = pinned_ring.copy(
-                    slot_idx, "block_accept_lens", self.block_accept_lens, copy_stream
-                )
+                self.block_accept_lens = next(copied)
             if self.cap_lens is not None:
-                self.cap_lens = pinned_ring.copy(
-                    slot_idx, "cap_lens", self.cap_lens, copy_stream
-                )
+                self.cap_lens = next(copied)
         else:
             self.next_token_ids = _async_d2h(self.next_token_ids)
 
