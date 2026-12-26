@@ -167,7 +167,7 @@ class KDAPrefillGraphMetadata(msgspec.Struct, frozen=True):
         packed = torch.zeros(sum(sizes), dtype=torch.int32, device=device)
         views = torch.split(packed, sizes)
         total_host = sum(sizes)
-        if device.type == "cuda":
+        if packed.is_cuda:
             host_ring = (
                 torch.zeros(total_host, dtype=torch.int32, pin_memory=True),
                 torch.zeros(total_host, dtype=torch.int32, pin_memory=True),
