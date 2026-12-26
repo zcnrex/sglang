@@ -199,6 +199,7 @@ class PagedIndexerMetadata:
     # schedule is varlen, else None; a shorter last chunk takes its prefix.
     deep_gemm_indices: Any = field(init=False, repr=False, default=None)
     # Use SM100 BLOCK_Q=6 JIT paged MQA logits when varlen groups 5..6 query rows/request.
+    index_n_heads: Optional[int] = None
     use_bq6_mqa: bool = field(init=False, repr=False, default=False)
     topk_metadata: torch.Tensor = field(init=False, repr=False)
     nonpaged_plan: Optional[NonPagedIndexerPlan] = field(
@@ -281,7 +282,8 @@ class PagedIndexerMetadata:
                 )
                 if (
                     not self.force_deep_gemm_metadata
-                    and self.compressed_page_size == 64
+                    and self.compressed_page_size in (64, 128)
+                    and self.index_n_heads == 32
                     and group in (5, 6)
                 ):
                     from sglang.kernels.ops.attention.dsv4.paged_mqa_logits_bq6 import (

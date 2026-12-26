@@ -1460,6 +1460,7 @@ class DeepseekV4AttnBackend(
             selector=low_ratio_topk_selector,
         )
         self.index_topk = getattr(cfg, "index_topk", DEFAULT_INDEX_TOPK)
+        self.index_n_heads = int(cfg.index_n_heads)
         self.full_topk_indexer = make_full_topk_indexer(
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
@@ -1727,6 +1728,7 @@ class DeepseekV4AttnBackend(
             rows_per_request=rows_per_request,
             # The dsv41 low-ratio indexers call deep_gemm_fp4_paged_mqa_logits.
             deep_gemm_varlen=compress_ratio != 4 and deep_gemm_paged_varlen(),
+            index_n_heads=self.index_n_heads,
         )
 
     def init_forward_metadata_decode(

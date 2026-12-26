@@ -121,6 +121,24 @@ SGL_DEVICE void st_global_low_bf16(bf16_t* const ptr, bf16x2_t const val) {
   asm volatile("st.global.u16 [%0], %1;" ::"l"(ptr), "h"(lo) : "memory");
 }
 
+SGL_DEVICE void cp_async_bulk_tensor_2d_hint(
+    void* const dst,
+    CUtensorMap const* const tmap,
+    int32_t const x,
+    int32_t const y,
+    uint64_t* const bar,
+    uint64_t const policy) {
+  asm volatile(
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
+      "[%0], [%1, {%2, %3}], [%4], %5;" ::"r"(ptx::to_shared(dst)),
+      "l"(tmap),
+      "r"(x),
+      "r"(y),
+      "r"(ptx::to_shared(bar)),
+      "l"(policy)
+      : "memory");
+}
+
 SGL_DEVICE void cp_async_bulk_tensor_3d_hint(
     void* const dst,
     CUtensorMap const* const tmap,
@@ -201,6 +219,7 @@ struct Task {
   bool single_q_block;
 };
 
+template <uint32_t kPageKV = 64u>
 struct RequestInfo {
   uint32_t q_token_start;
   uint32_t num_q_tokens;
@@ -238,7 +257,9 @@ struct RequestInfo {
   }
 };
 
+template <uint32_t kPageKV = 64u>
 struct Scheduler {
+  static constexpr uint32_t kNumPagesPerSplit = kSplitKV / kPageKV;
   uint32_t num_q_tokens_total;
   uint32_t const* context_lens;
   uint32_t const* indices;
@@ -247,7 +268,7 @@ struct Scheduler {
   uint32_t end_q_token_idx;
   uint32_t end_kv_split_idx;
 
-  RequestInfo current;
+  RequestInfo<kPageKV> current;
   uint32_t current_kv_split_base;
   uint32_t current_q_block;
 
@@ -270,7 +291,7 @@ struct Scheduler {
     current_kv_split_base = start.y;
     current_q_block = 0u;
     if (has_work()) {
-      current = RequestInfo::from_q_token(start.x, num_q_tokens_total, context_lens, indices);
+      current = RequestInfo<kPageKV>::from_q_token(start.x, num_q_tokens_total, context_lens, indices);
     }
   }
 
@@ -301,7 +322,8 @@ struct Scheduler {
         current.q_token_start += current.num_q_tokens;
         current_kv_split_base = 0u;
         if (has_work()) {
-          current = RequestInfo::from_q_token(current.q_token_start, num_q_tokens_total, context_lens, indices);
+          current =
+              RequestInfo<kPageKV>::from_q_token(current.q_token_start, num_q_tokens_total, context_lens, indices);
         }
       }
     }
@@ -508,8 +530,11 @@ __global__ __launch_bounds__(kNumThreadsMeta, 1) void sm100_fp4_paged_mqa_logits
   }
 }
 
+template <uint32_t kPageKV>
 __global__ __launch_bounds__(kNumThreads, 1) void sm100_fp4_paged_mqa_logits_bq6_kernel(
     __grid_constant__ PagedMqaBq6Params const params) {
+  constexpr uint32_t kNumPagesPerSplit = kSplitKV / kPageKV;
+  static_assert(kNumPagesPerSplit == 2u || kNumPagesPerSplit == 4u);
   uint32_t const sm_idx = blockIdx.x;
   uint32_t const warp_id = threadIdx.x >> 5u;
   uint32_t const lane_id = threadIdx.x & 31u;
@@ -562,7 +587,7 @@ __global__ __launch_bounds__(kNumThreads, 1) void sm100_fp4_paged_mqa_logits_bq6
   auto const reuses_kv = [](Task const& t) -> bool { return t.kv_shared_with_prev && t.num_kv_splits == kNumKVStages; };
 
   auto const produce_kv = [&]<bool kIsSFProducer>() {
-    Scheduler sched(sm_idx, params);
+    Scheduler<kPageKV> sched(sm_idx, params);
     Ring<kNumQStages> q_ring;
     Ring<kNumKVStages> kv_ring;
     uint64_t const evict_first = ptx::createpolicy_evict_first();
@@ -630,10 +655,23 @@ __global__ __launch_bounds__(kNumThreads, 1) void sm100_fp4_paged_mqa_logits_bq6
         if (warp::elect_one_lane()) {
           ptx::mbar_wait_parity(&smem.empty_kv_bar[ks], kp ^ 1u);
           if constexpr (kIsSFProducer) {
-            int4 const coords = make_int4(page_coords[0], page_coords[1], page_coords[2], page_coords[3]);
-            tma_gather4_hint(smem.smem_sf_kv[ks], &params.tmap_sf_kv, 0, coords, &smem.full_sf_kv_bar[ks], kv_policy);
+            if constexpr (kNumPagesPerSplit == 4u) {
+              int4 const coords = make_int4(page_coords[0], page_coords[1], page_coords[2], page_coords[3]);
+              tma_gather4_hint(smem.smem_sf_kv[ks], &params.tmap_sf_kv, 0, coords, &smem.full_sf_kv_bar[ks], kv_policy);
+            } else {
+#pragma unroll
+              for (uint32_t p = 0u; p < kNumPagesPerSplit; ++p) {
+                cp_async_bulk_tensor_2d_hint(
+                    smem.smem_sf_kv[ks] + p * kPageKV,
+                    &params.tmap_sf_kv,
+                    0,
+                    page_coords[p],
+                    &smem.full_sf_kv_bar[ks],
+                    kv_policy);
+              }
+            }
             ptx::mbar_arrive_expect_tx(&smem.full_sf_kv_bar[ks], kNumSFKV * static_cast<uint32_t>(sizeof(uint32_t)));
-            // Share KV TMA issue: SF producer issues page 0, KV producer issues pages 1..3.
+            // Share KV TMA issue: SF producer issues page 0, KV producer issues pages 1..kNumPagesPerSplit-1.
             cp_async_bulk_tensor_3d_hint(
                 smem.smem_kv[ks], &params.tmap_kv, 0, 0, page_coords[0], &smem.full_kv_bar[ks], kv_policy);
             ptx::mbar_arrive_expect_tx(&smem.full_kv_bar[ks], kPageKV * kKeyBytes);
@@ -665,7 +703,7 @@ __global__ __launch_bounds__(kNumThreads, 1) void sm100_fp4_paged_mqa_logits_bq6
     produce_kv.template operator()<false>();
   } else if (warp_id == kSpecWarpStart + 2u) {
     setmaxnreg_dec<kSpecRegs>();
-    Scheduler sched(sm_idx, params);
+    Scheduler<kPageKV> sched(sm_idx, params);
     Ring<kNumQStages> q_ring;
     Ring<kNumKVStages> kv_ring;
     Task task;
@@ -733,7 +771,7 @@ __global__ __launch_bounds__(kNumThreads, 1) void sm100_fp4_paged_mqa_logits_bq6
       auto const a_desc_0 = tcgen05::make_desc_kmajor_sw64(smem.smem_kv[0]);
       auto const b_desc_0 = tcgen05::make_desc_kmajor_sw64(smem.smem_q[0]);
 
-      Scheduler sched(sm_idx, params);
+      Scheduler<kPageKV> sched(sm_idx, params);
       Ring<kNumQStages> q_ring;
       Ring<kNumKVStages> kv_ring;
       uint32_t tmem_phase = 0u;
@@ -783,7 +821,7 @@ __global__ __launch_bounds__(kNumThreads, 1) void sm100_fp4_paged_mqa_logits_bq6
 
     uint32_t const wg_idx = warp_id >> 2u;
     uint32_t const math_tid = warp_id * 32u + lane_id;
-    Scheduler sched(sm_idx, params);
+    Scheduler<kPageKV> sched(sm_idx, params);
     Ring<kNumQStages> q_ring;
     uint32_t tmem_phase = 0u;
 
@@ -951,8 +989,9 @@ struct SM100Fp4PagedMqaBq6Kernel {
             static_cast<uint32_t*>(schedule_meta.data_ptr()));
   }
 
-  static void
-  run(tvm::ffi::TensorView const q_fp4,
+  template <uint32_t kPageKV>
+  static void run_impl(
+      tvm::ffi::TensorView const q_fp4,
       tvm::ffi::TensorView const q_sf,
       tvm::ffi::TensorView const kv_cache,
       tvm::ffi::TensorView const weights,
@@ -977,7 +1016,7 @@ struct SM100Fp4PagedMqaBq6Kernel {
         .ensure_alignment(16)
         .verify(q_fp4);
     TensorMatcher({M, impl::kNumHeads}).with_dtype<int32_t>().with_device(device_).ensure_alignment(16).verify(q_sf);
-    TensorMatcher({P, impl::kPageKV, 1, impl::kKeyBytes + 4u})
+    TensorMatcher({P, kPageKV, 1, impl::kKeyBytes + 4u})
         .with_strides({-1, static_cast<int64_t>(impl::kKeyBytes + 4u), static_cast<int64_t>(impl::kKeyBytes + 4u), 1})
         .with_dtype<uint8_t>()
         .with_device(device_)
@@ -995,12 +1034,12 @@ struct SM100Fp4PagedMqaBq6Kernel {
     uint32_t const num_q = static_cast<uint32_t>(M.unwrap());
     uint64_t const num_pages = static_cast<uint64_t>(P.unwrap());
     uint64_t const page_stride_bytes = static_cast<uint64_t>(kv_cache.stride(0));
-    CHECK_HOST(page_stride_bytes >= impl::kPageKV * (impl::kKeyBytes + 4u));
+    CHECK_HOST(page_stride_bytes >= kPageKV * (impl::kKeyBytes + 4u));
     CHECK_HOST(page_stride_bytes % 16u == 0u);
     CHECK_HOST(LS.unwrap() % impl::kSplitKV == 0);
 
     uint8_t const* const kv_base = static_cast<uint8_t const*>(kv_cache.data_ptr());
-    uint8_t const* const sf_kv_base = kv_base + impl::kPageKV * impl::kKeyBytes;
+    uint8_t const* const sf_kv_base = kv_base + kPageKV * impl::kKeyBytes;
 
     impl::PagedMqaBq6Params params{};
     params.tmap_q = tma::make_map(
@@ -1025,16 +1064,12 @@ struct SM100Fp4PagedMqaBq6Kernel {
     params.tmap_kv = tma::make_map(
         kv_base,
         CU_TENSOR_MAP_DATA_TYPE_UINT8,
-        {impl::kKeyBytes, impl::kPageKV, num_pages},
+        {impl::kKeyBytes, kPageKV, num_pages},
         {impl::kKeyBytes, page_stride_bytes},
-        {impl::kKeyBytes, impl::kPageKV, 1u},
+        {impl::kKeyBytes, kPageKV, 1u},
         {.swizzle = CU_TENSOR_MAP_SWIZZLE_64B});
     params.tmap_sf_kv = tma::make_map(
-        sf_kv_base,
-        CU_TENSOR_MAP_DATA_TYPE_INT32,
-        {impl::kPageKV, num_pages},
-        {page_stride_bytes},
-        {impl::kPageKV, 1u});
+        sf_kv_base, CU_TENSOR_MAP_DATA_TYPE_INT32, {kPageKV, num_pages}, {page_stride_bytes}, {kPageKV, 1u});
 
     params.context_lens = static_cast<uint32_t const*>(context_lens.data_ptr());
     params.indices = static_cast<uint32_t const*>(indices.data_ptr());
@@ -1046,13 +1081,35 @@ struct SM100Fp4PagedMqaBq6Kernel {
     params.block_table_stride = static_cast<uint32_t>(BT_S.unwrap());
 
     DLDevice const dev = device_.unwrap();
-    auto const kernel = impl::sm100_fp4_paged_mqa_logits_bq6_kernel;
+    auto const kernel = impl::sm100_fp4_paged_mqa_logits_bq6_kernel<kPageKV>;
     constexpr uint32_t kSmemBytes = static_cast<uint32_t>(sizeof(impl::SharedStorage));
     init_once(dev.device_id, [&] {
       runtime::set_max_dynamic_smem(kernel, kSmemBytes);
       return 0;
     });
     LaunchKernel(num_sms, impl::kNumThreads, dev, kSmemBytes).config({.use_pdl = true}).launch(kernel, params);
+  }
+
+  static void
+  run(tvm::ffi::TensorView const q_fp4,
+      tvm::ffi::TensorView const q_sf,
+      tvm::ffi::TensorView const kv_cache,
+      tvm::ffi::TensorView const weights,
+      tvm::ffi::TensorView const context_lens,
+      tvm::ffi::TensorView const block_table,
+      tvm::ffi::TensorView const indices,
+      tvm::ffi::TensorView const schedule_meta,
+      tvm::ffi::TensorView const logits,
+      uint32_t const num_sms) {
+    int64_t const page_kv = kv_cache.size(1);
+    if (page_kv == 64) {
+      run_impl<64u>(q_fp4, q_sf, kv_cache, weights, context_lens, block_table, indices, schedule_meta, logits, num_sms);
+    } else if (page_kv == 128) {
+      run_impl<128u>(
+          q_fp4, q_sf, kv_cache, weights, context_lens, block_table, indices, schedule_meta, logits, num_sms);
+    } else {
+      CHECK_HOST(false) << "SM100Fp4PagedMqaBq6Kernel supports page_kv 64 or 128, got " << page_kv;
+    }
   }
 };
 
