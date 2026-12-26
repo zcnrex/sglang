@@ -154,15 +154,31 @@ def _valid_knobs(knobs) -> bool:
     return isinstance(knobs, dict) and bool(knobs)
 
 
+def _create_workspace_group(mega, profiles):
+    create_group = getattr(mega, "create_workspace_group", None)
+    if create_group is None:
+        raise RuntimeError(
+            "SGLANG_FLASHINFER_MEGAMOE_SHARE_SCRATCH requires "
+            "FlashInfer with MoEEpMegaLayer.create_workspace_group support"
+        )
+    return create_group(profiles)
+
+
 class MegaMoeTunedForward:
-    """Own public workspace handles; FlashInfer pools their storage across layers.
+    """Manage workspace handles pooled across layers.
 
     The caller installs this for backends with prepared weights and default
     ``knobs=None``. Preparation must precede ordinary forwarding and capture.
     """
 
     def __init__(
-        self, bootstrap, fleet_params, backend, *, decode_max_tokens_per_rank=0
+        self,
+        bootstrap,
+        fleet_params,
+        backend,
+        *,
+        decode_max_tokens_per_rank=0,
+        share_scratch=False,
     ):
         if backend.megakernel.knobs is not None:
             raise ValueError("MegaMoE startup tuning requires knobs=None")
@@ -174,10 +190,11 @@ class MegaMoeTunedForward:
         self.workspaces: dict[int, Any] = {}
         self._fallback_used = False
         self._profile_capacities: tuple[int, ...] = ()
-        # Optional smaller profile for decode-only forwards when startup tuning
-        # does not run; 0 means none.
+        # Zero disables the untuned decode profile.
         self._decode_max_tokens_per_rank = decode_max_tokens_per_rank
         self._decode_workspace = None
+        self._main_workspace = None
+        self._share_scratch = share_scratch
 
     def _common_tokens(self, tensors) -> int:
         if self.bootstrap.world_size == 1:
@@ -192,25 +209,29 @@ class MegaMoeTunedForward:
         return max(counts, default=0)
 
     def _untuned_workspace(self, mega, tensors):
-        """The decode workspace if no DP rank extends and every rank fits, else None.
-
-        MegaMoE is a lockstep collective, so the choice reads only DP-synchronized
-        state; the token bound also keeps prefill-sized extend=False forwards out.
-        """
+        """Select the decode or main workspace using synchronized DP state."""
         if not self._decode_max_tokens_per_rank:
             return None
         if self._decode_workspace is None:
-            # Creation is an EP collective: every rank runs this first untuned
-            # forward eagerly, and startup tuning refuses to follow it.
-            self._decode_workspace = mega.create_workspace(
-                self._decode_max_tokens_per_rank
-            )
+            # All EP ranks create the handles on the first eager forward.
+            if self._share_scratch:
+                profiles = [
+                    {"max_tokens_per_rank": self._decode_max_tokens_per_rank},
+                    {"max_tokens_per_rank": self.fleet_params.max_tokens_per_rank},
+                ]
+                self._decode_workspace, self._main_workspace = _create_workspace_group(
+                    mega, profiles
+                )
+            else:
+                self._decode_workspace = mega.create_workspace(
+                    self._decode_max_tokens_per_rank
+                )
         from sglang.srt.layers.dp_attention import get_is_extend_in_batch
 
         if get_is_extend_in_batch():
-            return None
+            return self._main_workspace
         if self._common_tokens(tensors) > self._decode_max_tokens_per_rank:
-            return None
+            return self._main_workspace
         return self._decode_workspace
 
     @cached_property
@@ -279,32 +300,112 @@ class MegaMoeTunedForward:
             raise RuntimeError("MegaMoE autotune did not return its selected knobs")
         return knobs
 
-    def _prepare_profile(self, mega, tensors, capacity: int) -> None:
+    def _profile_knobs(self, make_inputs, capacity: int) -> dict:
         context = _active_context
         assert context is not None
         profile_key = f"{self._geometry_key}:{capacity}"
-        profile_inputs = _profile_inputs(
-            tensors, capacity, self.fleet_params.num_experts
-        )
-        # Rank zero decides whether every EP rank reuses or tunes this profile.
-        # The context records also deduplicate layers with the same geometry.
+        # Rank zero decides whether all EP ranks reuse or tune this profile.
         knobs = self._broadcast(
             context.lookup(profile_key) if self.bootstrap.rank == 0 else None
         )
         if not _valid_knobs(knobs):
+            err: Exception | None = None
+            profile_inputs = None
+            try:
+                profile_inputs = make_inputs()
+            except Exception as exc:
+                err = exc
+            if not self._all_ranks_ok(err is None):
+                raise err or RuntimeError(
+                    "MegaMoE profile input allocation failed on another EP rank"
+                )
             knobs = self._tune(profile_inputs, capacity)
+            del profile_inputs
             if self.bootstrap.rank == 0:
                 logger.info("MegaMoE tuned: capacity=%s, knobs=%s", capacity, knobs)
         context.publish(profile_key, knobs)
         # Restore tuple-valued knobs after AutoTuner's JSON round trip, as
         # FlashInfer's native cache loader does.
-        knobs = {
+        return {
             key: tuple(value) if isinstance(value, list) else value
             for key, value in knobs.items()
         }
-        workspace = mega.create_workspace(capacity, knobs=knobs)
-        mega.warmup(profile_inputs, workspace=workspace)
-        self.workspaces[capacity] = workspace
+
+    def _all_ranks_ok(self, local_ok: bool) -> bool:
+        if self.bootstrap.world_size == 1:
+            return local_ok
+        import torch.distributed as dist
+
+        if not dist.is_initialized():
+            return local_ok
+        from sglang.srt.runtime_context import get_parallel
+
+        # Use the CPU EP group so status exchange requires zero CUDA allocation
+        # even when a rank just hit GPU OOM in _profile_inputs().
+        cpu_group = get_parallel().moe_ep_group.cpu_group
+        flag = torch.tensor([1 if local_ok else 0], dtype=torch.int32)
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=cpu_group)
+        return bool(flag.item() == 1)
+
+    def _prepare_profiles(self, mega, tensors, capacities: list[int]) -> None:
+        num_experts = self.fleet_params.num_experts
+        workspaces = {}
+        profiles = []
+        share = self._share_scratch and len(capacities) > 1
+        pending_err: Exception | None = None
+        try:
+            for capacity in capacities:
+                inputs = None
+
+                def _make_inputs(cap=capacity):
+                    nonlocal inputs
+                    if inputs is None:
+                        inputs = _profile_inputs(tensors, cap, num_experts)
+                    return inputs
+
+                knobs = self._profile_knobs(_make_inputs, capacity)
+                if share:
+                    # FlashInfer 0.7.8 needs fixed knobs for the entire group.
+                    profiles.append({"max_tokens_per_rank": capacity, "knobs": knobs})
+                    inputs = None
+                else:
+                    workspace = mega.create_workspace(capacity, knobs=knobs)
+                    workspaces[capacity] = workspace
+                    try:
+                        ws_inputs = _make_inputs()
+                    except Exception as exc:
+                        pending_err = exc
+                        ws_inputs = None
+                    if not self._all_ranks_ok(pending_err is None):
+                        raise pending_err or RuntimeError(
+                            "MegaMoE profile input allocation failed on another EP rank"
+                        )
+                    mega.warmup(ws_inputs, workspace=workspace)
+                    del ws_inputs
+                    inputs = None
+            if share:
+                handles = _create_workspace_group(mega, profiles)
+                workspaces.update(zip(capacities, handles, strict=True))
+                for capacity, workspace in workspaces.items():
+                    try:
+                        ws_inputs = _profile_inputs(tensors, capacity, num_experts)
+                    except Exception as exc:
+                        pending_err = exc
+                        ws_inputs = None
+                    if not self._all_ranks_ok(pending_err is None):
+                        raise pending_err or RuntimeError(
+                            "MegaMoE profile input allocation failed on another EP rank"
+                        )
+                    mega.warmup(ws_inputs, workspace=workspace)
+                    del ws_inputs
+        except Exception:
+            # Workspace destruction is an EP collective; all ranks enter here
+            # together once _all_ranks_ok reports a rank-local allocation error.
+            for workspace in reversed(workspaces.values()):
+                workspace.destroy()
+            raise
+        self.workspaces = workspaces
+        self._profile_capacities = tuple(workspaces)
 
     def __call__(self, mega, tensors):
         context = _active_context
@@ -340,9 +441,7 @@ class MegaMoeTunedForward:
             # Keep small-N profiles bounded by decode, plus one prefill profile.
             capacities = set(_capacities(context.decode_num_tokens))
             capacities.add(context.prefill_num_tokens)
-            for capacity in sorted(capacities):
-                self._prepare_profile(mega, tensors, capacity)
-            self._profile_capacities = tuple(sorted(self.workspaces))
+            self._prepare_profiles(mega, tensors, sorted(capacities))
 
         count = self._common_tokens(tensors)
         index = bisect_left(self._profile_capacities, count)

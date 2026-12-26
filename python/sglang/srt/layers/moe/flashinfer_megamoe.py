@@ -356,6 +356,12 @@ def _ensure_flashinfer_megamoe_layer(
                 if with_decode_workspace
                 else 0
             ),
+            share_scratch=(
+                envs.SGLANG_FLASHINFER_MEGAMOE_SHARE_SCRATCH.get()
+                and not layer.is_draft
+                and not envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get()
+                and not envs.SGLANG_FLASHINFER_MEGAMOE_IN_KERNEL_FC2_REDUCE.get()
+            ),
         )
     else:
         layer._flashinfer_megamoe_forward = forward_megamoe
@@ -482,9 +488,23 @@ def ensure_nvfp4_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:
                 **config_kwargs,
             )
         else:
+            from flashinfer.moe_ep import FinalizeMode
+
+            # FlashInfer 0.7.8's shared-scratch validator requires DEFAULT
+            # finalization; CAKE auto-selection would reject the whole group.
+            nvfp4_extra = (
+                {"finalize_mode": FinalizeMode.DEFAULT}
+                if (
+                    envs.SGLANG_FLASHINFER_MEGAMOE_SHARE_SCRATCH.get()
+                    and not layer.is_draft
+                    and not in_kernel_reduce
+                )
+                else {}
+            )
             megakernel_config = Nvfp4CutedslMegaMoeConfig(
                 apply_topk_in_fc1=True,
                 enable_in_kernel_fc2_reduce=in_kernel_reduce,
+                **nvfp4_extra,
                 **config_kwargs,
             )
 

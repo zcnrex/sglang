@@ -588,6 +588,19 @@ def handle_a2a_moe(server_args: Any):
     if a2a_backend == "flashinfer_megamoe":
         validate_flashinfer_megamoe_model(server_args)
         validate_flashinfer_megamoe_envs()
+        if envs.SGLANG_FLASHINFER_MEGAMOE_SHARE_SCRATCH.get():
+            if cfg.enable_two_batch_overlap or cfg.enable_single_batch_overlap:
+                raise ValueError(
+                    "FlashInfer MegaMoE scratch sharing requires batch overlap to be disabled"
+                )
+            if envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get():
+                raise ValueError(
+                    "FlashInfer MegaMoE scratch sharing does not support NVFP4 W4A16 (use separate workspaces)."
+                )
+            if envs.SGLANG_FLASHINFER_MEGAMOE_IN_KERNEL_FC2_REDUCE.get():
+                raise ValueError(
+                    "FlashInfer MegaMoE scratch sharing requires in-kernel FC2 reduction to be disabled."
+                )
         if envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get():
             import torch
 
