@@ -262,14 +262,18 @@ class _SeqShard:
             and current_arch().is_sm(10, 3)
             and not is_deterministic_inference_enabled()
         )
-        # Reusing descriptors lowers the launch cost for aligned 4K batches.
-        # Prefer that kernel over the pull path when both are enabled.
+        # The fused kernel pads inside each shard, preserving ownership of
+        # real rows. Reuse descriptors by padded size to amortize setup.
         self._cache_rs = envs.SGLANG_OPT_ERGO_CACHE_RS_DESCRIPTORS.get()
+        aligned = self.rows >= 768 and self.rows % 128 == 0
+        cached = self._cache_rs and (
+            self.rows == 512
+            or (512 < self.rows <= 1024 and envs.SGLANG_OPT_ERGO_PADDED_GEMM_RS.get())
+        )
         self._fuse_gemm_rs = (
             envs.SGLANG_OPT_ERGO_GEMM_RS.get()
             and group.world_size == 8
-            and (self.rows >= 768 or (self._cache_rs and self.rows == 512))
-            and self.rows % 128 == 0
+            and (aligned or cached)
             and current_arch().is_sm(10, 3)
             and not is_deterministic_inference_enabled()
         )
@@ -1221,12 +1225,21 @@ class ErgoMoEFeedForward(nn.Module):
             shared, _ = self.shared_up_proj(hidden_states)
             shared, _ = self.shared_down_proj(relu2(shared, fast_math=False))
         if self.use_mega_moe:
-            routed = seq_shard.shard(
-                forward_ergo_mega_moe(
-                    self,
-                    all_rows[: seq_shard.num_tokens],
-                    forward_batch=forward_batch,
-                )
+            routed = forward_ergo_mega_moe(
+                self,
+                all_rows[: seq_shard.num_tokens],
+                forward_batch=forward_batch,
+                output_shard=seq_shard,
+                owner_only=(
+                    envs.SGLANG_OPT_ERGO_PREFILL_OWNER.get()
+                    and self.shard_shared_expert
+                    and forward_batch.forward_mode == ForwardMode.EXTEND
+                    and _ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS
+                    <= seq_shard.num_tokens
+                    <= 8192
+                    and current_arch().is_sm(10, 3)
+                    and not is_deterministic_inference_enabled()
+                ),
             )
         elif self.allreduce_ep:
             routed = seq_shard.reduce_scatter(

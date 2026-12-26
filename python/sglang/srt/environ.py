@@ -1998,16 +1998,22 @@ class Envs:
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
     # Overlap Ergo's local MegaMoE routing with its sharded shared expert.
     SGLANG_OPT_ERGO_MOE_OVERLAP = EnvBool(False)
+    # Keep prefill MoE outputs on the TP ranks that own their token rows.
+    SGLANG_OPT_ERGO_PREFILL_OWNER = EnvBool(False)
     # Read cached FP8 prefixes into BF16 scratch for Ergo global prefill.
     SGLANG_OPT_ERGO_FA4_PREFILL = EnvBool(False)
+    # Attend to a long prefix and the current causal chunk separately.
+    SGLANG_OPT_ERGO_FA4_SPLIT_PREFIX = EnvBool(False)
     # Reduce global attention split counts for larger Ergo verification batches.
     SGLANG_OPT_ERGO_ADAPTIVE_KV_SPLITS = EnvBool(False)
     # Gather target and draft vocabulary shards by multicast during graph replay.
     SGLANG_OPT_ERGO_MULTICAST_LOGITS = EnvBool(False)
     # Fuse large BF16 prefill projections and TP8 reduce-scatter on B300.
     SGLANG_OPT_ERGO_GEMM_RS = EnvBool(False)
-    # Reuse stable CUTLASS workspace bindings on aligned Ergo prefill projections.
+    # Reuse stable CUTLASS workspace bindings on Ergo prefill projections.
     SGLANG_OPT_ERGO_CACHE_RS_DESCRIPTORS = EnvBool(False)
+    # Allow the fused projection to pad each shard to a full tile.
+    SGLANG_OPT_ERGO_PADDED_GEMM_RS = EnvBool(False)
     # Reduce smaller BF16 Ergo prefill projections via FP32 multicast sums.
     SGLANG_OPT_ERGO_PULL_RS = EnvBool(False)
     # Use a symmetric gather buffer for TP8 Ergo prefill.

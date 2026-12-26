@@ -177,6 +177,7 @@ class ErgoPrefillPlan:
     """One dense BF16 KV sequence per request, shared across global layers."""
 
     _logged = False
+    _logged_split = False
 
     slots: torch.Tensor
     spans: tuple[tuple[int, int], ...]
@@ -187,6 +188,7 @@ class ErgoPrefillPlan:
     max_q: int
     max_kv: int
     num_splits: int = 0
+    split_prefix: bool = False
 
     @classmethod
     def prepare(cls, batch, slots, scratch, qo_indptr, prefix_indptr):
@@ -250,6 +252,19 @@ class ErgoPrefillPlan:
             and min(prefix) >= 90_000
             and max(prefix) >= 2 * min(prefix)
         )
+        # Only a single long chunk amortizes the second FA4 call and merge.
+        # The enclosing backend already restricts this plan to eager SM100.
+        split_prefix = (
+            bs == 1
+            and n_prefix >= 98_304
+            and 6108 <= n_q <= 8192
+            and envs.SGLANG_OPT_ERGO_FA4_SPLIT_PREFIX.get()
+            and not torch.compiler.is_compiling()
+            and not is_in_prefill_graph_scope()
+            and not is_in_tc_piecewise_cuda_graph()
+            and not torch.cuda.is_current_stream_capturing()
+            and cls._supports_two_cta()
+        )
         return cls(
             slots[:n_prefix],
             spans,
@@ -260,7 +275,17 @@ class ErgoPrefillPlan:
             max(extend),
             max(p + n for p, n in spans),
             num_splits=6 if split_kv else 0,
+            split_prefix=split_prefix,
         )
+
+    @staticmethod
+    def _supports_two_cta() -> bool:
+        # Follow FA4's CUDA version and environment exclusions. Keep varlen
+        # if the installed FA4 no longer exposes this scheduling decision.
+        from sglang.kernels.ops.attention.flash_attn.cute import utils
+
+        disabled = getattr(utils, "_get_disable_2cta_default", None)
+        return callable(disabled) and not disabled(is_fwd=True)
 
     def supports(self, layer, q, k, v, kv_cache):
         # Only the measured dense TP8 layout. An E4M3 value converts exactly
@@ -298,6 +323,13 @@ class ErgoPrefillPlan:
         from sglang.kernels.ops.kvcache.gather_fp8_prefix import gather_fp8_prefix
 
         k_all, v_all = self.scratch.unbind()
+        if self.split_prefix:
+            gather_fp8_prefix(*kv_cache, self.slots, k_all, v_all)
+            prefix = self.spans[0][0]
+            return self._forward_split_prefix(
+                q.view(-1, 8, 128), k_all[:prefix], v_all[:prefix], k, v, scale
+            )
+
         # Interleave each request's prefix with its original BF16 chunk. The
         # persistent cache still receives the usual post-attention FP8 write.
         p = i = 0
@@ -323,6 +355,36 @@ class ErgoPrefillPlan:
             causal=True,
             num_splits=self.num_splits,
         )
+
+    @staticmethod
+    def _forward_split_prefix(q, prefix_k, prefix_v, k, v, scale):
+        from sglang.kernels.ops.attention.flash_attn.cute import flash_attn_func
+        from sglang.kernels.ops.attention.merge_state import merge_state_triton
+
+        # Every query sees the whole prefix, allowing persistent two-CTA
+        # attention. Apply causality only to the original BF16 chunk.
+        def attend(keys, values, causal):
+            out, lse = flash_attn_func(
+                q.unsqueeze(0),
+                keys.unsqueeze(0),
+                values.unsqueeze(0),
+                softmax_scale=scale,
+                causal=causal,
+                num_splits=1,
+                pack_gqa=True,
+                return_lse=True,
+            )
+            return out[0].contiguous(), lse[0].T.contiguous()
+
+        prefix = attend(prefix_k, prefix_v, causal=False)
+        chunk = attend(k, v, causal=True)
+        # FA4 returns natural-log FP32 LSE in [batch, heads, tokens].
+        # Triton's merge uses exp and expects contiguous [tokens, heads].
+        out, _ = merge_state_triton(*prefix, *chunk)
+        if not ErgoPrefillPlan._logged_split:
+            logger.info("Ergo FA4 split prefix prefill dispatched")
+            ErgoPrefillPlan._logged_split = True
+        return out
 
 
 @dataclass

@@ -79,6 +79,38 @@ class TestErgoGemmRS(CustomTestCase):
                 self.assertFalse(self.shard(n)._fuse_gemm_rs)
             self.assertFalse(self.shard(4096, enabled=False)._fuse_gemm_rs)
 
+    def test_padded_dispatch(self):
+        with envs.SGLANG_OPT_ERGO_PADDED_GEMM_RS.override(True):
+            with envs.SGLANG_OPT_ERGO_CACHE_RS_DESCRIPTORS.override(False):
+                self.assertFalse(self.shard(7901)._fuse_gemm_rs)
+            with envs.SGLANG_OPT_ERGO_CACHE_RS_DESCRIPTORS.override(True):
+                for n in (4097, 4150, 5120, 6075, 7180, 8117, 8192):
+                    shard = self.shard(n, pull=True)
+                    self.assertTrue(shard._fuse_gemm_rs)
+                    x = self.linear.weight.new_empty((n, 1024))
+                    with patch.object(
+                        sp_collective_gemm, "matmul_reduce_scatter"
+                    ) as fused:
+                        shard.row_parallel(self.linear, x)
+                        # Only TP padding at this boundary. Tile padding is
+                        # internal to the collective, after partitioning.
+                        self.assertEqual(
+                            fused.call_args.args[0].shape, (shard.rows * 8, 1024)
+                        )
+                        self.assertTrue(
+                            fused.call_args.kwargs["cache_workspace_descriptors"]
+                        )
+                for n in (4088, 8193):
+                    self.assertFalse(self.shard(n)._fuse_gemm_rs)
+                for kwargs in (
+                    dict(enabled=False),
+                    dict(sm103=False),
+                    dict(deterministic=True),
+                ):
+                    self.assertFalse(self.shard(7180, **kwargs)._fuse_gemm_rs)
+                self.group.world_size = 4
+                self.assertFalse(self.shard(7180)._fuse_gemm_rs)
+
     def test_pull_policy(self):
         for n in (2048, 3139, 4096):
             shard = self.shard(n, pull=True)
