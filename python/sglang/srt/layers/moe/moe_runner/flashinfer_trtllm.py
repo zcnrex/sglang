@@ -1259,6 +1259,36 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
                     device=hidden_states.device,
                 )
 
+        def _build_routed_block_scale_kwargs(
+            *,
+            top_k: int,
+            routed_scaling_factor: float,
+            routed_method_type: int,
+        ) -> dict[str, Any]:
+            return dict(
+                routing_bias=None,
+                hidden_states=a_q,
+                hidden_states_scale=a_sf_t,
+                gemm1_weights=quant_info.w13_weight,
+                gemm1_weights_scale=quant_info.w13_weight_scale_inv,
+                gemm1_alpha=quant_info.gemm1_alpha,
+                gemm1_beta=quant_info.gemm1_beta,
+                gemm1_clamp_limit=quant_info.gemm1_clamp_limit,
+                gemm2_weights=quant_info.w2_weight,
+                gemm2_weights_scale=quant_info.w2_weight_scale_inv,
+                num_experts=quant_info.global_num_experts,
+                top_k=top_k,
+                n_group=None,
+                topk_group=None,
+                intermediate_size=quant_info.intermediate_size,
+                local_expert_offset=quant_info.local_expert_offset,
+                local_num_experts=quant_info.local_num_experts,
+                routed_scaling_factor=routed_scaling_factor,
+                routing_method_type=routed_method_type,
+                use_shuffled_weight=use_shuffled_weight,
+                tune_max_num_tokens=next_power_of_2(a_q.shape[0]),
+            )
+
         # Move kernel call outside context manager to avoid graph breaks
         # during torch.compile for piecewise cuda graph.
         # Use custom op wrapper for torch.compile compatibility.
@@ -1271,36 +1301,18 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
                 routing if isinstance(routing, tuple) else (routing, None)
             )
 
-            routed_kwargs = dict(
-                routing_bias=None,
-                hidden_states=a_q,
-                hidden_states_scale=a_sf_t,
-                gemm1_weights=quant_info.w13_weight,
-                gemm1_weights_scale=quant_info.w13_weight_scale_inv,
-                gemm1_alpha=quant_info.gemm1_alpha,
-                gemm1_beta=quant_info.gemm1_beta,
-                gemm1_clamp_limit=quant_info.gemm1_clamp_limit,
-                gemm2_weights=quant_info.w2_weight,
-                gemm2_weights_scale=quant_info.w2_weight_scale_inv,
-                num_experts=quant_info.global_num_experts,
+            routed_kwargs = _build_routed_block_scale_kwargs(
                 top_k=routed_top_k,
-                n_group=None,
-                topk_group=None,
-                intermediate_size=quant_info.intermediate_size,
-                local_expert_offset=quant_info.local_expert_offset,
-                local_num_experts=quant_info.local_num_experts,
                 routed_scaling_factor=(
                     runner_config.routed_scaling_factor
                     if runner_config.routed_scaling_factor is not None
                     else 1.0
                 ),
-                routing_method_type=(
+                routed_method_type=(
                     RoutingMethodType.TopK
                     if routing_method_type == RoutingMethodType.DeepSeekV3
                     else routing_method_type
                 ),
-                use_shuffled_weight=use_shuffled_weight,
-                tune_max_num_tokens=next_power_of_2(a_q.shape[0]),
             )
             if defer_finalize:
                 from flashinfer.fused_moe import trtllm_fp8_block_scale_routed_moe
@@ -1400,35 +1412,23 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
                     trtllm_fp8_block_scale_routed_moe_out_wrapper(
                         topk_ids=topk_packed,
                         topk_weights=None,
-                        routing_bias=None,
-                        hidden_states=a_q,
-                        hidden_states_scale=a_sf_t,
-                        gemm1_weights=quant_info.w13_weight,
-                        gemm1_weights_scale=quant_info.w13_weight_scale_inv,
-                        gemm1_alpha=quant_info.gemm1_alpha,
-                        gemm1_beta=quant_info.gemm1_beta,
-                        gemm1_clamp_limit=quant_info.gemm1_clamp_limit,
-                        gemm2_weights=quant_info.w2_weight,
-                        gemm2_weights_scale=quant_info.w2_weight_scale_inv,
-                        num_experts=quant_info.global_num_experts,
-                        top_k=topk_config.top_k,
-                        n_group=None,
-                        topk_group=None,
-                        intermediate_size=quant_info.intermediate_size,
-                        local_expert_offset=quant_info.local_expert_offset,
-                        local_num_experts=quant_info.local_num_experts,
-                        routed_scaling_factor=1.0,
-                        routing_method_type=RoutingMethodType.TopK,
-                        use_shuffled_weight=use_shuffled_weight,
-                        tune_max_num_tokens=next_power_of_2(a_q.shape[0]),
+                        **_build_routed_block_scale_kwargs(
+                            top_k=topk_config.top_k,
+                            routed_scaling_factor=1.0,
+                            routed_method_type=RoutingMethodType.TopK,
+                        ),
                         output=cast(torch.Tensor, symm_output),
                         fp8_quantization_type=int(fp8_quantization_type),
                         activation_type=quant_info.activation_type,
                     )
 
+                # FlashInfer routingCustom does not populate mPtrTopKPacked for
+                # single-group (n_group == 1) small-batch from-logits routing.
                 can_prune_bcg = (
                     not quant_info.use_mxfp8
                     and routing_method_type == RoutingMethodType.DeepSeekV3
+                    and topk_config.num_expert_group is not None
+                    and topk_config.num_expert_group > 1
                     and router_logits.dtype in (torch.float32, torch.bfloat16)
                     and has_trtllm_gen_routing()
                 )

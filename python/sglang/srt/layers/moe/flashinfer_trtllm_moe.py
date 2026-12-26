@@ -441,6 +441,11 @@ def trtllm_gen_routing_and_mask_packed_padded(
     Returns packed ``[num_tokens, top_k]`` int32 ``(expert_id << 16) | weight_bf16``
     matching ``trtllm_fp8_block_scale_routed_moe`` with zero host sync.
     """
+    if n_group is None or n_group <= 1:
+        raise ValueError(
+            "trtllm_gen_routing_and_mask_packed_padded requires grouped routing "
+            f"with n_group > 1, got n_group={n_group!r}"
+        )
     from flashinfer.fused_moe.trtllm_gen_routing import (
         _max_num_ctas_in_batch_dim,
         get_trtllm_gen_routing_module,
