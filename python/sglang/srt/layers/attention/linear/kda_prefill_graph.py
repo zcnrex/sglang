@@ -63,10 +63,12 @@ KDA_CHUNK_SIZE = 64
 _PAD_CHUNK = 1 << 20
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("bs", "max_seqs", "cache_in_stride", "prefix_in_stride"))
 def _fill_kda_meta_kernel(
     cache_in_ptr,
+    cache_in_stride,
     prefix_in_ptr,
+    prefix_in_stride,
     cache_out_ptr,
     has_init_out_ptr,
     bs,
@@ -78,10 +80,42 @@ def _fill_kda_meta_kernel(
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     in_bounds = offs < max_seqs
     valid = offs < bs
-    c = tl.load(cache_in_ptr + offs, mask=valid, other=PAD_SLOT)
-    p = tl.load(prefix_in_ptr + offs, mask=valid, other=0)
+    c = tl.load(
+        cache_in_ptr + offs.to(tl.int64) * cache_in_stride,
+        mask=valid,
+        other=PAD_SLOT,
+    )
+    p = tl.load(
+        prefix_in_ptr + offs.to(tl.int64) * prefix_in_stride,
+        mask=valid,
+        other=0,
+    )
     tl.store(cache_out_ptr + offs, tl.where(valid, c, PAD_SLOT), mask=in_bounds)
     tl.store(has_init_out_ptr + offs, valid & (p > 0), mask=in_bounds)
+
+
+def _warmup_kda_meta_kernel(
+    cache_indices: torch.Tensor,
+    has_initial_state: torch.Tensor,
+    max_seqs: int,
+) -> None:
+    """Precompile both int32 (live replay) and int64 (capture buffer) prefix variants."""
+    block = triton.next_power_of_2(max(16, max_seqs))
+    for prefix_dtype in (torch.int32, torch.int64):
+        prefix_dummy = torch.empty(1, dtype=prefix_dtype, device=cache_indices.device)
+        _fill_kda_meta_kernel.warmup(
+            cache_indices,
+            1,
+            prefix_dummy,
+            1,
+            cache_indices,
+            has_initial_state,
+            1,
+            max_seqs,
+            PAD_SLOT=PAD_SLOT_ID,
+            BLOCK=block,
+            grid=(1,),
+        )
 
 
 class KDAPrefillTrackRows(msgspec.Struct, frozen=True):
@@ -178,6 +212,12 @@ class KDAPrefillGraphMetadata(msgspec.Struct, frozen=True):
             host_ring = ()
             host_events = ()
             host_view = np.zeros(total_host, dtype=np.int32)
+        cache_indices = torch.full(
+            (max_seqs,), PAD_SLOT_ID, dtype=cache_index_dtype, device=device
+        )
+        has_initial_state = torch.zeros(max_seqs, dtype=torch.bool, device=device)
+        if packed.is_cuda and max_seqs <= 1024:
+            _warmup_kda_meta_kernel(cache_indices, has_initial_state, max_seqs)
         return cls(
             num_tokens=num_tokens,
             max_seqs=max_seqs,
@@ -196,10 +236,8 @@ class KDAPrefillGraphMetadata(msgspec.Struct, frozen=True):
             host=host_view,
             host_ring=host_ring,
             host_events=host_events,
-            cache_indices=torch.full(
-                (max_seqs,), PAD_SLOT_ID, dtype=cache_index_dtype, device=device
-            ),
-            has_initial_state=torch.zeros(max_seqs, dtype=torch.bool, device=device),
+            cache_indices=cache_indices,
+            has_initial_state=has_initial_state,
             track_dst=torch.zeros(max_seqs, dtype=torch.int64, device=device),
             token_index=torch.arange(num_tokens, dtype=torch.int32, device=device),
             flashinfer=(
@@ -277,7 +315,9 @@ class KDAPrefillGraphMetadata(msgspec.Struct, frozen=True):
             block = triton.next_power_of_2(max(16, self.max_seqs))
             _fill_kda_meta_kernel[(1,)](
                 cache_indices,
+                cache_indices.stride(0),
                 extend_prefix_lens,
+                extend_prefix_lens.stride(0),
                 self.cache_indices,
                 self.has_initial_state,
                 bs,
