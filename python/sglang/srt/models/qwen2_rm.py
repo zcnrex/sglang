@@ -63,14 +63,13 @@ class Qwen2ForRewardModel(nn.Module):
         assert get_embedding, "Qwen2ForRewardModel is only used for embedding"
 
         hidden_states = self.model(input_ids, positions, forward_batch, input_embeds)
-        logits = self.score(hidden_states)
-        pooled_logits = self.pooler(logits, forward_batch).embeddings
-
-        pooled_hidden = None
-        if forward_batch.return_pooled_hidden_states:
-            pooled_hidden = pool_hidden_states(
-                self.pooler.pooling_type, hidden_states, forward_batch
-            )
+        pooled_all = pool_hidden_states(
+            self.pooler.pooling_type, hidden_states, forward_batch
+        )
+        pooled_logits = self.score(pooled_all)
+        pooled_hidden = (
+            pooled_all if forward_batch.return_pooled_hidden_states else None
+        )
 
         return EmbeddingPoolerOutput(
             embeddings=pooled_logits,
