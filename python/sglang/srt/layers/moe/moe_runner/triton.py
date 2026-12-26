@@ -296,11 +296,15 @@ def _try_small_batch_bf16_moe(
     from sglang.srt.layers.moe.topk import TopKOutputChecker
     from sglang.srt.runtime_context import get_context, get_exec
 
+    exec_published = get_context().is_config_namespace_published("exec")
     if (
         is_batch_invariant_mode_enabled()
         or (
-            get_context().is_config_namespace_published("exec")
-            and get_exec().deterministic.enable_deterministic_inference
+            exec_published
+            and (
+                get_exec().deterministic.enable_deterministic_inference
+                or get_exec().moe.enable_fused_moe_sum_all_reduce
+            )
         )
         or not TopKOutputChecker.format_is_standard(dispatch_output.topk_output)
     ):

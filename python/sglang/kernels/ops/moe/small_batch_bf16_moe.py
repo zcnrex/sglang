@@ -99,12 +99,13 @@ def _m1_gate_up_silu_gemv_kernel(
         return
 
     offs_n = n_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_n_i64 = offs_n.to(tl.int64)
     offs_k = tl.arange(0, BLOCK_K)
     n_mask = offs_n < I
 
     w_base = w13_ptr + expert * (2 * I * H)
-    wg_ptrs = w_base + offs_n[:, None] * H + offs_k[None, :]
-    wu_ptrs = w_base + (offs_n[:, None] + I) * H + offs_k[None, :]
+    wg_ptrs = w_base + offs_n_i64[:, None] * H + offs_k[None, :]
+    wu_ptrs = w_base + (offs_n_i64[:, None] + I) * H + offs_k[None, :]
 
     acc_g = tl.zeros((BLOCK_N, BLOCK_K), dtype=tl.float32)
     acc_u = tl.zeros((BLOCK_N, BLOCK_K), dtype=tl.float32)
@@ -169,10 +170,11 @@ def _m1_down_gemv_kernel(
 
     weight = tl.load(topk_weights_ptr + route).to(tl.float32)
     offs_n = n_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_n_i64 = offs_n.to(tl.int64)
     offs_k = tl.arange(0, BLOCK_K)
     n_mask = offs_n < H
 
-    w_ptrs = w2_ptr + expert * (H * I) + offs_n[:, None] * I + offs_k[None, :]
+    w_ptrs = w2_ptr + expert * (H * I) + offs_n_i64[:, None] * I + offs_k[None, :]
     a_row = act_ptr + route * I
 
     acc = tl.zeros((BLOCK_N, BLOCK_K), dtype=tl.float32)
@@ -244,8 +246,8 @@ def _grouped_gate_up_silu_kernel(
         routes = tl.load(sorted_routes_ptr + start + offs_m, mask=m_mask, other=0)
         tokens = routes // TOPK
 
-        wg_ptrs = w_base + offs_n[None, :] * H + offs_k[:, None]
-        wu_ptrs = w_base + (offs_n[None, :] + I) * H + offs_k[:, None]
+        wg_ptrs = w_base + offs_n[None, :].to(tl.int64) * H + offs_k[:, None]
+        wu_ptrs = w_base + (offs_n[None, :].to(tl.int64) + I) * H + offs_k[:, None]
         x_ptrs = x_ptr + tokens[:, None].to(tl.int64) * H + offs_k[None, :]
 
         acc_g = tl.zeros((MP, BLOCK_N), dtype=tl.float32)
@@ -335,7 +337,7 @@ def _grouped_down_kernel(
             tl.float32
         )
 
-        w_ptrs = w_base + offs_n[None, :] * I + offs_k[:, None]
+        w_ptrs = w_base + offs_n[None, :].to(tl.int64) * I + offs_k[:, None]
         a_ptrs = act_ptr + routes[:, None].to(tl.int64) * I + offs_k[None, :]
 
         acc = tl.zeros((MP, BLOCK_N), dtype=tl.float32)
@@ -470,15 +472,25 @@ def small_batch_bf16_moe(
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Compute gated SiLU BF16 routed MoE for small decode batches (M = 1..16)."""
+    if not can_use_small_batch_bf16_moe(hidden_states, w1, w2, topk_weights, topk_ids):
+        raise ValueError(
+            "small_batch_bf16_moe received unsupported operand shapes, dtypes, "
+            "devices, or non-contiguous tensors"
+        )
+    if out is not None and (
+        out.shape != hidden_states.shape
+        or out.dtype != hidden_states.dtype
+        or out.device != hidden_states.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError(
+            "small_batch_bf16_moe requires `out` to match hidden_states "
+            "shape/dtype/device and be contiguous"
+        )
     tokens, hidden_size = hidden_states.shape
     num_experts, _, inter_size = w2.shape
     top_k = topk_ids.shape[1]
     n_routes = tokens * top_k
-    assert 0 < tokens <= SMALL_BATCH_BF16_MOE_MAX_TOKENS
-    assert 0 < n_routes <= SMALL_BATCH_BF16_MOE_MAX_ROUTES
-    assert 0 < num_experts <= _MAX_EXPERTS
-    assert w1.shape == (num_experts, 2 * inter_size, hidden_size)
-    assert w2.shape == (num_experts, hidden_size, inter_size)
 
     use_pdl = is_arch_support_pdl()
     pdl_kw = {"launch_pdl": True} if use_pdl else {}
