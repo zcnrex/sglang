@@ -23,7 +23,6 @@ captured region needs no other owner.
 """
 
 import functools
-import re
 import threading
 import warnings
 from contextlib import AbstractContextManager, contextmanager
@@ -45,6 +44,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_ut
 )
 from sglang.srt.utils import (
     get_device_module,
+    is_cuda,
     is_cuda_alike,
     is_hip,
     is_mlu,
@@ -59,7 +59,24 @@ if TYPE_CHECKING:
     )
 
 _is_xpu = is_xpu()
-_EMPTY_GRAPH_WARNING_RE = re.compile(r"The (CUDA|XPU|MLU) Graph is empty")
+_is_cuda = is_cuda()
+
+
+def _is_empty_cuda_graph(graph: Any) -> bool:
+    """Return True only when a retained raw CUDA graph has zero nodes."""
+    if not _is_cuda or rt is None or not isinstance(graph, torch.cuda.CUDAGraph):
+        return False
+    try:
+        raw_graph = graph.raw_cuda_graph()
+        if not raw_graph:
+            return False
+        err, _, num_nodes = rt.cudaGraphGetNodes(raw_graph, 0)
+        return err == rt.cudaError_t.cudaSuccess and num_nodes == 0
+    except RuntimeError:
+        rt.cudaGetLastError()
+        return False
+
+
 _is_mlu = is_mlu()
 
 __all__ = [
@@ -409,18 +426,16 @@ class BreakableCUDAGraph:
         finally:
             _current_stream_var.reset(token)
 
-    def _append_segment(
-        self, graph, needs_instantiate: bool, *, is_empty: bool = False
-    ) -> None:
+    def _append_segment(self, graph, needs_instantiate: bool) -> None:
+        idx = len(self._segments)
+        if _is_empty_cuda_graph(graph):
+            self._empty_segments.add(idx)
         if self._deduped_cuda_graph is not None:
             self._segments.append(self._deduped_cuda_graph.register(graph))
             return
         if needs_instantiate:
             graph.instantiate()
-        idx = len(self._segments)
         self._segments.append(graph)
-        if is_empty:
-            self._empty_segments.add(idx)
         if self._hicache_graph_events is not None:
             self._hicache_wait_nodes.append(
                 self._hicache_graph_events.find_wait_nodes(graph)
@@ -550,6 +565,10 @@ class BreakableCUDAGraphCapture:
             except TypeError:
                 graph = graph_cls()
                 self._current_graph_needs_instantiate = False
+        elif _is_cuda and rt is not None and self._segment_graph_factory is None:
+            # Retain the raw graph so emptiness can be checked via node count.
+            graph = graph_cls(keep_graph=True)
+            self._current_graph_needs_instantiate = True
         elif self._segment_graph_factory is not None:
             graph = self._segment_graph_factory()
             self._current_graph_needs_instantiate = False
@@ -602,22 +621,16 @@ class BreakableCUDAGraphCapture:
         # A segment that enqueued no kernels (back-to-back breaks, or a segment
         # whose ops all ran eagerly) captures an empty graph, which replays as a
         # no-op. Torch warns about it on every such capture_end; expected here.
-        is_empty = False
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.filterwarnings("always", message=_EMPTY_GRAPH_WARNING_RE.pattern)
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", message=r"The (CUDA|XPU|MLU) Graph is empty"
+            )
             if self._segment_ctx is not None:
                 segment_ctx, self._segment_ctx = self._segment_ctx, None
                 segment_ctx.__exit__(None, None, None)
             else:
                 graph.capture_end()
-        for w in caught:
-            if _EMPTY_GRAPH_WARNING_RE.search(str(w.message)):
-                is_empty = True
-            else:
-                warnings.warn_explicit(w.message, w.category, w.filename, w.lineno)
-        self.cuda_graph._append_segment(
-            graph, self._current_graph_needs_instantiate, is_empty=is_empty
-        )
+        self.cuda_graph._append_segment(graph, self._current_graph_needs_instantiate)
         self._current_graph = None
         self._current_graph_needs_instantiate = False
 
