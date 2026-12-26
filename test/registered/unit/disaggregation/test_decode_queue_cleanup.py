@@ -1177,7 +1177,9 @@ class TestAsyncMetadataSenderAndStaging(CustomTestCase):
             def __init__(self, room, side_effect=None):
                 self.bootstrap_room = room
                 self.init_time = self.conclude_state = None
+                self._async_send_queued = False
                 self._lifecycle_lock = threading.RLock()
+                self._send_lock = threading.Lock()
                 self._owns_bootstrap_room = True
                 self._send_cancelled = False
                 self.kv_mgr = SimpleNamespace(
@@ -1187,13 +1189,14 @@ class TestAsyncMetadataSenderAndStaging(CustomTestCase):
 
         sender = _AsyncMetadataSender()
         ok, cancelled, boom = _Rx(1), _Rx(2), _Rx(3, RuntimeError("boom"))
-        ok.init_time = 1.0  # Earlier prefill readiness.
         cancelled._send_cancelled = True
         for rx, arg in ((ok, "a"), (cancelled, "b"), (boom, "c")):
             sender.submit(rx, (arg,), {})
+        # Queueing arms abort-drain eligibility without starting init_time.
+        self.assertTrue(ok._async_send_queued)
+        self.assertIsNone(ok.init_time)
         sender.close()
-        ok.send_metadata.assert_called_once_with("a", timeout_started=True)
-        self.assertGreater(ok.init_time, 1.0)
+        ok.send_metadata.assert_called_once_with("a")
         cancelled.send_metadata.assert_not_called()
         self.assertEqual(boom.conclude_state, KVPoll.Failed)
         boom.kv_mgr.record_failure.assert_called_once()
@@ -1208,7 +1211,7 @@ class TestAsyncMetadataSenderAndStaging(CustomTestCase):
         deliveries = []
         sender = _AsyncMetadataSender(max_pending=1)
 
-        def send_stalled(payload, *, timeout_started):
+        def send_stalled(payload):
             started.set()
             if release.wait(5):
                 deliveries.append((payload, threading.get_ident()))
@@ -1218,11 +1221,15 @@ class TestAsyncMetadataSenderAndStaging(CustomTestCase):
 
         stalled = SimpleNamespace(
             _lifecycle_lock=threading.RLock(),
+            _send_lock=threading.Lock(),
+            _async_send_queued=False,
             _is_send_cancelled=lambda: False,
             send_metadata=send_stalled,
         )
         healthy = SimpleNamespace(
             _lifecycle_lock=threading.RLock(),
+            _send_lock=threading.Lock(),
+            _async_send_queued=False,
             _is_send_cancelled=lambda: False,
             send_metadata=send_healthy,
         )
@@ -1239,19 +1246,40 @@ class TestAsyncMetadataSenderAndStaging(CustomTestCase):
         self.assertEqual([payload for payload, _ in deliveries], ["healthy", "stalled"])
 
     def test_async_send_waits_for_rebind_registration(self):
-        """Worker publication waits until _rebind() finishes registering under _lifecycle_lock."""
+        """Worker publication waits deterministically until _rebind() finishes registering."""
         reg_paused = threading.Event()
         reg_resume = threading.Event()
-        send_entered = threading.Event()
+        worker_attempted_lock = threading.Event()
         events = []
+
+        class _ObservableLock:
+            def __init__(self):
+                self._lock = threading.Lock()
+
+            def acquire(self, blocking=True):
+                return self._lock.acquire(blocking=blocking)
+
+            def release(self):
+                self._lock.release()
+
+            def __enter__(self):
+                if not self._lock.acquire(blocking=False):
+                    worker_attempted_lock.set()
+                    self._lock.acquire()
+                return self
+
+            def __exit__(self, *args):
+                self._lock.release()
 
         class _Rx(CommonKVReceiver):
             def __init__(self):
                 self.bootstrap_room = 7
                 self.init_time = None
+                self._async_send_queued = False
                 self.conclude_state = None
                 self.prefill_dp_rank = 0
                 self._lifecycle_lock = threading.RLock()
+                self._send_lock = _ObservableLock()
                 self._owns_bootstrap_room = True
                 self._send_cancelled = False
                 self._sent_metadata = None
@@ -1267,14 +1295,12 @@ class TestAsyncMetadataSenderAndStaging(CustomTestCase):
 
             def send_metadata(self, *args, **kwargs):
                 events.append("send_metadata")
-                send_entered.set()
 
         rx = _Rx()
         sender = _AsyncMetadataSender()
 
-        # Drive poll()/rebind() on a thread holding _lifecycle_lock.
         def run_rebind():
-            with rx._lifecycle_lock:
+            with rx._send_lock:
                 rx._rebind()
 
         poll_thread = threading.Thread(target=run_rebind)
@@ -1282,7 +1308,9 @@ class TestAsyncMetadataSenderAndStaging(CustomTestCase):
         try:
             self.assertTrue(reg_paused.wait(5))
             sender.submit(rx, ("payload",), {})
-            self.assertFalse(send_entered.wait(0.05))
+            # Wait for the worker thread to actually contend on _send_lock.
+            self.assertTrue(worker_attempted_lock.wait(5))
+            self.assertEqual(events, [])
         finally:
             reg_resume.set()
             poll_thread.join(timeout=5)
@@ -1300,8 +1328,10 @@ class TestAsyncMetadataSenderAndStaging(CustomTestCase):
             def __init__(self, deferred: bool):
                 self.bootstrap_room = 9
                 self.init_time = None
+                self._async_send_queued = False
                 self.conclude_state = None
                 self._lifecycle_lock = threading.RLock()
+                self._send_lock = threading.Lock()
                 self._owns_bootstrap_room = True
                 self._send_cancelled = False
                 self.bootstrap_infos = [{"rank_ip": "127.0.0.1", "rank_port": 1}]
@@ -1333,7 +1363,6 @@ class TestAsyncMetadataSenderAndStaging(CustomTestCase):
             rx_async.send_metadata.assert_called_once_with(
                 "p",
                 destination=KVTransferDestination.DEVICE,
-                timeout_started=True,
             )
 
 

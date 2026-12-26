@@ -3627,11 +3627,14 @@ class CommonKVReceiver(BaseKVReceiver):
         self.kv_mgr = mgr
         # Serializes the rebootstrap error callback with poll() and clear().
         self._lifecycle_lock = threading.RLock()
+        # Serializes async metadata sends with _rebind() without blocking poll().
+        self._send_lock = threading.Lock()
         self.conclude_state: Optional[KVPoll] = None
         self.require_staging: bool = False
         # Filled by send_metadata; staging cleanup can run before it under overlap.
         self.chunk_staging_infos: List[Tuple[int, int, int, int, int]] = []
         self.init_time: Optional[float] = None
+        self._async_send_queued: bool = False
         self._prefill_wait_start: Optional[float] = None
         self.abort_notified: bool = False
         self._send_cancelled: bool = False
@@ -3758,7 +3761,14 @@ class CommonKVReceiver(BaseKVReceiver):
             and self._prefill_generation is not None
             and self._prefill_generation != self.prefill_info.generation
         ):
-            self._rebind()
+            # Non-blocking trylock so an in-flight async send never stalls poll()
+            # or the TP collective; the next poll retries once the send completes.
+            if not self._send_lock.acquire(blocking=False):
+                return status
+            try:
+                self._rebind()
+            finally:
+                self._send_lock.release()
             status = self.kv_mgr.check_status(self.bootstrap_room)
         if status == KVPoll.Success and self._dropped_aux_row():
             status = KVPoll.Failed
@@ -4239,7 +4249,7 @@ class CommonKVReceiver(BaseKVReceiver):
         # but earlier ranks already hold destinations; those callers defer and
         # pass force_arm.
         if self.kv_mgr.enable_deferred_decode_kv_release and (
-            force_arm or self.init_time is not None
+            force_arm or self.init_time is not None or self._async_send_queued
         ):
             self._abort_generation = self.kv_mgr.register_deferred_abort_room(
                 self.bootstrap_room

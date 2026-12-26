@@ -618,8 +618,9 @@ class _AsyncMetadataSender:
                         daemon=True,
                     )
                     self._thread.start()
-                # Mark published before the worker can send so abort can arm drain.
-                receiver.init_time = time.time()
+                # Arm abort-drain eligibility without starting the KV transfer
+                # timeout before the worker actually delivers metadata.
+                receiver._async_send_queued = True
                 self._queue.put((receiver, args, kwargs))
                 return
         # Restore inline backpressure when the worker is saturated or closed.
@@ -641,15 +642,13 @@ class _AsyncMetadataSender:
         while (item := self._queue.get()) is not None:
             receiver, args, kwargs = item
             try:
-                # Hold _lifecycle_lock across send + failure handling so poll()/_rebind()
-                # cannot expose unregistered replacement endpoints or have an old send
-                # failure clobber a newly rebound connection.
-                with receiver._lifecycle_lock:
+                # Hold _send_lock (not _lifecycle_lock) across network I/O so
+                # CommonKVReceiver.poll() stays non-blocking while _rebind()
+                # remains serialized with send_metadata and its failure handling.
+                with receiver._send_lock:
                     try:
                         if not receiver._is_send_cancelled():
-                            receiver.send_metadata(
-                                *args, **kwargs, timeout_started=True
-                            )
+                            receiver.send_metadata(*args, **kwargs)
                     except Exception as e:
                         logger.exception(
                             "Async send_metadata failed for bootstrap_room=%s",
