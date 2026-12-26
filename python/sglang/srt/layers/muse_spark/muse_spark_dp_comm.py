@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Tuple
 
+import msgspec
 import torch
 import triton
 import triton.language as tl
@@ -45,6 +45,52 @@ _MNNVL_FAILED_LEASE: Optional[WorkspaceLease] = None
 _MNNVL_REGISTERED_GROUP: Optional[object] = None
 _MNNVL_PUSH_TUNING: Optional[object] = None
 _MNNVL_NUM_SM: int = 0
+_NVFP4_SCALE_MATCH_CACHE: dict[tuple[int, int, int], bool] = {}
+
+
+def _all_ranks_agree(group, ok: bool) -> bool:
+    """Return True only if every rank in ``group`` reports ``ok=True``."""
+    cpu_group = getattr(group, "cpu_group", None)
+    if cpu_group is None or not torch.distributed.is_initialized():
+        return ok
+    if torch.distributed.get_world_size(cpu_group) <= 1:
+        return ok
+    flag = torch.tensor([1 if ok else 0], dtype=torch.int32)
+    torch.distributed.all_reduce(
+        flag, op=torch.distributed.ReduceOp.MIN, group=cpu_group
+    )
+    return bool(flag.item() == 1)
+
+
+def _nvfp4_input_scales_match(experts, tp_group) -> bool:
+    """Check whether static ``w13_input_scale_quant`` matches across all TP ranks."""
+    world_size = int(getattr(tp_group, "world_size", 1))
+    if world_size <= 1:
+        return True
+    scale = experts.w13_input_scale_quant
+    key = (id(experts), id(tp_group), int(scale._version))
+    cached = _NVFP4_SCALE_MATCH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    cpu_group = getattr(tp_group, "cpu_group", None)
+    if cpu_group is None or not torch.distributed.is_initialized():
+        return False
+    if torch.cuda.is_current_stream_capturing():
+        return False
+    val = scale.detach().float().reshape(1).cpu()
+    lo = val.clone()
+    hi = val.clone()
+    torch.distributed.all_reduce(lo, op=torch.distributed.ReduceOp.MIN, group=cpu_group)
+    torch.distributed.all_reduce(hi, op=torch.distributed.ReduceOp.MAX, group=cpu_group)
+    matched = bool(torch.equal(lo, hi))
+    if not matched:
+        logger.info(
+            "MuseSpark DP pre-gather NVFP4 quant disabled: static activation scales differ across ranks (%s vs %s).",
+            lo.item(),
+            hi.item(),
+        )
+    _NVFP4_SCALE_MATCH_CACHE[key] = matched
+    return matched
 
 
 def get_dp_mnnvl_lease() -> Optional[WorkspaceLease]:
@@ -67,20 +113,29 @@ def get_dp_mnnvl_lease() -> Optional[WorkspaceLease]:
     from sglang.kernels.ops.communication import sp_collective
     from sglang.srt.layers.communication import k3_ar_fusion
 
+    ok = True
     try:
         if k3_ar_fusion.enabled():
             if not k3_ar_fusion.register_sp_collective_comm():
-                _MNNVL_FAILED_LEASE = lease
-                return None
-            _MNNVL_REGISTERED_GROUP = lease.group
+                ok = False
+            else:
+                _MNNVL_REGISTERED_GROUP = lease.group
         elif lease.group is not _MNNVL_REGISTERED_GROUP:
             sp_collective.register_comm(
                 lease.get_communicator, world_size=lease.world_size
             )
             _MNNVL_REGISTERED_GROUP = lease.group
-        sp_collective._jit_module(lease.world_size)
+        if ok:
+            sp_collective._jit_module(lease.world_size)
     except Exception as exc:
         logger.warning("MuseSpark DP MNNVL setup failed: %s", exc)
+        ok = False
+
+    if not _all_ranks_agree(lease.group, ok):
+        if ok:
+            logger.warning(
+                "MuseSpark DP MNNVL disabled: setup failed on another TP rank."
+            )
         _MNNVL_FAILED_LEASE = lease
         return None
 
@@ -153,8 +208,7 @@ def _mnnvl_reduce_scatter(
     return local_out
 
 
-@dataclass(frozen=True)
-class DpGatherSpec:
+class DpGatherSpec(msgspec.Struct, frozen=True):
     """Resolved DP-attention gather/reduce configuration for one MoE forward."""
 
     forward_batch: object
@@ -217,6 +271,8 @@ def build_dp_gather_spec(
         and moe.expert_hidden_size % 256 == 0
     )
     has_pts = gather_nvfp4 and bool(moe.experts.quant_config.use_per_token_activation)
+    if gather_nvfp4 and not has_pts:
+        gather_nvfp4 = _nvfp4_input_scales_match(moe.experts, parallel.tp_group)
     apply_bf16_norm = (
         not gather_nvfp4
         and moe.pre_expert_norm is not None

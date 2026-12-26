@@ -9,10 +9,7 @@ import torch.nn as nn
 
 from sglang.srt.layers.muse_spark import muse_spark_dp_comm as dp_comm
 from sglang.srt.models import muse_spark as ms
-from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
-
-register_cpu_ci(est_time=12, stage="base-a", runner_config="cpu")
 
 
 def _pack_topk_ids(topk_ids: torch.Tensor, topk_scores: torch.Tensor) -> torch.Tensor:
@@ -304,14 +301,28 @@ class TestMuseSparkDpAttentionCpu(CustomTestCase):
 
             def fake_dp_gather_replicate(global_buf, local_buf, _fb):
                 if global_buf.dtype == torch.bfloat16:
+                    if local_buf.shape[0] > 0:
+                        torch.testing.assert_close(
+                            local_buf, global_act_all[start:end], atol=0.0, rtol=0.0
+                        )
                     global_buf.copy_(global_act_all)
                 else:
+                    if local_buf.shape[0] > 0:
+                        torch.testing.assert_close(
+                            local_buf, global_rt_all[start:end], atol=0.0, rtol=0.0
+                        )
                     global_buf.copy_(global_rt_all)
 
-            def fake_dp_rs(local_buf, _global_buf):
+            def fake_dp_rs(local_buf, global_buf):
+                torch.testing.assert_close(
+                    global_buf, rank_expert_outputs[rank], atol=0.0, rtol=0.0
+                )
                 local_buf.copy_(reduced_all[start:end])
 
-            def fake_tp_ar(_tensor):
+            def fake_tp_ar(tensor):
+                torch.testing.assert_close(
+                    tensor, rank_expert_outputs[rank], atol=0.0, rtol=0.0
+                )
                 return reduced_all.clone()
 
             def fake_dp_scatter(local_buf, global_buf, _fb):
