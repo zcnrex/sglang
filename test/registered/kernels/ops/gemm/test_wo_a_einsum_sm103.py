@@ -67,8 +67,13 @@ def _assert_parity(o_fp8, o_s, w_fp8, w_sf, w_sf_t, y, y_sf, *, use_pdl: bool):
     )
     wo.wo_a_einsum_mxfp8_sm103(o_fp8, o_s, w_fp8, w_sf_t, y, y_sf, use_pdl=use_pdl)
     got = _dequant(y, y_sf).flatten()
-    cos = torch.nn.functional.cosine_similarity(got, ref.float().flatten(), dim=0)
+    ref_f = ref.float().flatten()
+    cos = torch.nn.functional.cosine_similarity(got, ref_f, dim=0)
     assert cos.item() > 0.998, f"M={m}: cos={cos.item():.6f}"
+    rel_l2 = (
+        torch.linalg.vector_norm(got - ref_f) / torch.linalg.vector_norm(ref_f)
+    ).item()
+    assert rel_l2 < 0.08, f"M={m}: rel_l2={rel_l2:.5f}"
 
 
 @sm103_only

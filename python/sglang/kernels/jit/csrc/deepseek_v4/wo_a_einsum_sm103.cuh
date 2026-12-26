@@ -213,10 +213,13 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(256, 1) woa_sk2_mxfp
     }
   } else if (warp_idx == 2u) {
     deep_gemm::ptx::Allocator1Sm().allocate(kNumTmemCols, &smem.tmem_ptr);
+    asm volatile("tcgen05.fence::before_thread_sync;");
   }
   __syncthreads();
+  asm volatile("tcgen05.fence::after_thread_sync;");
   device::ptx::bar_cluster_arrive_release();
   uint32_t const tmem_base = deep_gemm::ptx::ld_shared(&smem.tmem_ptr);
+  uint32_t const tmem_warp_base = tmem_base + ((w_in_wg * 32u) << 16);
 
   uint32_t stage_idx = 0u, phase = 0u;
   auto advance = [&]() {
@@ -351,10 +354,10 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(256, 1) woa_sk2_mxfp
   for (uint32_t r = (wg == 1u) ? p_split : 0u; r < p_end;) {
     uint32_t const col = peer_m_start + r;
     if (((col & 7u) == 0u) && (r + 8u <= p_end)) {
-      tmem_load_and_pack<8u>(tmem_base + col, r, n_local, src_u32);
+      tmem_load_and_pack<8u>(tmem_warp_base + col, r, n_local, src_u32);
       r += 8u;
     } else {
-      tmem_load_and_pack<4u>(tmem_base + col, r, n_local, src_u32);
+      tmem_load_and_pack<4u>(tmem_warp_base + col, r, n_local, src_u32);
       r += 4u;
     }
   }
@@ -395,9 +398,9 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(256, 1) woa_sk2_mxfp
       pre_r[c] = r;
       pre_w[c] = w8 ? 8u : 4u;
       if (w8) {
-        tmem_load<8u>(tmem_base + col, pre_v[c]);
+        tmem_load<8u>(tmem_warp_base + col, pre_v[c]);
       } else {
-        tmem_load<4u>(tmem_base + col, pre_v[c]);
+        tmem_load<4u>(tmem_warp_base + col, pre_v[c]);
       }
       r += pre_w[c];
       ++n_pre;
@@ -421,15 +424,17 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(256, 1) woa_sk2_mxfp
     bool const w8 = ((col & 7u) == 0u) && (r + 8u <= o_end);
     uint32_t v[8];
     if (w8) {
-      tmem_load<8u>(tmem_base + col, v);
+      tmem_load<8u>(tmem_warp_base + col, v);
     } else {
-      tmem_load<4u>(tmem_base + col, v);
+      tmem_load<4u>(tmem_warp_base + col, v);
     }
     cutlass::arch::fence_view_async_tmem_load();
     emit_quant(v, r, w8 ? 8u : 4u);
     r += w8 ? 8u : 4u;
   }
+  asm volatile("tcgen05.fence::before_thread_sync;");
   __syncthreads();
+  asm volatile("tcgen05.fence::after_thread_sync;");
 
   uint32_t const total_u4 = own_m_count * 8u;
   for (uint32_t i = threadIdx.x; i < total_u4; i += 256u) {
