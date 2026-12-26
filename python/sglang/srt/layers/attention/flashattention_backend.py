@@ -904,7 +904,19 @@ class FlashAttentionBackend(AttentionBackend):
         out_cache_loc = getattr(forward_batch, "out_cache_loc", None)
 
         if self.use_sliding_window_kv_pool and out_cache_loc is not None:
-            self._refill_swa_write_locations(forward_batch, in_capture=in_capture)
+            fused_draft_swa = (
+                forward_mode.is_draft_extend_v2()
+                and not in_capture
+                and not self.runner_ids.reads_are_translated
+                and self.page_size > 0
+                and (self.page_size & (self.page_size - 1)) == 0
+                and bs in self.draft_extend_metadata
+                and self._can_fuse_draft_extend_swa(
+                    self.draft_extend_metadata[bs], bs, out_cache_loc
+                )
+            )
+            if not fused_draft_swa:
+                self._refill_swa_write_locations(forward_batch, in_capture=in_capture)
 
         if self._capture_unified_verify_metadata(forward_batch):
             if in_capture:
@@ -3806,6 +3818,40 @@ class FlashAttentionBackend(AttentionBackend):
                     kind=IdSpaceKind.SLIDING_WINDOW,
                 )
 
+    def _can_fuse_draft_extend_swa(
+        self,
+        metadata: FlashAttentionMetadata,
+        bs: int,
+        out_cache_loc: Optional[torch.Tensor],
+    ) -> bool:
+        if not self.use_sliding_window_kv_pool or metadata.swa_page_table is None:
+            return False
+        mapping = self._in_graph_full_to_swa_index_mapping()
+        return (
+            mapping is not None
+            and out_cache_loc is not None
+            and metadata.swa_out_cache_loc is not None
+            and out_cache_loc.shape[0] > 0
+            and out_cache_loc.shape[0] % bs == 0
+            and metadata.swa_out_cache_loc.shape[0] == out_cache_loc.shape[0]
+            and metadata.swa_page_table.shape == metadata.page_table.shape
+            and metadata.swa_page_table.stride() == metadata.page_table.stride()
+        )
+
+    @staticmethod
+    def _copy_draft_extend_lens_eager(
+        metadata: FlashAttentionMetadata,
+        seq_lens: torch.Tensor,
+        extend_seq_lens: torch.Tensor,
+    ) -> None:
+        metadata.cache_seqlens_int32.copy_(seq_lens)
+        metadata.cu_seqlens_k[1:].copy_(
+            torch.cumsum(metadata.cache_seqlens_int32, dim=0, dtype=torch.int32)
+        )
+        metadata.cu_seqlens_q[1:].copy_(
+            torch.cumsum(extend_seq_lens, dim=0, dtype=torch.int32)
+        )
+
     def _apply_cuda_graph_metadata(
         self,
         plan: IterationIds,
@@ -4105,14 +4151,8 @@ class FlashAttentionBackend(AttentionBackend):
                         page_size=self.page_size,
                     )
                 else:
-                    metadata.cache_seqlens_int32.copy_(seq_lens)
-                    metadata.cu_seqlens_k[1:].copy_(
-                        torch.cumsum(
-                            metadata.cache_seqlens_int32, dim=0, dtype=torch.int32
-                        )
-                    )
-                    metadata.cu_seqlens_q[1:].copy_(
-                        torch.cumsum(extend_seq_lens, dim=0, dtype=torch.int32)
+                    self._copy_draft_extend_lens_eager(
+                        metadata, seq_lens, extend_seq_lens
                     )
                 rows = int(req_pool_indices.numel())
                 self.runner_ids.copy_page_table(plan, out=metadata.page_table[:rows])
@@ -4130,20 +4170,11 @@ class FlashAttentionBackend(AttentionBackend):
                     self.use_sliding_window_kv_pool
                     and metadata.swa_page_table is not None
                 )
-                mapping = (
-                    self._in_graph_full_to_swa_index_mapping()
-                    if has_swa_table
-                    else None
+                can_fuse_swa = self._can_fuse_draft_extend_swa(
+                    metadata, bs, out_cache_loc
                 )
-                can_fuse_swa = (
-                    mapping is not None
-                    and out_cache_loc is not None
-                    and metadata.swa_out_cache_loc is not None
-                    and out_cache_loc.shape[0] > 0
-                    and out_cache_loc.shape[0] % bs == 0
-                    and metadata.swa_out_cache_loc.shape[0] == out_cache_loc.shape[0]
-                    and metadata.swa_page_table.shape == metadata.page_table.shape
-                    and metadata.swa_page_table.stride() == metadata.page_table.stride()
+                mapping = (
+                    self._in_graph_full_to_swa_index_mapping() if can_fuse_swa else None
                 )
                 if pow2_page_size and (not has_swa_table or can_fuse_swa):
                     draft_extend_set_metadata(
@@ -4168,14 +4199,8 @@ class FlashAttentionBackend(AttentionBackend):
                         ),
                     )
                 else:
-                    metadata.cache_seqlens_int32.copy_(seq_lens)
-                    metadata.cu_seqlens_k[1:].copy_(
-                        torch.cumsum(
-                            metadata.cache_seqlens_int32, dim=0, dtype=torch.int32
-                        )
-                    )
-                    metadata.cu_seqlens_q[1:].copy_(
-                        torch.cumsum(extend_seq_lens, dim=0, dtype=torch.int32)
+                    self._copy_draft_extend_lens_eager(
+                        metadata, seq_lens, extend_seq_lens
                     )
                     page_indices = self.req_to_token[
                         req_pool_indices[:, None],
