@@ -5138,19 +5138,36 @@ class Scheduler(
     def stash_chunked_request(self, req: Req):
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             self.checkpoint_disagg_prefill(req)
-        elif (
-            envs.SGLANG_OPT_ERGO_SPARSE_CHECKPOINTS.get()
+        elif self._defer_ergo_window_checkpoint(req):
+            self.tree_cache.advance_unpublished_req(req)
+            # The next chunk resumes here. The tree owns only the protected
+            # prefix, so an abort still frees the entire unpublished suffix.
+            req.prefix_len = req.extend_end
+        else:
+            checkpoint_kv_cache(req, self.tree_cache)
+
+    def _defer_ergo_window_checkpoint(self, req: Req) -> bool:
+        terminal = envs.SGLANG_OPT_ERGO_TERMINAL_CHECKPOINTS.get()
+        if not (
+            (terminal or envs.SGLANG_OPT_ERGO_SPARSE_CHECKPOINTS.get())
             and envs.SGLANG_OPT_ERGO_UNIFIED_KV.get()
             and self.disaggregation_mode == DisaggregationMode.NULL
             and self.spec_algorithm.is_dspark()
             and self.model_config.hf_config.model_type == "ergo"
             and type(self.tree_cache) is UnifiedRadixCache
-            and self.tree_cache.can_defer_window_checkpoint(req)
         ):
-            self.tree_cache.advance_unpublished_req(req)
-            req.prefix_len = req.extend_end
-        else:
-            checkpoint_kv_cache(req, self.tree_cache)
+            return False
+        if terminal:
+            # Only the independent target and draft windows at the measured
+            # chunk size. Terminal checkpoints supersede periodic spacing.
+            if self.chunked_prefill_size != 8192 or sorted(
+                size for _, size in self.tree_cache.window_lengths()
+            ) != [511, 32767]:
+                return False
+            return self.tree_cache.can_defer_window_checkpoint(
+                req, terminal_chunk_size=self.chunked_prefill_size
+            )
+        return self.tree_cache.can_defer_window_checkpoint(req)
 
     def process_pending_chunked_abort(self) -> None:
         """Abort an in-flight chunked-prefill request once it is safe to do so.

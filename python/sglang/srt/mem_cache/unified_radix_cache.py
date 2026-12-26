@@ -2218,13 +2218,15 @@ class UnifiedRadixCache(BasePrefixCache):
         req.kv.record_insert(len(state_key))
         return len(state_key), state_result.last_device_node
 
-    def can_defer_window_checkpoint(self, req: Req) -> bool:
+    def can_defer_window_checkpoint(
+        self, req: Req, *, terminal_chunk_size: Optional[int] = None
+    ) -> bool:
         """Keep a partial prefill private while retiring both windows normally.
 
         Publishing chunks shorter than the longer window pins every draft row
-        in the tree. Space checkpoints by four windows, but keep dense coverage
-        near the prompt end for short branch rollbacks. The final prefill and
-        request release still publish through the ordinary checkpoint path.
+        in the tree. By default, space checkpoints by four windows. Terminal
+        mode keeps a checkpoint within one chunk of the end for rollbacks.
+        Both modes publish the final prefill and release normally.
         """
         if (
             self.disable
@@ -2235,11 +2237,22 @@ class UnifiedRadixCache(BasePrefixCache):
             or self.enable_session_radix_cache
             or req.session is not None
             or req.skip_radix_cache_insert
-            or req.swa_branching_seqlen is not None
             or req.bidir_prefix_len >= 0
             or not req.kv.holds_kv
             or not envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
         ):
+            return False
+        branch = req.swa_branching_seqlen
+        if terminal_chunk_size is not None:
+            if terminal_chunk_size <= 0 or self.tree_core.is_eagle:
+                return False
+            if branch is not None:
+                # A future fork needs only the moving windows. On the first
+                # chunk reaching it, ordinary checkpointing protects exactly
+                # the branch and leaves any overshoot owned by the request.
+                return req.extend_end < branch <= len(req.origin_input_ids)
+            return len(req.origin_input_ids) - req.extend_end > terminal_chunk_size
+        if branch is not None:
             return False
         window = max(size for _, size in self.window_lengths())
         return (

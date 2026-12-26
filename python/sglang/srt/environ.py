@@ -2000,6 +2000,8 @@ class Envs:
     SGLANG_OPT_ERGO_MOE_OVERLAP = EnvBool(False)
     # Keep prefill MoE outputs on the TP ranks that own their token rows.
     SGLANG_OPT_ERGO_PREFILL_OWNER = EnvBool(False)
+    # Project DSpark context on local Ergo prefill shards before gathering.
+    SGLANG_OPT_ERGO_LOCAL_AUX = EnvBool(False)
     # Read cached FP8 prefixes into BF16 scratch for Ergo global prefill.
     SGLANG_OPT_ERGO_FA4_PREFILL = EnvBool(False)
     # Attend to a long prefix and the current causal chunk separately.
@@ -2022,6 +2024,8 @@ class Envs:
     SGLANG_OPT_ERGO_UNIFIED_KV = EnvBool(False)
     # Space out intermediate prefill checkpoints with independent Ergo windows.
     SGLANG_OPT_ERGO_SPARSE_CHECKPOINTS = EnvBool(False)
+    # Retain the branch and final chunk checkpoints for independent Ergo windows.
+    SGLANG_OPT_ERGO_TERMINAL_CHECKPOINTS = EnvBool(False)
 
     # ===================================================================
     # Top-k kernels

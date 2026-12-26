@@ -4,7 +4,10 @@ from __future__ import annotations
 import copy
 import logging
 import re
-from typing import Iterable, Optional
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Callable, Iterable, Optional
 
 import torch
 import torch.nn.functional as F
@@ -26,6 +29,7 @@ from sglang.kernels.ops.moe import ep_moe_kernels as _ep
 from sglang.kernels.ops.moe.ergo import finalize_local_routes, pack_shared_routed
 from sglang.kernels.ops.moe.prims_ts_routes import expert_rmsnorm_permuted_routes
 from sglang.srt.configs.ergo import ErgoConfig
+from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
@@ -97,7 +101,7 @@ from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
-from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
     is_in_breakable_cuda_graph,
@@ -121,6 +125,13 @@ _MULTICAST_MAX_ROWS = 8192
 _MULTICAST_WIDTH = 8192
 _PULL_RS_MAX_ROWS = 4096
 _PULL_RS_BLOCKS = 96
+
+# Changing the FC row count can change its BF16 reduction order. Only use
+# verified global/local pairs, even if neighboring lengths share a TP bucket.
+_LOCAL_AUX_ROWS = {2048: 512, 4096: 512, 6144: 768, 8192: 1024}
+_local_aux: ContextVar[Optional[_LocalAuxProjection]] = ContextVar(
+    "ergo_local_aux", default=None
+)
 
 
 class _PrefillMulticastBuffer:
@@ -387,6 +398,12 @@ class _SeqShard:
         )
         return hidden_states, packed[: self.num_tokens]
 
+    def gather_prefill_outputs(self, model, hidden, aux, batch):
+        projection = _local_aux.get()
+        if projection is not None and projection.model is model:
+            return projection.gather(self, hidden, aux, batch)
+        return self.gather_outputs(hidden, aux)
+
 
 def _prefill_seq_shard(
     forward_batch: ForwardBatch,
@@ -408,6 +425,79 @@ def _prefill_seq_shard(
     ):
         return None
     return _SeqShard(num_tokens, get_parallel().attn_tp_group)
+
+
+@dataclass
+class _LocalAuxProjection:
+    """One eager target forward, with the draft's unpadded KV placement."""
+
+    model: ErgoModel
+    num_tokens: int
+    project: Callable[[torch.Tensor], torch.Tensor]
+    output: Optional[torch.Tensor] = None
+
+    @contextmanager
+    def scope(self):
+        token = _local_aux.set(self)
+        try:
+            yield self
+        finally:
+            _local_aux.reset(token)
+
+    def gather(self, shard: _SeqShard, hidden, aux, batch):
+        rows = _LOCAL_AUX_ROWS.get(self.num_tokens)
+        if (
+            rows is None
+            or shard.group.world_size != 8
+            or shard.num_tokens != self.num_tokens
+            or batch.extend_num_tokens != self.num_tokens
+            or batch.forward_mode != ForwardMode.EXTEND
+            or batch.capture_hidden_mode != CaptureHiddenMode.FULL
+            or batch.return_hidden_states_before_norm
+            or batch.return_pooled_hidden_states
+            or batch.token_indices_to_pool is not None
+            or batch.multi_item_delimiter_indices is not None
+            or batch.defer_logits_to_eager
+            or batch.full_prefill_cuda_graph_capture
+            or batch.encoder_swa_replay
+            or batch.encoder_swa_compress_rows is not None
+            or len(aux) != 5
+            or any(
+                x.shape != (shard.rows, self.model.config.hidden_size)
+                or x.dtype != torch.bfloat16
+                for x in aux
+            )
+        ):
+            return shard.gather_outputs(hidden, aux)
+
+        if rows == shard.rows:
+            packed = pack_aux_hidden_states(aux)
+        else:
+            packed = aux[0].new_empty((rows, len(aux) * aux[0].shape[1]))
+            torch.cat(aux, dim=1, out=packed[: shard.rows])
+            packed[shard.rows :].zero_()
+        with draft_model_scope():
+            projected = self.project(packed)
+        # Remove only FC padding here. The gather trims the final TP tail.
+        hidden, self.output = shard.gather_outputs(hidden, [projected[: shard.rows]])
+        if shard.group.rank_in_group == 0 and not self.model._local_aux_logged:
+            self.model._local_aux_logged = True
+            logger.info("Ergo DSpark prefill projection active before TP gather.")
+        return hidden, self.output
+
+    def consume(self, logits_output) -> bool:
+        # A runner may return a full-length view. Require the same storage,
+        # offset, sizes and strides, never infer projection from feature width.
+        output, self.output = self.output, None
+        if output is None:
+            return False
+        if (
+            logits_output.hidden_states_token_indices is not None
+            or logits_output.hidden_states is None
+            or not output.is_set_to(logits_output.hidden_states)
+        ):
+            raise RuntimeError("DSpark projected context changed before KV injection")
+        return True
 
 
 class ErgoModel(nn.Module):
@@ -480,6 +570,7 @@ class ErgoModel(nn.Module):
         )
         self.norm = ErgoRMSNorm(c.hidden_size, c.rms_norm_eps)
         self._prefill_seq_parallel_logged = False
+        self._local_aux_logged = False
         self.aux_capture_layer_ids: tuple[int, ...] = ()
         if use_ergo_mega_moe() and c.num_experts:
             self._derived_weight_cache_error = MEGA_MOE_ONLINE_UPDATE_ERROR_DEEPEP_V2
@@ -523,7 +614,7 @@ class ErgoModel(nn.Module):
             if lid in self.aux_capture_layer_ids:
                 aux.append(res.to(self.compute_dtype))
         if seq_shard is not None:
-            return seq_shard.gather_outputs(hidden, aux)
+            return seq_shard.gather_prefill_outputs(self, hidden, aux, forward_batch)
         return hidden, aux or None
 
 
@@ -645,6 +736,39 @@ class ErgoForCausalLM(nn.Module):
         if not all(0 <= lid < len(self.model.layers) for lid in layer_ids):
             raise ValueError(f"Capture layer ids out of range: {layer_ids}")
         self.model.aux_capture_layer_ids = tuple(layer_ids)
+
+    def dspark_prefill_projection(self, draft, num_tokens):
+        from sglang.srt.models.dspark import DSparkDraftModel
+
+        p = get_parallel()
+        if (
+            num_tokens not in _LOCAL_AUX_ROWS
+            or p.tp_size != 8
+            or p.attn_tp_size != 8
+            or p.moe_ep_size != 8
+            or p.pp_size != 1
+            or p.attn_dp_enabled
+            or not current_arch().is_sm(10, 3)
+            or is_deterministic_inference_enabled()
+            or self.logits_processor.keep_last_hidden_states
+            or self.logits_processor.expected_aux_hidden_states is not None
+            or self.model.compute_dtype != torch.bfloat16
+            or self.config.hidden_size != 8192
+            or len(self.model.aux_capture_layer_ids) != 5
+            or not draft.supports_pre_gather_target_hidden_projection
+            or getattr(draft.project_target_hidden, "__func__", None)
+            is not DSparkDraftModel.project_target_hidden
+            or draft.num_context_features != 5
+            or draft.fc_tp_columns is not None
+            or draft._fc_is_quantized
+            or type(draft.fc) is not nn.Linear
+            or draft.fc.bias is not None
+            or draft.fc.weight.shape != (8192, 5 * 8192)
+            or draft.fc.weight.dtype != torch.bfloat16
+            or not draft.fc.weight.is_contiguous()
+        ):
+            return None
+        return _LocalAuxProjection(self.model, num_tokens, draft.project_target_hidden)
 
 
 class ErgoBlock(nn.Module):
