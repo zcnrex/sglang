@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Iterable, Optional, Tuple
 
 import torch
@@ -38,6 +39,7 @@ from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.device import is_cuda
 
 
 class ModernBertEmbeddings(nn.Module):
@@ -68,6 +70,80 @@ class ModernBertEmbeddings(nn.Module):
             hidden_states = self.tok_embeddings(input_ids)
         hidden_states = self.drop(self.norm(hidden_states))
         return hidden_states
+
+
+@lru_cache(maxsize=None)
+def _probe_varlen_fa_backend(device: torch.device):
+    """Return ('fa3', fn) or ('fa4', fn) if usable on this CUDA device, else None."""
+    if not is_cuda() or device.type != "cuda":
+        return None
+    major = torch.cuda.get_device_capability(device)[0]
+    if major == 9:
+        try:
+            from sglang.kernels.ops.attention.flash_attention import (
+                flash_attn_varlen_func,
+            )
+            from sglang.kernels.ops.attention.flash_attention_v3 import (
+                _is_fa3_supported,
+                _load_fa3_kernels,
+            )
+
+            if not _is_fa3_supported():
+                return None
+            # Eagerly probe so GH200 / missing wheel falls back to SDPA instead of crashing.
+            _load_fa3_kernels()
+            return ("fa3", flash_attn_varlen_func)
+        except (ImportError, OSError, RuntimeError):
+            return None
+    if major in (10, 11, 12):
+        try:
+            from sglang.kernels.ops.attention.flash_attention_v4 import (
+                interface_flash_attn_varlen_func,
+                is_flash_attention_v4_available,
+            )
+
+            if not is_flash_attention_v4_available():
+                return None
+            return ("fa4", interface_flash_attn_varlen_func(device))
+        except (ImportError, OSError, RuntimeError):
+            return None
+    return None
+
+
+def _build_local_attn_meta(
+    forward_batch: ForwardBatch,
+    total_tokens: int,
+    device: torch.device,
+) -> Tuple[list[int], int, int, Optional[torch.Tensor]]:
+    if forward_batch.extend_seq_lens_cpu is not None:
+        seq_lens = forward_batch.extend_seq_lens_cpu
+    elif forward_batch.extend_seq_lens is not None:
+        seq_lens = forward_batch.extend_seq_lens.tolist()
+    elif forward_batch.seq_lens_cpu is not None:
+        seq_lens = forward_batch.seq_lens_cpu.tolist()
+    else:
+        seq_lens = forward_batch.seq_lens.tolist()
+
+    cu_list = [0]
+    max_seqlen = 0
+    packed_tokens = 0
+    for raw_len in seq_lens:
+        seq_len = int(raw_len)
+        if seq_len <= 0:
+            continue
+        end = min(packed_tokens + seq_len, total_tokens)
+        if packed_tokens >= end:
+            break
+        cur_len = end - packed_tokens
+        cu_list.append(end)
+        if cur_len > max_seqlen:
+            max_seqlen = cur_len
+        packed_tokens = end
+
+    cu_seqlens = None
+    if max_seqlen > 0 and _probe_varlen_fa_backend(device) is not None:
+        cu_seqlens = torch.tensor(cu_list, dtype=torch.int32, device=device)
+    return cu_list, max_seqlen, packed_tokens, cu_seqlens
 
 
 class ModernBertSelfAttention(nn.Module):
@@ -181,107 +257,91 @@ class ModernBertSelfAttention(nn.Module):
         k: torch.Tensor,
         v: torch.Tensor,
         forward_batch: ForwardBatch,
+        local_attn_meta: Optional[
+            Tuple[list[int], int, int, Optional[torch.Tensor]]
+        ] = None,
     ) -> torch.Tensor:
         q = q.view(-1, self.num_heads, self.head_dim)
         k = k.view(-1, self.num_kv_heads, self.head_dim)
         v = v.view(-1, self.num_kv_heads, self.head_dim)
         total_tokens = q.shape[0]
 
-        if forward_batch.extend_seq_lens_cpu is not None:
-            seq_lens = forward_batch.extend_seq_lens_cpu
-        elif forward_batch.extend_seq_lens is not None:
-            seq_lens = forward_batch.extend_seq_lens.tolist()
-        elif forward_batch.seq_lens_cpu is not None:
-            seq_lens = forward_batch.seq_lens_cpu.tolist()
+        if local_attn_meta is None:
+            cu_list, max_seqlen, start, cu_seqlens = _build_local_attn_meta(
+                forward_batch, total_tokens, q.device
+            )
         else:
-            seq_lens = forward_batch.seq_lens.tolist()
+            cu_list, max_seqlen, start, cu_seqlens = local_attn_meta
 
-        cu_list = [0]
-        max_seqlen = 0
-        start = 0
-        for raw_len in seq_lens:
-            seq_len = int(raw_len)
-            if seq_len <= 0:
-                continue
-            end = min(start + seq_len, total_tokens)
-            if start >= end:
-                break
-            cur_len = end - start
-            cu_list.append(end)
-            if cur_len > max_seqlen:
-                max_seqlen = cur_len
-            start = end
-
-        use_varlen_fa = (
-            q.is_cuda
-            and max_seqlen > 0
-            and q.dtype in (torch.float16, torch.bfloat16)
-            and self.head_dim <= 256
+        fa_backend = (
+            _probe_varlen_fa_backend(q.device)
+            if (
+                cu_seqlens is not None
+                and max_seqlen > 0
+                and q.dtype in (torch.float16, torch.bfloat16)
+                and self.head_dim <= 256
+                and self.head_dim % 8 == 0
+            )
+            else None
         )
-        if use_varlen_fa:
-            major = torch.cuda.get_device_capability(q.device)[0]
-            if major in (9, 10, 11, 12):
-                window = (self.local_attention_window, self.local_attention_window)
-                cu_seqlens = torch.tensor(cu_list, dtype=torch.int32, device=q.device)
-                q_pack = q[:start]
-                k_pack = k[:start]
-                v_pack = v[:start]
-                if major == 9:
-                    from sglang.kernels.ops.attention.flash_attention import (
-                        flash_attn_varlen_func,
-                    )
+        if fa_backend is not None:
+            kind, fa_fn = fa_backend
+            if kind == "fa4" and self.head_dim == 192:
+                fa_backend = None
 
-                    result = flash_attn_varlen_func(
-                        q_pack,
-                        k_pack,
-                        v_pack,
-                        cu_seqlens_q=cu_seqlens,
-                        cu_seqlens_k=cu_seqlens,
-                        max_seqlen_q=max_seqlen,
-                        max_seqlen_k=max_seqlen,
-                        softmax_scale=self.scaling,
-                        causal=False,
-                        window_size=window,
-                        ver=3,
-                    )
-                else:
-                    from sglang.kernels.ops.attention.flash_attention_v4 import (
-                        interface_flash_attn_varlen_func,
-                    )
-
-                    fa4_varlen = interface_flash_attn_varlen_func(q.device)
-                    result = fa4_varlen(
-                        q_pack,
-                        k_pack,
-                        v_pack,
-                        cu_seqlens_q=cu_seqlens,
-                        cu_seqlens_k=cu_seqlens,
-                        max_seqlen_q=max_seqlen,
-                        max_seqlen_k=max_seqlen,
-                        softmax_scale=self.scaling,
-                        causal=False,
-                        window_size=window,
-                    )
-                pack_out = result[0] if isinstance(result, tuple) else result
-                if start == total_tokens:
-                    return pack_out.reshape(-1, self.num_heads * self.head_dim)
-                output = torch.empty_like(q)
-                output[:start] = pack_out
-                q_seq = q[start:].transpose(0, 1).unsqueeze(0)
-                k_seq = k[start:].transpose(0, 1).unsqueeze(0)
-                v_seq = v[start:].transpose(0, 1).unsqueeze(0)
-                output[start:] = (
-                    F.scaled_dot_product_attention(
-                        q_seq,
-                        k_seq,
-                        v_seq,
-                        dropout_p=0.0,
-                        scale=self.scaling,
-                    )
-                    .squeeze(0)
-                    .transpose(0, 1)
+        if fa_backend is not None:
+            kind, fa_fn = fa_backend
+            window = (self.local_attention_window, self.local_attention_window)
+            q_pack = q[:start]
+            k_pack = k[:start]
+            v_pack = v[:start]
+            if kind == "fa3":
+                result = fa_fn(
+                    q_pack,
+                    k_pack,
+                    v_pack,
+                    cu_seqlens_q=cu_seqlens,
+                    cu_seqlens_k=cu_seqlens,
+                    max_seqlen_q=max_seqlen,
+                    max_seqlen_k=max_seqlen,
+                    softmax_scale=self.scaling,
+                    causal=False,
+                    window_size=window,
+                    ver=3,
                 )
-                return output.reshape(-1, self.num_heads * self.head_dim)
+            else:
+                result = fa_fn(
+                    q_pack,
+                    k_pack,
+                    v_pack,
+                    cu_seqlens_q=cu_seqlens,
+                    cu_seqlens_k=cu_seqlens,
+                    max_seqlen_q=max_seqlen,
+                    max_seqlen_k=max_seqlen,
+                    softmax_scale=self.scaling,
+                    causal=False,
+                    window_size=window,
+                )
+            pack_out = result[0] if isinstance(result, tuple) else result
+            if start == total_tokens:
+                return pack_out.reshape(-1, self.num_heads * self.head_dim)
+            output = torch.empty_like(q)
+            output[:start] = pack_out
+            q_seq = q[start:].transpose(0, 1).unsqueeze(0)
+            k_seq = k[start:].transpose(0, 1).unsqueeze(0)
+            v_seq = v[start:].transpose(0, 1).unsqueeze(0)
+            output[start:] = (
+                F.scaled_dot_product_attention(
+                    q_seq,
+                    k_seq,
+                    v_seq,
+                    dropout_p=0.0,
+                    scale=self.scaling,
+                )
+                .squeeze(0)
+                .transpose(0, 1)
+            )
+            return output.reshape(-1, self.num_heads * self.head_dim)
 
         output = torch.empty_like(q)
         for idx in range(len(cu_list) - 1):
@@ -328,6 +388,9 @@ class ModernBertSelfAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        local_attn_meta: Optional[
+            Tuple[list[int], int, int, Optional[torch.Tensor]]
+        ] = None,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         q_size = self.num_heads * self.head_dim
@@ -348,7 +411,9 @@ class ModernBertSelfAttention(nn.Module):
             q, k = self.rotary_emb.forward(positions, q, k)
 
         if self.local_attention_window > 0:
-            attn_output = self._forward_local_attention(q, k, v, forward_batch)
+            attn_output = self._forward_local_attention(
+                q, k, v, forward_batch, local_attn_meta=local_attn_meta
+            )
         else:
             attn_output = self.attn(q, k, v, forward_batch)
         attn_output, _ = self.out_proj(attn_output)
@@ -435,10 +500,15 @@ class ModernBertEncoderLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        local_attn_meta: Optional[
+            Tuple[list[int], int, int, Optional[torch.Tensor]]
+        ] = None,
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.attn_norm(hidden_states)
-        hidden_states = self.attention(hidden_states, forward_batch)
+        hidden_states = self.attention(
+            hidden_states, forward_batch, local_attn_meta=local_attn_meta
+        )
         hidden_states = residual + hidden_states
 
         residual = hidden_states
@@ -473,14 +543,26 @@ class ModernBertEncoder(nn.Module):
             eps=config.norm_eps,
             bias=config.norm_bias,
         )
+        self._has_local_attn = any(
+            layer.attention.local_attention_window > 0 for layer in self.layers
+        )
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
+        local_attn_meta = (
+            _build_local_attn_meta(
+                forward_batch, hidden_states.shape[0], hidden_states.device
+            )
+            if self._has_local_attn
+            else None
+        )
         for layer in self.layers:
-            hidden_states = layer(hidden_states, forward_batch)
+            hidden_states = layer(
+                hidden_states, forward_batch, local_attn_meta=local_attn_meta
+            )
         hidden_states = self.final_norm(hidden_states)
         return hidden_states
 
