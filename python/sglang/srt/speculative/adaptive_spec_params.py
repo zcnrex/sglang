@@ -9,8 +9,12 @@ import bisect
 import json
 import logging
 import math
+import statistics
+from collections.abc import Mapping, Sequence
 from functools import cached_property
 from typing import TYPE_CHECKING
+
+import msgspec
 
 from sglang.srt.arg_groups.model_override_base import resolved_view, resolving_view
 from sglang.srt.runtime_context import attn_dp_enabled_of
@@ -142,6 +146,151 @@ def resolve_candidate_steps_from_config(
     return sorted(all_steps)
 
 
+class VerifyCostSample(msgspec.Struct, frozen=True):
+    """One profiled target-verify timing sample separating tokens from KV reads."""
+
+    num_tokens: int
+    num_kv_tokens: int
+    step_ms: float
+
+
+class VerifyCostModel(msgspec.Struct, frozen=True):
+    """Target verify cost model: ``dense_ms[num_tokens] + kv_ms_per_token * kv_tokens``.
+
+    Pricing KV reads separately from query tokens lets adaptive verification
+    treat the batch's KV read as a fixed step cost shared across draft tokens
+    rather than charging each extra draft as if it introduced a full request's
+    KV cache read.
+    """
+
+    dense_ms: dict[int, float]
+    kv_ms_per_token: float
+    sorted_token_counts: tuple[int, ...]
+
+    def token_cost_ms(self, num_tokens: int) -> float:
+        """Linearly interpolated dense forward cost (excluding KV reads)."""
+        knots = self.sorted_token_counts
+        if not knots:
+            return 0.0
+        if num_tokens <= knots[0]:
+            return self.dense_ms[knots[0]]
+        if num_tokens >= knots[-1]:
+            return self.dense_ms[knots[-1]]
+        idx = bisect.bisect_left(knots, num_tokens)
+        hi = knots[idx]
+        if hi == num_tokens:
+            return self.dense_ms[hi]
+        lo = knots[idx - 1]
+        alpha = (num_tokens - lo) / (hi - lo)
+        return self.dense_ms[lo] + alpha * (self.dense_ms[hi] - self.dense_ms[lo])
+
+    def predict_ms(self, num_tokens: int, num_kv_tokens: int) -> float:
+        return self.token_cost_ms(num_tokens) + self.kv_ms_per_token * max(
+            0, num_kv_tokens
+        )
+
+
+def fit_verify_cost_model(samples: Sequence[VerifyCostSample]) -> VerifyCostModel:
+    """Fit ``dense_ms[num_tokens] + kv_ms_per_token * num_kv_tokens`` from pairs.
+
+    Requires at least two distinct ``num_kv_tokens`` values for at least one
+    ``num_tokens`` bucket to estimate ``kv_ms_per_token``; falls back to
+    ``0.0`` when only a single context length was profiled.
+    """
+    if not samples:
+        raise ValueError("fit_verify_cost_model requires at least one sample")
+    by_tokens: dict[int, list[VerifyCostSample]] = {}
+    for sample in samples:
+        if (
+            sample.num_tokens <= 0
+            or sample.num_kv_tokens < 0
+            or not math.isfinite(sample.step_ms)
+            or sample.step_ms < 0.0
+        ):
+            raise ValueError(f"Invalid VerifyCostSample: {sample!r}")
+        by_tokens.setdefault(sample.num_tokens, []).append(sample)
+
+    kv_slopes: list[float] = []
+    for bucket in by_tokens.values():
+        ordered = sorted(bucket, key=lambda s: s.num_kv_tokens)
+        for i in range(len(ordered)):
+            for j in range(i + 1, len(ordered)):
+                dkv = ordered[j].num_kv_tokens - ordered[i].num_kv_tokens
+                if dkv > 0:
+                    kv_slopes.append((ordered[j].step_ms - ordered[i].step_ms) / dkv)
+
+    kv_ms_per_token = (
+        max(0.0, float(statistics.median(kv_slopes))) if kv_slopes else 0.0
+    )
+    dense_ms: dict[int, float] = {}
+    for num_tokens, bucket in by_tokens.items():
+        residuals = [
+            max(0.0, s.step_ms - kv_ms_per_token * s.num_kv_tokens) for s in bucket
+        ]
+        dense_ms[num_tokens] = float(statistics.median(residuals))
+    return VerifyCostModel(
+        dense_ms=dense_ms,
+        kv_ms_per_token=kv_ms_per_token,
+        sorted_token_counts=tuple(sorted(dense_ms)),
+    )
+
+
+def select_optimal_verify_steps(
+    cost_model: VerifyCostModel,
+    candidate_steps: Sequence[int],
+    batch_size: int,
+    total_kv_tokens: int,
+    expected_num_accept_tokens_by_step: Mapping[int, float],
+    draft_step_ms: float = 0.0,
+    draft_extend_ms: float = 0.0,
+    skip_zero_step_draft_extend: bool = False,
+) -> int:
+    """Pick the candidate step count maximizing expected accepted tokens per ms.
+
+    KV read cost is identical across every candidate step for the current batch
+    and is therefore amortized across verified drafts instead of penalizing
+    longer draft counts. EAGLE draft workers execute ``max(0, steps - 1)`` inner
+    draft forwards (``steps == 1`` only samples) plus one draft extend, which
+    is skipped at ``steps == 0`` when ``skip_zero_step_draft_extend`` is true
+    (matching ``SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND``).
+    """
+    valid_candidates = sorted({s for s in candidate_steps if s >= 0})
+    if not valid_candidates:
+        raise ValueError("candidate_steps must contain at least one non-negative entry")
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
+    kv_cost_ms = cost_model.kv_ms_per_token * max(0, total_kv_tokens)
+    draft_fwd_ms = max(0.0, draft_step_ms)
+    extend_ms = max(0.0, draft_extend_ms)
+    best_steps = valid_candidates[0]
+    best_key: tuple[float, float] = (-1.0, -1.0)
+    for steps in valid_candidates:
+        expected_num_accept_tokens = expected_num_accept_tokens_by_step.get(steps, 1.0)
+        verify_tokens = batch_size * (steps + 1)
+        inner_draft_forwards = max(0, steps - 1)
+        row_extend_ms = (
+            0.0 if (steps == 0 and skip_zero_step_draft_extend) else extend_ms
+        )
+        step_ms = (
+            cost_model.token_cost_ms(verify_tokens)
+            + kv_cost_ms
+            + inner_draft_forwards * draft_fwd_ms
+            + row_extend_ms
+        )
+        # Keep zero-cost candidates comparable in throughput units (infinite
+        # tokens/ms, tie-broken by expected accepted tokens) instead of mixing
+        # raw tokens with tokens/ms.
+        key = (
+            (expected_num_accept_tokens / step_ms, expected_num_accept_tokens)
+            if step_ms > 0.0
+            else (math.inf, expected_num_accept_tokens)
+        )
+        if key > best_key:
+            best_key = key
+            best_steps = steps
+    return best_steps
+
+
 class AdaptiveStepSlot:
     """Tracks acceptance rate via EMA and adapts num_steps accordingly.
 
@@ -175,6 +324,33 @@ class AdaptiveStepSlot:
         # Initialize EMA at current steps - 1 (neutral starting point)
         self.ema_accept_len = float(self.current_steps - 1)
         self._batch_count = 0
+        self._verify_cost_model: VerifyCostModel | None = None
+
+    def set_verify_cost_model(self, cost_model: VerifyCostModel | None) -> None:
+        self._verify_cost_model = cost_model
+
+    def select_steps_for_kv_read(
+        self,
+        batch_size: int,
+        total_kv_tokens: int,
+        expected_num_accept_tokens_by_step: Mapping[int, float],
+        draft_step_ms: float = 0.0,
+        draft_extend_ms: float = 0.0,
+        skip_zero_step_draft_extend: bool = False,
+    ) -> int:
+        """Select optimal draft steps using the split token/KV verify cost model."""
+        if self._verify_cost_model is None:
+            return self.current_steps
+        return select_optimal_verify_steps(
+            cost_model=self._verify_cost_model,
+            candidate_steps=self.candidate_steps,
+            batch_size=batch_size,
+            total_kv_tokens=total_kv_tokens,
+            expected_num_accept_tokens_by_step=expected_num_accept_tokens_by_step,
+            draft_step_ms=draft_step_ms,
+            draft_extend_ms=draft_extend_ms,
+            skip_zero_step_draft_extend=skip_zero_step_draft_extend,
+        )
 
     def update(self, num_correct_drafts_per_req: list[int]) -> bool:
         """Update EMA with observed accept lengths. Returns True if params changed.
