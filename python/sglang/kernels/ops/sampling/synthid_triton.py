@@ -118,11 +118,16 @@ def _synthid_tournament_kernel(
     offsets = tl.arange(0, BLOCK_SIZE)
     mask = offsets < num_candidates
 
+    should_apply = tl.load(apply_mask_ptr + row)
     scores = tl.load(
         scores_ptr + row * score_stride + offsets,
         mask=mask,
         other=-float("inf"),
     ).to(tl.float32)
+    if not should_apply:
+        tl.store(output_ptr + row * output_stride + offsets, scores, mask=mask)
+        return
+
     max_score = tl.max(scores, axis=0)
     probs = tl.exp(scores - max_score)
     probs = tl.where(mask, probs, 0.0)
@@ -141,10 +146,8 @@ def _synthid_tournament_kernel(
         g_mass = tl.sum(g_values * probs, axis=0)
         probs *= 1.0 + g_values - g_mass
 
-    should_apply = tl.load(apply_mask_ptr + row)
     output = tl.log(probs)
     output = tl.where(probs > 0.0, output, -1.0e12)
-    output = tl.where(should_apply, output, scores)
     tl.store(output_ptr + row * output_stride + offsets, output, mask=mask)
 
 
@@ -172,13 +175,25 @@ def _synthid_wide_tournament_kernel(
     output_base = output_ptr + row * output_stride
     g_bits_base = g_bits_ptr + row * g_bits_stride
 
+    should_apply = tl.load(apply_mask_ptr + row)
+    if not should_apply:
+        for start in tl.range(0, num_candidates, BLOCK_SIZE):
+            candidate_offsets = start + offsets
+            mask = candidate_offsets < num_candidates
+            scores = tl.load(
+                score_base + candidate_offsets,
+                mask=mask,
+                other=-float("inf"),
+            )
+            tl.store(output_base + candidate_offsets, scores, mask=mask)
+        return
+
     max_score = -float("inf")
     for start in tl.range(0, num_candidates, BLOCK_SIZE):
         mask = start + offsets < num_candidates
         scores = tl.load(score_base + start + offsets, mask=mask, other=-float("inf"))
         max_score = tl.maximum(max_score, tl.max(scores, axis=0))
 
-    should_apply = tl.load(apply_mask_ptr + row)
     context_hash = tl.load(context_hashes_ptr + row).to(tl.int64)
     denominator = 0.0
     for start in tl.range(0, num_candidates, BLOCK_SIZE):
@@ -287,46 +302,47 @@ def _synthid_sample_kernel(
     base_probs = tl.exp(scores - max_score)
     base_probs = tl.where(valid_mask, base_probs, 0.0)
     base_probs /= tl.sum(base_probs, axis=0)
-    probs = base_probs
-
-    # Position 0 of a chain reads only the committed context.
-    context_hash = _projected_context_hash(
-        context_ptr,
-        context_ptr,
-        slot,
-        slot,
-        0,
-        context_stride=context_stride,
-        verify_stride=context_stride,
-        context_width=context_width,
-        hash_iv=hash_iv,
-    )
-    call_number = tl.load(num_calls_ptr + slot).to(tl.int64) + 1
-    eligible = _eligible(call_number, context_width, skip_first_ngram_calls)
-
-    history_offsets = tl.arange(0, HISTORY_BLOCK_SIZE)
-    history_mask = history_offsets < history_size
-    history_values = tl.load(
-        context_history_ptr + slot * history_stride + history_offsets,
-        mask=history_mask,
-        other=0,
-    ).to(tl.int64)
-    repeated = _in_history(history_values, history_mask, context_hash)
 
     token_ids = tl.load(
         token_ids_ptr + row * token_stride + candidate_offsets,
         mask=candidate_mask,
         other=0,
     ).to(tl.int64)
-    candidate_hashes = _accumulate_hash(context_hash, token_ids)
-    for key_index in range(depth):
-        key = tl.load(keys_ptr + key_index).to(tl.int64)
-        g_values = _g_value(candidate_hashes, key).to(tl.float32)
-        g_values = tl.where(valid_mask, g_values, 0.0)
-        g_mass = tl.sum(g_values * probs, axis=0)
-        probs *= 1.0 + g_values - g_mass
+    call_number = tl.load(num_calls_ptr + slot).to(tl.int64) + 1
+    eligible = _eligible(call_number, context_width, skip_first_ngram_calls)
 
-    selection_probs = tl.where(eligible & ~repeated, probs, base_probs)
+    selection_probs = base_probs
+    if eligible:
+        # Position 0 of a chain reads only the committed context.
+        context_hash = _projected_context_hash(
+            context_ptr,
+            context_ptr,
+            slot,
+            slot,
+            0,
+            context_stride=context_stride,
+            verify_stride=context_stride,
+            context_width=context_width,
+            hash_iv=hash_iv,
+        )
+        history_offsets = tl.arange(0, HISTORY_BLOCK_SIZE)
+        history_mask = history_offsets < history_size
+        history_values = tl.load(
+            context_history_ptr + slot * history_stride + history_offsets,
+            mask=history_mask,
+            other=0,
+        ).to(tl.int64)
+        repeated = _in_history(history_values, history_mask, context_hash)
+        if not repeated:
+            probs = base_probs
+            candidate_hashes = _accumulate_hash(context_hash, token_ids)
+            for key_index in range(depth):
+                key = tl.load(keys_ptr + key_index).to(tl.int64)
+                g_values = _g_value(candidate_hashes, key).to(tl.float32)
+                g_values = tl.where(valid_mask, g_values, 0.0)
+                g_mass = tl.sum(g_values * probs, axis=0)
+                probs *= 1.0 + g_values - g_mass
+            selection_probs = probs
     noise = tl.load(
         exponential_noise_ptr + row * noise_stride + candidate_offsets,
         mask=valid_mask,

@@ -99,6 +99,27 @@ def joint_select(
             num_finished=torch.zeros((), dtype=torch.int64, device=tokens.device),
         )
 
+    if (
+        tokens.is_cuda
+        and torch.version.hip is None
+        and 0 < stop_token_ids.numel() <= 256
+        and num_candidates <= 1024
+        and k <= num_candidates
+        and tokens.is_contiguous()
+        and parent.is_contiguous()
+        and cand_scores.is_contiguous()
+        and stop_token_ids.is_contiguous()
+    ):
+        from sglang.kernels.ops.sampling.beam_search_triton import (
+            joint_select_partition_triton,
+        )
+
+        return SelectResult(
+            *joint_select_partition_triton(
+                cand_scores, parent, tokens, stop_token_ids, k
+            )
+        )
+
     if stop_token_ids.numel() > 0:  # static-shape branch, constant under capture
         is_stop = torch.isin(tokens, stop_token_ids)
     else:
