@@ -103,6 +103,7 @@ if is_flashinfer_available():
     # with `invalid configuration argument`. Fall back to the in-tree Triton implementation,
     # which uses (token, head) as the launch grid and is therefore unaffected.
     _MERGE_STATE_CUDA_MAX_THREADS_PER_BLOCK = 1024
+    _LN2 = 0.6931471805599453
 
     def _merge_state_max_safe_num_heads(head_dim: int, element_size: int) -> int:
         # Mirrors flashinfer's vec_size selection in include/flashinfer/attention/cascade.cuh.
@@ -123,7 +124,9 @@ if is_flashinfer_available():
         max_heads = _merge_state_max_safe_num_heads(head_dim, v_a.element_size())
         if num_heads <= max_heads:
             return merge_state(v_a, s_a, v_b, s_b)
-        return merge_state_triton(v_a, s_a, v_b, s_b)
+        # FlashInfer reports base-2 LSE, while merge_state_triton uses tl.exp (base e).
+        out, out_lse = merge_state_triton(v_a, s_a * _LN2, v_b, s_b * _LN2)
+        return out, (out_lse / _LN2 if out_lse is not None else None)
 
 
 class WrapperDispatch(Enum):
@@ -946,9 +949,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 num_tokens,
                 forward_mode,
                 spec_info,
-                full_cg_prefill_no_prefix=getattr(
-                    forward_batch, "full_cg_prefill_no_prefix", False
-                ),
+                full_cg_prefill_no_prefix=forward_batch.full_cg_prefill_no_prefix,
             )
 
         if forward_mode.is_decode_or_idle():
@@ -1015,9 +1016,7 @@ class FlashInferAttnBackend(AttentionBackend):
             # the paged wrapper plans only the cached prefix (skipped entirely
             # when replaying the no-prefix graph variant).
             use_ragged = self.full_cg_prefill_ragged_wrappers is not None
-            skip_paged = use_ragged and getattr(
-                forward_batch, "full_cg_prefill_no_prefix", False
-            )
+            skip_paged = use_ragged and forward_batch.full_cg_prefill_no_prefix
             self.indices_updater_prefill.update(
                 req_pool_indices[:bs],
                 seq_lens[:bs],

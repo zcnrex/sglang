@@ -476,6 +476,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     # the state each break saw at capture. A graph absent here replays directly.
     _attention_breaks: Mapping[ShapeKey, PrefillAttentionBreaks] = MappingProxyType({})
     _captured_mha_companion = False
+    _capture_chunked_prefix = False
     _capture_split_prefix_variant = False
     # Full graphs of a model with an engram hasher: its staged history rows.
     _engram_history: Optional[torch.Tensor] = None
@@ -797,13 +798,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             self._is_full_backend
             and not self._capture_chunked_prefix
             and self.dllm_attention is None
-            and bool(
-                getattr(
-                    model_runner.attn_backend,
-                    "supports_full_cuda_graph_split_prefix",
-                    False,
-                )
-            )
+            and bool(model_runner.attn_backend.supports_full_cuda_graph_split_prefix)
         )
         if self._capture_split_prefix_variant:
             logger.info(
@@ -1394,7 +1389,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     "prefix batch has no captured FullCG variant"
                 )
                 variant = _chunked_prefix_variant(captured_n)
-        elif getattr(self, "_capture_split_prefix_variant", False):
+        elif self._capture_split_prefix_variant:
             prefix_lens = forward_batch.extend_prefix_lens_cpu
             if prefix_lens is None:
                 # Host prefix lengths unavailable: select the prefixed variant
@@ -1631,7 +1626,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             padded_view.extend_prefix_lens = s["extend_prefix_lens"][:r]
             padded_view.max_seq_len_override = static_forward_batch.max_seq_len_override
             padded_view.input_ids = static_forward_batch.input_ids
-            if getattr(self, "_capture_split_prefix_variant", False):
+            if self._capture_split_prefix_variant:
                 padded_view.full_cg_prefill_no_prefix = shape_key.variant_label is None
             attn_backend.init_forward_metadata_out_graph(padded_view)
         elif not self.use_captured_attn_metadata:
