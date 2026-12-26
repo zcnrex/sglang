@@ -214,9 +214,11 @@ def default_tactic(m: int, n: int, k: int) -> SplitKTactic:
 __all__ = [
     "SplitKTactic",
     "default_tactic",
+    "dflash_conv_prepare_applies",
     "run_splitk_dense",
     "run_splitk_dense_silu",
     "run_splitk_dense_gate",
+    "run_dflash_conv_prepare",
 ]
 
 
@@ -242,6 +244,173 @@ def _map_shared_rank(
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
         )
+    )
+
+
+@dsl_user_op
+def _ld_global_v4_u32(ptr, *, loc=None, ip=None):
+    ptr_i64 = llvm.ptrtoint(T.i64(), ptr.llvm_ptr, loc=loc, ip=ip)
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [ptr_i64],
+        "ld.global.nc.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip),
+        llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip),
+        llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip),
+        llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip),
+    )
+
+
+@dsl_user_op
+def _conv_st_v4_bf16(
+    out_ptr,
+    x0_u4,
+    x1_u4,
+    b0_u4,
+    b1_u4,
+    d0_0,
+    d0_1,
+    has_prev,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Apply a 2-tap grouped BF16 conv from register-cached activations and store v4."""
+    o_i64 = llvm.ptrtoint(T.i64(), out_ptr.llvm_ptr, loc=loc, ip=ip)
+
+    def _pair_ptx(x0r: str, x1r: str, b0r: str, b1r: str, outr: str) -> str:
+        return (
+            f"  shl.b32 u0, {x0r}, 16; mov.b32 fl0, u0; and.b32 u1, {x0r}, 0xffff0000; mov.b32 fh0, u1;\n"
+            f"  shl.b32 u2, {b0r}, 16; mov.b32 fbl0, u2; and.b32 u3, {b0r}, 0xffff0000; mov.b32 fbh0, u3;\n"
+            "  add.f32 fbl0, fbl0, $17; add.f32 fbh0, fbh0, $17; mul.f32 ol, fbl0, fl0; mul.f32 oh, fbh0, fh0;\n"
+            f"  @p shl.b32 u0, {x1r}, 16; @p mov.b32 fl1, u0; @p and.b32 u1, {x1r}, 0xffff0000; @p mov.b32 fh1, u1;\n"
+            f"  @p shl.b32 u2, {b1r}, 16; @p mov.b32 fbl1, u2; @p and.b32 u3, {b1r}, 0xffff0000; @p mov.b32 fbh1, u3;\n"
+            "  @p add.f32 fbl1, fbl1, $18; @p add.f32 fbh1, fbh1, $18; @p fma.rn.f32 ol, fbl1, fl1, ol; @p fma.rn.f32 oh, fbh1, fh1, oh;\n"
+            f"  cvt.rn.bf16x2.f32 {outr}, oh, ol;\n"
+        )
+
+    ptx = (
+        "{\n"
+        "  .reg .b32 oa, ob, oc, od, u0, u1, u2, u3;\n"
+        "  .reg .f32 fl0, fh0, fl1, fh1, fbl0, fbh0, fbl1, fbh1, ol, oh;\n"
+        "  .reg .pred p;\n"
+        "  setp.ne.s32 p, $19, 0;\n"
+        + _pair_ptx("$1", "$5", "$9", "$13", "oa")
+        + _pair_ptx("$2", "$6", "$10", "$14", "ob")
+        + _pair_ptx("$3", "$7", "$11", "$15", "oc")
+        + _pair_ptx("$4", "$8", "$12", "$16", "od")
+        + "  st.global.v4.u32 [$0], {oa, ob, oc, od};\n"
+        "}"
+    )
+    llvm.inline_asm(
+        None,
+        [
+            o_i64,
+            x0_u4[0],
+            x0_u4[1],
+            x0_u4[2],
+            x0_u4[3],
+            x1_u4[0].ir_value(),
+            x1_u4[1].ir_value(),
+            x1_u4[2].ir_value(),
+            x1_u4[3].ir_value(),
+            b0_u4[0],
+            b0_u4[1],
+            b0_u4[2],
+            b0_u4[3],
+            b1_u4[0],
+            b1_u4[1],
+            b1_u4[2],
+            b1_u4[3],
+            d0_0.ir_value(),
+            d0_1.ir_value(),
+            has_prev.ir_value(),
+        ],
+        ptx,
+        "l,r,r,r,r,r,r,r,r,r,r,r,r,r,r,r,r,f,f,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_conv_st_v4_bf16(
+    x0_ptr,
+    x1_ptr,
+    out_ptr,
+    b0_u4,
+    b1_u4,
+    d0_0,
+    d0_1,
+    has_prev,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Apply a 2-tap grouped BF16 conv to 8 contiguous channels in one v4 load/store."""
+    x0_i64 = llvm.ptrtoint(T.i64(), x0_ptr.llvm_ptr, loc=loc, ip=ip)
+    x1_i64 = llvm.ptrtoint(T.i64(), x1_ptr.llvm_ptr, loc=loc, ip=ip)
+    o_i64 = llvm.ptrtoint(T.i64(), out_ptr.llvm_ptr, loc=loc, ip=ip)
+
+    def _pair_ptx(x0r: str, x1r: str, b0r: str, b1r: str, outr: str) -> str:
+        return (
+            f"  shl.b32 u0, {x0r}, 16; mov.b32 fl0, u0; and.b32 u1, {x0r}, 0xffff0000; mov.b32 fh0, u1;\n"
+            f"  shl.b32 u2, {b0r}, 16; mov.b32 fbl0, u2; and.b32 u3, {b0r}, 0xffff0000; mov.b32 fbh0, u3;\n"
+            "  add.f32 fbl0, fbl0, $11; add.f32 fbh0, fbh0, $11; mul.f32 ol, fbl0, fl0; mul.f32 oh, fbh0, fh0;\n"
+            f"  @p shl.b32 u0, {x1r}, 16; @p mov.b32 fl1, u0; @p and.b32 u1, {x1r}, 0xffff0000; @p mov.b32 fh1, u1;\n"
+            f"  @p shl.b32 u2, {b1r}, 16; @p mov.b32 fbl1, u2; @p and.b32 u3, {b1r}, 0xffff0000; @p mov.b32 fbh1, u3;\n"
+            "  @p add.f32 fbl1, fbl1, $12; @p add.f32 fbh1, fbh1, $12; @p fma.rn.f32 ol, fbl1, fl1, ol; @p fma.rn.f32 oh, fbh1, fh1, oh;\n"
+            f"  cvt.rn.bf16x2.f32 {outr}, oh, ol;\n"
+        )
+
+    ptx = (
+        "{\n"
+        "  .reg .b32 x0a, x0b, x0c, x0d, x1a, x1b, x1c, x1d, oa, ob, oc, od, u0, u1, u2, u3;\n"
+        "  .reg .f32 fl0, fh0, fl1, fh1, fbl0, fbh0, fbl1, fbh1, ol, oh;\n"
+        "  .reg .pred p;\n"
+        "  ld.global.v4.u32 {x0a, x0b, x0c, x0d}, [$0];\n"
+        "  setp.ne.s32 p, $13, 0;\n"
+        "  @p ld.global.v4.u32 {x1a, x1b, x1c, x1d}, [$1];\n"
+        + _pair_ptx("x0a", "x1a", "$3", "$7", "oa")
+        + _pair_ptx("x0b", "x1b", "$4", "$8", "ob")
+        + _pair_ptx("x0c", "x1c", "$5", "$9", "oc")
+        + _pair_ptx("x0d", "x1d", "$6", "$10", "od")
+        + "  st.global.v4.u32 [$2], {oa, ob, oc, od};\n"
+        "}"
+    )
+    llvm.inline_asm(
+        None,
+        [
+            x0_i64,
+            x1_i64,
+            o_i64,
+            b0_u4[0],
+            b0_u4[1],
+            b0_u4[2],
+            b0_u4[3],
+            b1_u4[0],
+            b1_u4[1],
+            b1_u4[2],
+            b1_u4[3],
+            d0_0.ir_value(),
+            d0_1.ir_value(),
+            has_prev.ir_value(),
+        ],
+        ptx,
+        "l,l,l,r,r,r,r,r,r,r,r,f,f,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
     )
 
 
@@ -340,7 +509,7 @@ def _sigmoid_f32(v):
 
 
 #: Epilogue modes; "none" preserves the vendored store path byte-for-byte.
-_EPILOGUE_MODES = ("none", "silu", "gate")
+_EPILOGUE_MODES = ("none", "silu", "gate", "dflash_conv_prepare")
 
 #: Named barrier for the gate epilogue's SMEM staging round-trip.
 _GATE_BARRIER_ID = 7
@@ -376,6 +545,36 @@ class SplitKDenseGemmKernel:
 
         if epilogue_mode not in _EPILOGUE_MODES:
             raise ValueError(f"unsupported epilogue_mode={epilogue_mode}")
+        if epilogue_mode == "dflash_conv_prepare":
+            if has_bias:
+                raise ValueError("dflash_conv_prepare epilogue does not support bias")
+            if tactic.mma_m < 64 or tactic.mma_m % 64:
+                raise ValueError(
+                    f"dflash_conv_prepare requires mma_m divisible by 64, got {tactic.mma_m}"
+                )
+            if epilogue_group < 1 or (epilogue_group & (epilogue_group - 1)):
+                raise ValueError(
+                    f"dflash_conv_prepare requires power-of-two block_size, got {epilogue_group}"
+                )
+            if tactic.split_k == 1:
+                conv_smem = (
+                    _align_up(
+                        _smem_bytes(tactic, tactic.ab_stages), _GATE_TILE_ALIGN_BYTES
+                    )
+                    + tactic.mma_m * tactic.mma_n * _FP32_BYTES
+                )
+                if conv_smem > _SMEM_CAPACITY_BYTES:
+                    raise ValueError(
+                        f"dflash_conv_prepare needs {conv_smem} B of shared memory; "
+                        f"only {_SMEM_CAPACITY_BYTES} B available"
+                    )
+            else:
+                conv_smem = _smem_bytes(tactic, tactic.ab_stages) + _MBARRIER_BYTES
+                if conv_smem > _SMEM_CAPACITY_BYTES:
+                    raise ValueError(
+                        f"dflash_conv_prepare needs {conv_smem} B of shared memory; "
+                        f"only {_SMEM_CAPACITY_BYTES} B available"
+                    )
         if epilogue_mode == "gate":
             if tactic.split_k != 1:
                 raise ValueError("gate epilogue requires split_k=1")
@@ -431,9 +630,10 @@ class SplitKDenseGemmKernel:
         x: cute.Tensor,
         out: cute.Tensor,
         stream: _cuda.CUstream,
+        base: cute.Tensor = None,
     ):
         # Grid-y packs output-N tile and cluster rank.
-        self.kernel(a, b, c, bias, x, out).launch(
+        self.kernel(a, b, c, bias, x, out, x if base is None else base).launch(
             grid=(
                 cute.ceil_div(c.layout.shape[0], self.cta_m),
                 cute.ceil_div(c.layout.shape[1], self.cta_n) * self.split_k,
@@ -455,6 +655,7 @@ class SplitKDenseGemmKernel:
         mBias: cute.Tensor,  # Broadcast bias; dead when has_bias=False
         mX: cute.Tensor,  # Gate activation; dead unless epilogue_mode="gate"
         mOut: cute.Tensor,  # Gate output; dead unless epilogue_mode="gate"
+        mBase: cute.Tensor,  # Side-0 base kernel [2, H] for dflash_conv_prepare
     ):
         """Allocate storage and dispatch the specialized warps."""
         stages = self.num_ab_stage
@@ -546,10 +747,17 @@ class SplitKDenseGemmKernel:
                 cute.make_layout(1),
                 alignment=_MBARRIER_BYTES,
             ).iterator
+            bar_bcast = cute_ext.allocate(
+                cutlass.Int64,
+                cute.AddressSpace.smem,
+                cute.make_layout(1),
+                alignment=_MBARRIER_BYTES,
+            ).iterator
         else:
             # Dummy operands for the compile-time-elided reduction.
             mailbox = sA
             bar_reduce = bar_mma_epilog
+            bar_bcast = bar_mma_epilog
 
         if cutlass.const_expr(self.epilogue_mode == "gate"):
             gate_tile = cute_ext.allocate(
@@ -558,6 +766,20 @@ class SplitKDenseGemmKernel:
                 cute.make_layout((self.cta_m, self.cta_n)),
                 alignment=_GATE_TILE_ALIGN_BYTES,
             )
+        elif cutlass.const_expr(self.epilogue_mode == "dflash_conv_prepare"):
+            # Reuse the split-K mailbox after reduction completes (zero extra SMEM).
+            if cutlass.const_expr(self.split_k > 1):
+                gate_tile = cute.make_tensor(
+                    mailbox.iterator,
+                    cute.make_layout((self.cta_m, self.cta_n)),
+                )
+            else:
+                gate_tile = cute_ext.allocate(
+                    cutlass.Float32,
+                    cute.AddressSpace.smem,
+                    cute.make_layout((self.cta_m, self.cta_n)),
+                    alignment=_GATE_TILE_ALIGN_BYTES,
+                )
         else:
             gate_tile = mailbox
 
@@ -573,6 +795,7 @@ class SplitKDenseGemmKernel:
                 if cutlass.const_expr(self.split_k > 1):
                     # Owner arrival plus peer transaction-byte credits.
                     cute.arch.mbarrier_init(bar_reduce, 1)
+                    cute.arch.mbarrier_init(bar_bcast, 1)
 
         cute.arch.mbarrier_init_fence()
         if cutlass.const_expr(self.split_k > 1):
@@ -635,18 +858,23 @@ class SplitKDenseGemmKernel:
                 tmem_base_ptr,
                 acc_layout,
                 cute.local_tile(mC, c_tiler_mn, (bidx, n_idx, l_idx)),
-                cute.local_tile(mBias, c_tiler_mn, (bidx, n_idx, l_idx)),
+                cute.local_tile(mC, c_tiler_mn, (bidx, n_idx, l_idx))
+                if cutlass.const_expr(self.epilogue_mode == "dflash_conv_prepare")
+                else cute.local_tile(mBias, c_tiler_mn, (bidx, n_idx, l_idx)),
                 cute.arch.thread_idx()[0] - 128,
                 mC.element_type,
                 utils.LayoutEnum.from_tensor(mC),
                 mailbox,
                 bar_reduce,
+                bar_bcast,
                 split_rank,
                 gate_tile,
                 mX,
                 mOut,
                 bidx,
                 n_idx,
+                mBase,
+                mBias,
             )
 
     @cute.experimental.jit
@@ -780,12 +1008,15 @@ class SplitKDenseGemmKernel:
         d_layout: cutlass.Constexpr,
         mailbox,
         bar_reduce,
+        bar_bcast,
         split_rank: cutlass.Int32,
         gate_tile,
         mX: cute.Tensor,
         mOut: cute.Tensor,
         bidx: cutlass.Int32,
         n_idx: cutlass.Int32,
+        mBase_in: cute.Tensor,
+        mD1_out: cute.Tensor,
     ):
         # Wait until MMA publishes the TMEM base pointer.
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
@@ -901,7 +1132,258 @@ class SplitKDenseGemmKernel:
                             ]
                         )
 
-        if split_rank == OWNER_RANK:
+        if cutlass.const_expr(self.epilogue_mode == "dflash_conv_prepare"):
+            rows = cute.size(mOut, mode=[0])
+            hs = cute.size(mOut, mode=[1])
+            g_per_tile = self.cta_m // 4
+            num_groups = hs // 16
+            bsz = cutlass.Int32(self.epilogue_group)
+            rows_per_rank = self.cta_n // self.split_k
+            use_cluster_bcast = (
+                self.split_k > 1
+                and self.cta_n % self.split_k == 0
+                and rows_per_rank >= 1
+                and (g_per_tile * 2) % 4 == 0
+            )
+            d0_elems_per_rank = rows_per_rank * g_per_tile * 2
+            # Peers reuse their unused mailbox to receive only their assigned rows of d0.
+            if cutlass.const_expr(use_cluster_bcast):
+                if split_rank != OWNER_RANK:
+                    if epi_tid == 0:
+                        cute.arch.mbarrier_arrive_and_expect_tx(
+                            bar_bcast, d0_elems_per_rank * _FP32_BYTES
+                        )
+            if split_rank == OWNER_RANK:
+                if cutlass.const_expr(self.split_k > 1):
+                    cute.arch.barrier(
+                        barrier_id=_GATE_BARRIER_ID,
+                        number_of_threads=self.epilog_threads,
+                    )
+                rRound = cute_ext.allocate(
+                    self.acc_dtype,
+                    cute.AddressSpace.rmem,
+                    rmem_layout,
+                    alignment=32,
+                )
+                rRound.store(rAcc.load().to(c_dtype).to(self.acc_dtype))
+                sGate_epi = cute.flat_divide(gate_tile, epi_tile)
+                cute_ext.partition_and_copy(
+                    thr_t2r, rRound, sGate_epi[None, None, 0, 0]
+                )
+                cute.arch.barrier(
+                    barrier_id=_GATE_BARRIER_ID,
+                    number_of_threads=self.epilog_threads,
+                )
+                total_mg = g_per_tile * self.cta_n
+                for it in cutlass.range_constexpr(
+                    (total_mg + self.epilog_threads - 1) // self.epilog_threads
+                ):
+                    elem = it * self.epilog_threads + epi_tid
+                    if elem < total_mg:
+                        g_local = elem % g_per_tile
+                        m_local = elem // g_per_tile
+                        m_global = n_idx * self.cta_n + m_local
+                        g_global = bidx * g_per_tile + g_local
+                        if m_global < rows:
+                            mD1_out[m_global, g_global] = gate_tile[
+                                g_local * 4 + 2, m_local
+                            ].to(c_dtype)
+                            mD1_out[m_global, num_groups + g_global] = gate_tile[
+                                g_local * 4 + 3, m_local
+                            ].to(c_dtype)
+                if cutlass.const_expr(use_cluster_bcast):
+                    v4_per_rank = d0_elems_per_rank // 4
+                    for peer in cutlass.range_constexpr(1, self.split_k):
+                        for it in cutlass.range_constexpr(
+                            (v4_per_rank + self.epilog_threads - 1)
+                            // self.epilog_threads
+                        ):
+                            vidx = it * self.epilog_threads + epi_tid
+                            if vidx < v4_per_rank:
+                                r_pair = vidx % (g_per_tile // 2)
+                                mr = vidx // (g_per_tile // 2)
+                                m_local = peer * rows_per_rank + mr
+                                g0 = r_pair * 2
+                                g1 = g0 + 1
+                                _store_shared_remote_v4(
+                                    gate_tile[g0 * 4 + 0, m_local],
+                                    gate_tile[g0 * 4 + 1, m_local],
+                                    gate_tile[g1 * 4 + 0, m_local],
+                                    gate_tile[g1 * 4 + 1, m_local],
+                                    mailbox.iterator + vidx * 4,
+                                    bar_bcast,
+                                    Int32(peer),
+                                )
+            if cutlass.const_expr(use_cluster_bcast):
+                if split_rank != OWNER_RANK:
+                    _mbarrier_wait_acquire_cluster(bar_bcast, Int32(0))
+            warp_in_epi = epi_tid // 32
+            lane = epi_tid % 32
+            bsz_mask = bsz - cutlass.Int32(1)
+            for g_pass in cutlass.range_constexpr(g_per_tile // 16):
+                g_off = g_pass * 16
+                vec_ch = (bidx * g_per_tile + g_off) * 16 + lane * 8
+                g_local_lane = g_off + lane // 2
+                b0_u4 = _ld_global_v4_u32(mBase_in.iterator + vec_ch)
+                b1_u4 = _ld_global_v4_u32(mBase_in.iterator + hs + vec_ch)
+                if cutlass.const_expr(use_cluster_bcast):
+                    # Contiguous row slices per warp: keep x_prev in registers and
+                    # software-pipeline 2 rows per iteration to hide L2 latency.
+                    r_per_warp = (rows_per_rank + 3) // 4
+                    mr_start = warp_in_epi * r_per_warp
+                    mr_end = mr_start + r_per_warp
+                    if mr_end > rows_per_rank:
+                        mr_end = rows_per_rank
+                    m_first = n_idx * self.cta_n + split_rank * rows_per_rank + mr_start
+                    xp0 = cutlass.Int32(0)
+                    xp1 = cutlass.Int32(0)
+                    xp2 = cutlass.Int32(0)
+                    xp3 = cutlass.Int32(0)
+                    if (
+                        mr_start < mr_end
+                        and m_first < rows
+                        and (m_first & bsz_mask) != 0
+                    ):
+                        xp_u4 = _ld_global_v4_u32(
+                            mX.iterator + (m_first - 1) * hs + vec_ch
+                        )
+                        xp0, xp1, xp2, xp3 = (
+                            Int32(xp_u4[0]),
+                            Int32(xp_u4[1]),
+                            Int32(xp_u4[2]),
+                            Int32(xp_u4[3]),
+                        )
+                    mr = mr_start
+                    while (
+                        mr + 1 < mr_end
+                        and n_idx * self.cta_n + split_rank * rows_per_rank + mr + 1
+                        < rows
+                    ):
+                        m0 = n_idx * self.cta_n + split_rank * rows_per_rank + mr
+                        m1 = m0 + 1
+                        x_a = _ld_global_v4_u32(mX.iterator + m0 * hs + vec_ch)
+                        x_b = _ld_global_v4_u32(mX.iterator + m1 * hs + vec_ch)
+                        ml0 = split_rank * rows_per_rank + mr
+                        ml1 = ml0 + 1
+                        d00 = cutlass.Float32(0.0)
+                        d01 = cutlass.Float32(0.0)
+                        d10 = cutlass.Float32(0.0)
+                        d11 = cutlass.Float32(0.0)
+                        if split_rank == OWNER_RANK:
+                            d00 = gate_tile[g_local_lane * 4 + 0, ml0]
+                            d01 = gate_tile[g_local_lane * 4 + 1, ml0]
+                            d10 = gate_tile[g_local_lane * 4 + 0, ml1]
+                            d11 = gate_tile[g_local_lane * 4 + 1, ml1]
+                        else:
+                            bi0 = (mr * g_per_tile + g_local_lane) * 2
+                            bi1 = ((mr + 1) * g_per_tile + g_local_lane) * 2
+                            d00 = mailbox[bi0]
+                            d01 = mailbox[bi0 + 1]
+                            d10 = mailbox[bi1]
+                            d11 = mailbox[bi1 + 1]
+                        hp0 = (
+                            cutlass.Int32(1)
+                            if (m0 & bsz_mask) != 0
+                            else cutlass.Int32(0)
+                        )
+                        hp1 = (
+                            cutlass.Int32(1)
+                            if (m1 & bsz_mask) != 0
+                            else cutlass.Int32(0)
+                        )
+                        _conv_st_v4_bf16(
+                            mOut.iterator + m0 * hs + vec_ch,
+                            x_a,
+                            (xp0, xp1, xp2, xp3),
+                            b0_u4,
+                            b1_u4,
+                            d00,
+                            d01,
+                            hp0,
+                        )
+                        _conv_st_v4_bf16(
+                            mOut.iterator + m1 * hs + vec_ch,
+                            x_b,
+                            (
+                                Int32(x_a[0]),
+                                Int32(x_a[1]),
+                                Int32(x_a[2]),
+                                Int32(x_a[3]),
+                            ),
+                            b0_u4,
+                            b1_u4,
+                            d10,
+                            d11,
+                            hp1,
+                        )
+                        xp0, xp1, xp2, xp3 = (
+                            Int32(x_b[0]),
+                            Int32(x_b[1]),
+                            Int32(x_b[2]),
+                            Int32(x_b[3]),
+                        )
+                        mr = mr + 2
+                    while mr < mr_end:
+                        m_local = split_rank * rows_per_rank + mr
+                        m_global = n_idx * self.cta_n + m_local
+                        if m_global < rows:
+                            d0_0 = cutlass.Float32(0.0)
+                            d0_1 = cutlass.Float32(0.0)
+                            if split_rank == OWNER_RANK:
+                                d0_0 = gate_tile[g_local_lane * 4 + 0, m_local]
+                                d0_1 = gate_tile[g_local_lane * 4 + 1, m_local]
+                            else:
+                                base_idx = (mr * g_per_tile + g_local_lane) * 2
+                                d0_0 = mailbox[base_idx]
+                                d0_1 = mailbox[base_idx + 1]
+                            has_prev = (
+                                cutlass.Int32(1)
+                                if (m_global & bsz_mask) != 0
+                                else cutlass.Int32(0)
+                            )
+                            x0_u4 = _ld_global_v4_u32(
+                                mX.iterator + m_global * hs + vec_ch
+                            )
+                            _conv_st_v4_bf16(
+                                mOut.iterator + m_global * hs + vec_ch,
+                                x0_u4,
+                                (xp0, xp1, xp2, xp3),
+                                b0_u4,
+                                b1_u4,
+                                d0_0,
+                                d0_1,
+                                has_prev,
+                            )
+                            xp0, xp1, xp2, xp3 = (
+                                Int32(x0_u4[0]),
+                                Int32(x0_u4[1]),
+                                Int32(x0_u4[2]),
+                                Int32(x0_u4[3]),
+                            )
+                        mr = mr + 1
+                elif split_rank == OWNER_RANK:
+                    for m_step in cutlass.range_constexpr(self.cta_n // 4):
+                        m_local = m_step * 4 + warp_in_epi
+                        m_global = n_idx * self.cta_n + m_local
+                        if m_global < rows:
+                            d0_0 = gate_tile[g_local_lane * 4 + 0, m_local]
+                            d0_1 = gate_tile[g_local_lane * 4 + 1, m_local]
+                            has_prev = (
+                                cutlass.Int32(1)
+                                if (m_global & bsz_mask) != 0
+                                else cutlass.Int32(0)
+                            )
+                            _ld_conv_st_v4_bf16(
+                                mX.iterator + m_global * hs + vec_ch,
+                                mX.iterator + (m_global - has_prev) * hs + vec_ch,
+                                mOut.iterator + m_global * hs + vec_ch,
+                                b0_u4,
+                                b1_u4,
+                                d0_0,
+                                d0_1,
+                                has_prev,
+                            )
+        elif split_rank == OWNER_RANK:
             if cutlass.const_expr(self.has_bias):
                 rAcc.store(rAcc.load() + rBiasAcc.load())
 
@@ -1323,3 +1805,194 @@ def run_splitk_dense_gate(
         stream,
     )
     return out
+
+
+@cute.experimental.jit
+def _bmm_dflash_conv_prepare(
+    kernel: cutlass.Constexpr,
+    a: cute.Tensor,
+    b: cute.Tensor,
+    c: cute.Tensor,
+    d1: cute.Tensor,
+    x_raw: cute.Tensor,
+    out: cute.Tensor,
+    base: cute.Tensor,
+    stream: _cuda.CUstream,
+):
+    kernel(a, b, c, d1, x_raw, out, stream, base)
+
+
+_DFLASH_CONV_MAX_M = 64
+# One-wave split-K tactics on SM103 (GB300/B300); M>64 falls back to cuBLAS.
+_DFLASH_CONV_TACTICS = (
+    (8, SplitKTactic(mma_m=64, mma_n=8, split_k=4, ab_stages=8)),
+    (16, SplitKTactic(mma_m=64, mma_n=16, split_k=4, ab_stages=8)),
+    (32, SplitKTactic(mma_m=64, mma_n=32, split_k=4, ab_stages=8)),
+    (64, SplitKTactic(mma_m=64, mma_n=32, split_k=2, ab_stages=8)),
+)
+
+
+def _select_dflash_conv_tactic(m: int) -> SplitKTactic:
+    for max_m, tactic in _DFLASH_CONV_TACTICS:
+        if m <= max_m:
+            return tactic
+    return _DFLASH_CONV_TACTICS[-1][1]
+
+
+def dflash_conv_prepare_applies(
+    hidden_states: _torch.Tensor,
+    weight: _torch.Tensor,
+    base: _torch.Tensor,
+    *,
+    block_size: int,
+    taps: int,
+    num_groups: int,
+) -> bool:
+    """Whether the SM100 cluster split-K fused input-conv prepare kernel applies."""
+    if (
+        taps != 2
+        or block_size <= 0
+        or (block_size & (block_size - 1)) != 0
+        or hidden_states.ndim != 2
+        or not hidden_states.is_cuda
+        or hidden_states.dtype != _torch.bfloat16
+        or weight.dtype != _torch.bfloat16
+        or base.dtype != _torch.bfloat16
+        or not hidden_states.is_contiguous()
+        or not base.is_contiguous()
+    ):
+        return False
+    m, h = hidden_states.shape
+    if not (0 < m <= _DFLASH_CONV_MAX_M):
+        return False
+    tactic = _select_dflash_conv_tactic(m)
+    return (
+        h > 0
+        and h == 16 * num_groups
+        and h % (_CTA_K * tactic.split_k) == 0
+        and num_groups % 16 == 0
+        and (4 * num_groups) % tactic.mma_m == 0
+        and weight.shape == (4 * num_groups, h)
+        and base.shape == (2, h)
+        and hidden_states.data_ptr() % 32 == 0
+        and base.data_ptr() % 32 == 0
+    )
+
+
+def run_dflash_conv_prepare(
+    w_reordered: _torch.Tensor,
+    x: _torch.Tensor,
+    base: _torch.Tensor,
+    *,
+    block_size: int,
+    num_groups: int,
+    tactic: SplitKTactic | None = None,
+    pdl: bool = False,
+) -> tuple[_torch.Tensor, _torch.Tensor]:
+    """Fused DFlash2 ``kernel_projection`` + side-0 2-tap grouped conv on SM100/SM103.
+
+    ``w_reordered`` must have shape ``[4 * num_groups, hidden_size]`` ordered
+    ``[group, side, tap, hidden_size]``. Returns ``(conv_hidden, d1)`` where
+    ``d1`` is contiguous ``[M, 2, num_groups]`` BF16; side-0 coefficients are
+    never materialized in global memory.
+    """
+    if (
+        x.ndim != 2
+        or w_reordered.ndim != 2
+        or base.ndim != 2
+        or not x.is_cuda
+        or not w_reordered.is_cuda
+        or not base.is_cuda
+        or x.device != w_reordered.device
+        or x.device != base.device
+        or x.dtype != _torch.bfloat16
+        or w_reordered.dtype != _torch.bfloat16
+        or base.dtype != _torch.bfloat16
+        or not x.is_contiguous()
+        or not w_reordered.is_contiguous()
+        or not base.is_contiguous()
+    ):
+        raise ValueError(
+            "run_dflash_conv_prepare requires contiguous same-device CUDA BF16 2D tensors"
+        )
+    m, h = x.shape
+    n = w_reordered.shape[0]
+    if (
+        block_size <= 0
+        or (block_size & (block_size - 1)) != 0
+        or num_groups <= 0
+        or num_groups % 16 != 0
+        or h != 16 * num_groups
+        or w_reordered.shape != (4 * num_groups, h)
+        or base.shape != (2, h)
+        or x.data_ptr() % 32 != 0
+        or w_reordered.data_ptr() % 32 != 0
+        or base.data_ptr() % 32 != 0
+    ):
+        raise ValueError(
+            f"Invalid dflash_conv_prepare shapes/alignment: x={tuple(x.shape)}, "
+            f"w={tuple(w_reordered.shape)}, base={tuple(base.shape)}, "
+            f"block_size={block_size}, num_groups={num_groups}"
+        )
+    if tactic is None:
+        tactic = _select_dflash_conv_tactic(m)
+    validate_tactic(tactic, m, n, h, max_m=_DFLASH_CONV_MAX_M)
+    if n % tactic.mma_m:
+        raise ValueError(
+            f"dflash_conv_prepare epilogue requires N={n} divisible by "
+            f"mma_m={tactic.mma_m}"
+        )
+    out = _torch.empty_like(x)
+    d1 = _torch.empty((m, 2 * num_groups), dtype=x.dtype, device=x.device)
+
+    def _wrap3(t, ld):
+        # DLPack rejects tensors that require grad (e.g. nn.Parameter slices).
+        return _from_dlpack_dynamic(
+            t.detach().unsqueeze(-1), leading_dim=ld, assumed_align=32
+        )
+
+    def _wrap2(t, ld):
+        return _from_dlpack_dynamic(t.detach(), leading_dim=ld, assumed_align=32)
+
+    dk = ("dflash_c_dummy", x.device, x.dtype, m, n)
+    c_dummy = _SPLITK_COMPILE_CACHE.get(dk)
+    if c_dummy is None:
+        c_dummy = _torch.empty((m, n), dtype=x.dtype, device=x.device).T
+        _SPLITK_COMPILE_CACHE[dk] = c_dummy
+
+    key = ("dflash_conv_prepare", x.dtype, tactic, pdl, block_size, h, n)
+    compiled = _SPLITK_COMPILE_CACHE.get(key)
+    stream = _cuda.CUstream(_torch.cuda.current_stream(x.device).cuda_stream)
+    if compiled is None:
+        kernel = SplitKDenseGemmKernel(
+            tactic=tactic,
+            use_pdl=pdl,
+            has_bias=False,
+            epilogue_mode="dflash_conv_prepare",
+            epilogue_scale=1.0,
+            epilogue_group=block_size,
+        )
+        compiled = cute_ext.compile(
+            _bmm_dflash_conv_prepare,
+            kernel,
+            _wrap3(w_reordered, 1),
+            _wrap3(x, 1),
+            _wrap3(c_dummy, 0),
+            _wrap2(d1, 1),
+            _wrap2(x, 1),
+            _wrap2(out, 1),
+            _wrap2(base, 1),
+            stream,
+        )
+        _SPLITK_COMPILE_CACHE[key] = compiled
+    compiled(
+        _wrap3(w_reordered, 1),
+        _wrap3(x, 1),
+        _wrap3(c_dummy, 0),
+        _wrap2(d1, 1),
+        _wrap2(x, 1),
+        _wrap2(out, 1),
+        _wrap2(base, 1),
+        stream,
+    )
+    return out, d1.view(m, 2, num_groups)

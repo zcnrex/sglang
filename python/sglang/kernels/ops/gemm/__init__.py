@@ -621,6 +621,15 @@ register_op(
     spec.CUDA_SM10X,
     target="sglang.kernels.ops.gemm.muse_spark_router_gemv_cutedsl:router_gemv_cute",
 )
+register_op(
+    "gemm.dflash_conv_prepare",
+    KernelBackend.CUTE_DSL,
+    spec.CUDA_SM10X,
+    target=(
+        "sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_epilogue:"
+        "run_dflash_conv_prepare"
+    ),
+)
 register_op("gemm.router_gemv", KernelBackend.TRITON, spec.CUDA_OR_HIP)
 register_op(
     "gemm.router_gemm_bf16x3_cublas",
