@@ -195,8 +195,8 @@ def _seeded_topp_cand_gumbel_kernel(
     seed = tl.load(seeds_ptr + row).to(tl.uint64)
     pos = tl.load(positions_ptr + row).to(tl.uint32)
     gumbel = _gumbel_f64_from_seed_pos_col(seed, pos, col.to(tl.uint32))
-    # Match top_k_top_p_min_p_sampling_from_probs_torch: compute log in FP32, then promote.
-    lp = tl.extra.cuda.libdevice.log(vals.to(tl.float32)).to(tl.float64)
+    # Match top_k_top_p_min_p_sampling_from_probs_torch: promote to FP64 before log.
+    lp = tl.extra.cuda.libdevice.log(vals.to(tl.float64))
     score = tl.where(alive, gumbel + lp, -float("inf"))
     best_rank = tl.argmax(score, axis=0)
     token_id = tl.load(top_idx_ptr + base + best_rank).to(tl.int32)
@@ -234,9 +234,9 @@ def _seeded_multinomial_f64_kernel(
         start = tile * BLOCK_SIZE
         col = start + offs
         mask = col < num_cols
-        p = tl.load(probs_ptr + base + col, mask=mask, other=0.0).to(tl.float32)
+        p = tl.load(probs_ptr + base + col, mask=mask, other=0.0).to(tl.float64)
         gumbel = _gumbel_f64_from_seed_pos_col(seed, pos, col.to(tl.uint32))
-        lp = tl.extra.cuda.libdevice.log(p).to(tl.float64)
+        lp = tl.extra.cuda.libdevice.log(p)
         score = tl.where(mask, gumbel + lp, -float("inf"))
         tile_idx = tl.argmax(score, axis=0)
         tile_score = tl.max(score, axis=0)
@@ -292,6 +292,25 @@ def seeded_top_p_sampling_cuda(
 ) -> torch.Tensor:
     """Fast-path seeded pure top-p sampling via top-1025 sort + exact fallback."""
     batch_size = probs.shape[0]
+    if probs.ndim != 2 or probs.shape[-1] <= 1025:
+        raise ValueError(
+            f"seeded_top_p_sampling_cuda expects 2D probs with width > 1025, got {tuple(probs.shape)}"
+        )
+    if top_ps.ndim != 1 or top_ps.shape[0] != batch_size:
+        raise ValueError(
+            f"top_ps must have shape ({batch_size},), got {tuple(top_ps.shape)}"
+        )
+    if seeds.ndim != 1 or seeds.shape[0] != batch_size:
+        raise ValueError(
+            f"seeds must have shape ({batch_size},), got {tuple(seeds.shape)}"
+        )
+    if positions.ndim != 1 or positions.shape[0] != batch_size:
+        raise ValueError(
+            f"positions must have shape ({batch_size},), got {tuple(positions.shape)}"
+        )
+    top_ps = top_ps.contiguous()
+    seeds = seeds.contiguous()
+    positions = positions.contiguous()
     top_vals, top_idx = torch.topk(probs, k=1025, dim=-1, sorted=True)
     out = torch.empty(batch_size, dtype=torch.int32, device=probs.device)
     fallback = torch.empty(batch_size, dtype=torch.uint8, device=probs.device)
