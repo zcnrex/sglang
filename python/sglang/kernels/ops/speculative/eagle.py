@@ -57,17 +57,17 @@ def fill_accept_out_cache_loc(
     accept_index,
     out_cache_loc,
     accept_out_cache_loc,
+    size,
     size_upper: tl.constexpr,
 ):
-    pid = tl.program_id(axis=0)
-    offset = tl.arange(0, size_upper)
-
-    masks = (tl.load(accept_index + offset, offset < pid, other=-1) != -1).to(tl.int64)
-    dst = tl.sum(masks)
-    src = tl.load(accept_index + pid)
-    if src > -1:
-        value = tl.load(out_cache_loc + src)
-        tl.store(accept_out_cache_loc + dst, value)
+    # Single-program O(size) prefix-sum compaction (replaces O(size^2) scan).
+    offsets = tl.arange(0, size_upper)
+    in_bounds = offsets < size
+    src = tl.load(accept_index + offsets, mask=in_bounds, other=-1)
+    valid = in_bounds & (src > -1)
+    dst = tl.cumsum(valid.to(tl.int64), axis=0) - 1
+    value = tl.load(out_cache_loc + src, mask=valid, other=0)
+    tl.store(accept_out_cache_loc + dst, value, mask=valid)
 
 
 def fill_accept_out_cache_loc_func(
@@ -83,12 +83,25 @@ def fill_accept_out_cache_loc_func(
             accept_out_cache_loc,
         )
         return
-    fill_accept_out_cache_loc[(size,)](
-        accept_index,
-        out_cache_loc,
-        accept_out_cache_loc,
-        next_power_of_2(size),
-    )
+    if size == 0:
+        return
+    if size <= 8192 and accept_index.is_contiguous():
+        block = next_power_of_2(size)
+        fill_accept_out_cache_loc[(1,)](
+            accept_index,
+            out_cache_loc,
+            accept_out_cache_loc,
+            size,
+            block,
+            num_warps=4 if block <= 512 else 8,
+        )
+        return
+    flat = accept_index.reshape(-1)[:size]
+    valid = flat > -1
+    dst = torch.cumsum(valid, dim=0, dtype=torch.int64) - 1
+    safe = flat.clamp(min=0).to(torch.int64)
+    vals = out_cache_loc[safe]
+    accept_out_cache_loc.scatter_(0, dst[valid], vals[valid])
 
 
 @triton.jit(do_not_specialize=["BS", "PREDICT_SIZE"])

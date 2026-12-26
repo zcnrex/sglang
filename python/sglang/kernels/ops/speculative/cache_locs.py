@@ -764,6 +764,27 @@ def assign_extend_cache_locs_func(
         return out_cache_loc
 
 
+@triton.jit
+def _fill_front_out_cache_loc_kernel(
+    num_front_ptr,
+    out_cache_loc_ptr,
+    front_out_cache_loc_ptr,
+    window_stride: tl.constexpr,
+    num_reqs_upper: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    req_offsets = tl.arange(0, num_reqs_upper)
+    counts = tl.load(num_front_ptr + req_offsets, mask=req_offsets < pid, other=0).to(
+        tl.int64
+    )
+    dst_base = tl.sum(counts, axis=0)
+    my_count = tl.load(num_front_ptr + pid).to(tl.int64)
+    src_base = pid * window_stride
+    for i in range(my_count):
+        val = tl.load(out_cache_loc_ptr + src_base + i)
+        tl.store(front_out_cache_loc_ptr + dst_base + i, val)
+
+
 def fill_front_out_cache_loc_func(
     num_front: torch.Tensor,
     out_cache_loc: torch.Tensor,
@@ -771,10 +792,12 @@ def fill_front_out_cache_loc_func(
 ):
     """Pack the first ``num_front[i]`` slots of request i's window in ``out_cache_loc``."""
     bs = num_front.numel()
+    if bs == 0:
+        return
     window = out_cache_loc.view(bs, -1)
-    rows = torch.arange(bs, device=window.device)
-    starts = torch.zeros_like(num_front)
     if _is_cpu:
+        rows = torch.arange(bs, device=window.device)
+        starts = torch.zeros_like(num_front)
         assign_extend_cache_locs_cpu(
             rows,
             window.int(),
@@ -784,11 +807,9 @@ def fill_front_out_cache_loc_func(
             window.shape[1],
         )
         return
-    assign_extend_cache_locs[(bs,)](
-        rows,
-        window,
-        starts,
+    _fill_front_out_cache_loc_kernel[(bs,)](
         num_front,
+        window,
         front_out_cache_loc,
         window.shape[1],
         next_power_of_2(bs),
