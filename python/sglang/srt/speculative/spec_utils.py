@@ -542,13 +542,28 @@ def record_stream_for_v2_verify(batch, verify_input, fwd_stream):
 def spec_need_hidden_states() -> bool:
     # STANDALONE drafts don't consume `spec_info.hidden_states` (vanilla LLM).
     # multi_layer_eagle, DFLASH, and DSPARK don't relay hidden_states through FutureMap.
-    # Single-step EAGLE/EAGLE3 breaks on step 0 without reading hidden_states.
     spec = get_spec()
     if spec.speculative_algorithm in ("STANDALONE", "DFLASH", "DSPARK"):
         return False
     if spec.enable_multi_layer_eagle:
         return False
-    return spec.speculative_num_steps != 1
+    # Only skip for fixed single-step EAGLE/EAGLE3: FROZEN_KV_MTP consumes
+    # relayed hidden_states at steps=1, and adaptive spec can switch to >1 step.
+    if (
+        spec.speculative_algorithm in ("EAGLE", "EAGLE3")
+        and spec.speculative_num_steps == 1
+    ):
+        if not spec.speculative_adaptive:
+            return False
+        from sglang.srt.speculative.adaptive_spec_params import (
+            resolve_candidate_steps_from_config,
+        )
+
+        candidate_steps = resolve_candidate_steps_from_config(
+            cfg_path=spec.speculative_adaptive_config,
+        )
+        return max(candidate_steps) > 1
+    return True
 
 
 def _select_top_k_tokens_first(

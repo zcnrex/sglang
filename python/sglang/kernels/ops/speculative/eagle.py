@@ -67,7 +67,33 @@ def fill_accept_out_cache_loc(
     valid = in_bounds & (src > -1)
     dst = tl.cumsum(valid.to(tl.int64), axis=0) - 1
     value = tl.load(out_cache_loc + src, mask=valid, other=0)
-    tl.store(accept_out_cache_loc + dst, value, mask=valid)
+    tl.store(
+        accept_out_cache_loc + dst,
+        value.to(accept_out_cache_loc.dtype.element_ty),
+        mask=valid,
+    )
+
+
+@triton.jit
+def _fill_accept_out_cache_loc_scatter(
+    accept_index,
+    out_cache_loc,
+    accept_out_cache_loc,
+    dst_indices,
+    size,
+    BLOCK_SIZE: tl.constexpr,
+):
+    offsets = tl.program_id(axis=0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    in_bounds = offsets < size
+    src = tl.load(accept_index + offsets, mask=in_bounds, other=-1)
+    valid = in_bounds & (src > -1)
+    dst = tl.load(dst_indices + offsets, mask=valid, other=0)
+    value = tl.load(out_cache_loc + src, mask=valid, other=0)
+    tl.store(
+        accept_out_cache_loc + dst,
+        value.to(accept_out_cache_loc.dtype.element_ty),
+        mask=valid,
+    )
 
 
 def fill_accept_out_cache_loc_func(
@@ -96,12 +122,19 @@ def fill_accept_out_cache_loc_func(
             num_warps=4 if block <= 512 else 8,
         )
         return
-    flat = accept_index.reshape(-1)[:size]
-    valid = flat > -1
-    dst = torch.cumsum(valid, dim=0, dtype=torch.int64) - 1
-    safe = flat.clamp(min=0).to(torch.int64)
-    vals = out_cache_loc[safe]
-    accept_out_cache_loc.scatter_(0, dst[valid], vals[valid])
+    # Fixed-shape device-side compaction without boolean indexing / D2H sync.
+    flat = accept_index.reshape(-1)[:size].contiguous()
+    dst = torch.cumsum(flat > -1, dim=0, dtype=torch.int64) - 1
+    block_size = 1024
+    _fill_accept_out_cache_loc_scatter[(triton.cdiv(size, block_size),)](
+        flat,
+        out_cache_loc,
+        accept_out_cache_loc,
+        dst,
+        size,
+        BLOCK_SIZE=block_size,
+        num_warps=4,
+    )
 
 
 @triton.jit(do_not_specialize=["BS", "PREDICT_SIZE"])
