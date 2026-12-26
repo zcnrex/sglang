@@ -103,7 +103,7 @@ class TargetHiddenKvInjector:
         draft_seq_lens = torch.tensor(
             batch.prefix_lens, dtype=torch.int32, pin_memory=pin_memory
         ).to(device, non_blocking=True)
-        positions, _ = compute_position(
+        positions, extend_start_loc = compute_position(
             self.model_runner.prefill_attention_backend_str,
             draft_seq_lens,
             ctx_lens,
@@ -148,6 +148,7 @@ class TargetHiddenKvInjector:
                         ),
                         prefix_lens=draft_seq_lens,
                         extend_lens=ctx_lens,
+                        extend_start_loc=extend_start_loc,
                         positions=positions,
                         num_tokens=num_tokens,
                         ring_size=pool.swa_req_ring_size,
