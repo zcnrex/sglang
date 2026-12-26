@@ -111,7 +111,7 @@ def test_model_dispatch(rope_scaling, mode, dtype, should_fuse):
     should_prefill = (
         rope_scaling is None
         and mode == ForwardMode.EXTEND
-        and torch.cuda.get_device_capability()[0] == 9
+        and torch.cuda.get_device_capability()[0] in (9, 10)
     )
     if rope_scaling is not None:
         assert not layer.use_prefill_qk_norm_rope
@@ -187,8 +187,8 @@ def cuda_arch(major, minor):
     "arch,should_prefill",
     [
         (cuda_arch(9, 0), True),
-        (cuda_arch(10, 0), False),
-        (cuda_arch(10, 3), False),
+        (cuda_arch(10, 0), True),
+        (cuda_arch(10, 3), True),
         (cuda_arch(12, 0), False),
         (HipArch(), False),
         (DeviceArch(), False),

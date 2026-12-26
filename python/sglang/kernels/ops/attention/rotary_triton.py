@@ -158,22 +158,31 @@ def _triton_mrope_forward_fused(
     h_sin = h_cos + half_rd
     w_sin = w_cos + half_rd
     cos_offsets = tl.arange(0, pad_hd // 2)
+    valid_mask = cos_offsets < half_rd
     if is_interleaved:
         if is_interleaved_glm:
-            axes = tl.load(axis_map_ptr + cos_offsets, mask=cos_offsets < (pad_hd // 2))
-            t_mask = axes == 0
-            h_mask = axes == 1
-            w_mask = axes == 2
+            axes = tl.load(axis_map_ptr + cos_offsets, mask=valid_mask, other=-1)
+            t_mask = valid_mask & (axes == 0)
+            h_mask = valid_mask & (axes == 1)
+            w_mask = valid_mask & (axes == 2)
         else:
-            h_mask = ((cos_offsets % 3) == 1) & (cos_offsets <= 3 * mrope_section_h)
-            w_mask = ((cos_offsets % 3) == 2) & (cos_offsets <= 3 * mrope_section_w)
-            t_mask = ~(h_mask | w_mask)
+            h_mask = (
+                valid_mask
+                & ((cos_offsets % 3) == 1)
+                & (cos_offsets <= 3 * mrope_section_h)
+            )
+            w_mask = (
+                valid_mask
+                & ((cos_offsets % 3) == 2)
+                & (cos_offsets <= 3 * mrope_section_w)
+            )
+            t_mask = valid_mask & ~(h_mask | w_mask)
     else:
         t_end = mrope_section_t
         h_end = t_end + mrope_section_h
-        t_mask = cos_offsets < mrope_section_t
-        h_mask = (t_end <= cos_offsets) & (cos_offsets < h_end)
-        w_mask = (h_end <= cos_offsets) & (cos_offsets < half_rd)
+        t_mask = valid_mask & (cos_offsets < mrope_section_t)
+        h_mask = valid_mask & (t_end <= cos_offsets) & (cos_offsets < h_end)
+        w_mask = valid_mask & (h_end <= cos_offsets)
     t_cos_row = tl.load(t_cos + cos_offsets, mask=t_mask, other=0)
     t_sin_row = tl.load(t_sin + cos_offsets, mask=t_mask, other=0)
     h_cos_row = tl.load(h_cos + cos_offsets, mask=h_mask, other=0)

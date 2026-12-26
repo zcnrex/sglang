@@ -265,12 +265,13 @@ class MRotaryEmbedding(RotaryEmbedding):
         if positions.ndim == 2 and self.mrope_section:
             return self.forward_triton(positions, query, key)
         if (
-            _is_hip
-            and self.mrope_section
+            self.mrope_section
             and fused_set_kv_buffer_arg is None
             and positions.is_contiguous()
             and query.ndim == 2
             and key.ndim == 2
+            and query.stride(-1) == 1
+            and key.stride(-1) == 1
         ):
             # Text positions are M-RoPE positions with equal rows: the fused kernel
             # then rotates every frequency by the token's position, as the native
