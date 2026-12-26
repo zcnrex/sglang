@@ -437,6 +437,7 @@ class PagedIndexerMetadata:
                 "use_topk_v2",
                 "rows_per_request",
                 "deep_gemm_varlen",
+                "index_n_heads",
                 "use_bq6_mqa",
             ],
             copy_fields=copy_fields,

@@ -26,6 +26,11 @@ def is_sm100_fp4_paged_mqa_bq6_supported() -> bool:
 
 @cache_once
 def _jit_sm100_fp4_paged_mqa_bq6_module():
+    if not is_sm100_fp4_paged_mqa_bq6_supported():
+        raise RuntimeError(
+            "sm100_fp4_paged_mqa_logits_bq6 requires CUDA SM100 or SM103, "
+            f"got {current_arch().cuda}"
+        )
     return load_jit(
         make_name("sm100_fp4_paged_mqa_logits_bq6"),
         cuda_files=["deepseek_v4/sm100_fp4_paged_mqa_logits_bq6.cuh"],
