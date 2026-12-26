@@ -5680,6 +5680,7 @@ class DeepseekV4ForCausalLM(
 
     def precompile_kernels_after_loading(self) -> None:
         from sglang.srt.layers.moe.flashinfer_megamoe import (
+            FLASHINFER_MEGAMOE_SHARED_ONLINE_UPDATE_ERROR,
             fuse_flashinfer_megamoe_shared_experts,
             should_fuse_flashinfer_megamoe_shared_experts,
         )
@@ -5708,6 +5709,18 @@ class DeepseekV4ForCausalLM(
             elif should_fuse_flashinfer_megamoe_shared_experts(module):
                 if fuse_flashinfer_megamoe_shared_experts(module):
                     num_flashinfer_fused += 1
+        any_flashinfer_fused = num_flashinfer_fused > 0
+        pp_group = get_parallel().pp_group
+        if pp_group.world_size > 1 and torch.distributed.is_initialized():
+            flag = torch.tensor([1 if any_flashinfer_fused else 0], dtype=torch.int32)
+            torch.distributed.all_reduce(
+                flag, op=torch.distributed.ReduceOp.MAX, group=pp_group.cpu_group
+            )
+            any_flashinfer_fused = bool(flag.item() > 0)
+        if any_flashinfer_fused:
+            self._derived_weight_cache_error = (
+                FLASHINFER_MEGAMOE_SHARED_ONLINE_UPDATE_ERROR
+            )
         if num_flashinfer_fused > 0:
             logger.info(
                 "FlashInfer MegaMoE runs the shared expert of %d MoE layers "

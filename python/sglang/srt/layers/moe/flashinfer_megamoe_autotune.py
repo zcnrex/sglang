@@ -340,12 +340,24 @@ class MegaMoeTunedForward:
         }
         return {"knobs": knobs}
 
+    def _all_ranks_ok(self, local_ok: bool) -> bool:
+        if self.bootstrap.world_size == 1:
+            return local_ok
+        import torch.distributed as dist
+
+        if not dist.is_initialized():
+            return local_ok
+        states = [None] * self.bootstrap.world_size
+        dist.all_gather_object(states, local_ok, group=self.bootstrap.process_group)
+        return all(states)
+
     def _prepare_profiles(self, mega, tensors, capacities: list[int]) -> None:
         workspaces = {}
         profiles = []
         num_experts = self.fleet_params.num_experts
         warmup_inputs = _profile_inputs(tensors, 1, num_experts)
         share_scratch = self._share_scratch and len(capacities) > 1
+        pending_err: Exception | None = None
         try:
             for capacity in capacities:
                 inputs = None
@@ -363,13 +375,23 @@ class MegaMoeTunedForward:
                 else:
                     workspace = mega.create_workspace(capacity, **options)
                     workspaces[capacity] = workspace
+                    if not self._all_ranks_ok(pending_err is None):
+                        raise pending_err or RuntimeError(
+                            "MegaMoE profile preparation failed on another EP rank"
+                        )
                     mega.warmup(warmup_inputs, workspace=workspace)
             if share_scratch:
                 handles = _create_workspace_group(mega, profiles)
                 workspaces.update(zip(capacities, handles, strict=True))
                 for workspace in workspaces.values():
+                    if not self._all_ranks_ok(pending_err is None):
+                        raise pending_err or RuntimeError(
+                            "MegaMoE profile preparation failed on another EP rank"
+                        )
                     mega.warmup(warmup_inputs, workspace=workspace)
         except Exception:
+            # Workspace destruction is an EP collective; all ranks enter here
+            # together once _all_ranks_ok reports a rank-local preparation error.
             for workspace in reversed(workspaces.values()):
                 workspace.destroy()
             raise

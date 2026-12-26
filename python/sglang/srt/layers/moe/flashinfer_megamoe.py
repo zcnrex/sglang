@@ -506,9 +506,23 @@ def ensure_nvfp4_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:
                 **config_kwargs,
             )
         else:
+            from flashinfer.moe_ep import FinalizeMode
+
+            # FlashInfer 0.7.8's shared-scratch validator requires DEFAULT
+            # finalization; CAKE auto-selection would reject the whole group.
+            nvfp4_extra = (
+                {"finalize_mode": FinalizeMode.DEFAULT}
+                if (
+                    envs.SGLANG_FLASHINFER_MEGAMOE_SHARE_SCRATCH.get()
+                    and not layer.is_draft
+                    and not in_kernel_reduce
+                )
+                else {}
+            )
             megakernel_config = Nvfp4CutedslMegaMoeConfig(
                 apply_topk_in_fc1=True,
                 enable_in_kernel_fc2_reduce=in_kernel_reduce,
+                **nvfp4_extra,
                 **config_kwargs,
             )
 
@@ -962,6 +976,13 @@ def _shared_linear_e8m0_scale(linear: Any) -> torch.Tensor:
     return scale_u8.contiguous().view(torch.float8_e8m0fnu)
 
 
+FLASHINFER_MEGAMOE_SHARED_ONLINE_UPDATE_ERROR = (
+    "Online weight updates are not supported while the shared expert is "
+    "fused into the FlashInfer MegaMoE kernel: the kernel holds a prepared "
+    "copy of the shared weights that a reload does not rebuild."
+)
+
+
 def should_fuse_flashinfer_megamoe_shared_experts(moe: DeepseekV2MoE) -> bool:
     # FlashInfer's SM107 kernels for FP4 and NVFP4 experts take one replicated
     # MXFP8 E4M3 FFN that runs the routed experts' clamped SwiGLU.
@@ -976,6 +997,14 @@ def should_fuse_flashinfer_megamoe_shared_experts(moe: DeepseekV2MoE) -> bool:
     ):
         return False
     layer, shared = moe.experts, moe.shared_experts
+    # Skip CPU-offloaded shared weights: prepared copies live outside OffloaderV1.
+    if not (
+        shared.gate_up_proj.weight.is_cuda
+        and shared.gate_up_proj.weight_scale_inv.is_cuda
+        and shared.down_proj.weight.is_cuda
+        and shared.down_proj.weight_scale_inv.is_cuda
+    ):
+        return False
     return (
         layer.runner_backend is not None
         and layer.runner_backend.is_flashinfer_megamoe()
@@ -1035,11 +1064,7 @@ def fuse_flashinfer_megamoe_shared_experts(moe: DeepseekV2MoE) -> bool:
     )
     moe.experts._flashinfer_megamoe_shared_expert = (shared_config, shared_weights)
     moe.flashinfer_megamoe_shared_fused = True
-    moe._derived_weight_cache_error = (
-        "Online weight updates are not supported while the shared expert is "
-        "fused into the FlashInfer MegaMoE kernel: the kernel holds a prepared "
-        "copy of the shared weights that a reload does not rebuild."
-    )
+    moe._derived_weight_cache_error = FLASHINFER_MEGAMOE_SHARED_ONLINE_UPDATE_ERROR
     return True
 
 
