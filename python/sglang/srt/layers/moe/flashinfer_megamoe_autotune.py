@@ -21,7 +21,7 @@ import logging
 import os
 from bisect import bisect_left
 from contextlib import contextmanager
-from dataclasses import dataclass, fields, replace
+from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from functools import cache, cached_property
 from typing import Any
 
@@ -252,6 +252,10 @@ class MegaMoeTunedForward:
                 # Enum fields (e.g. finalize_mode) are not JSON-serializable;
                 # .name stays stable across processes for the cached key.
                 config[item.name] = value.name
+            elif is_dataclass(value):
+                # A nested config, such as a fused shared expert, selects a
+                # different kernel and is not JSON-serializable as an object.
+                config[item.name] = asdict(value)
             elif not isinstance(value, torch.Tensor):
                 config[item.name] = value
         # The enclosing flashinfer.autotune context validates runtime/compiler
@@ -300,7 +304,29 @@ class MegaMoeTunedForward:
             raise RuntimeError("MegaMoE autotune did not return its selected knobs")
         return knobs
 
-    def _profile_knobs(self, make_inputs, capacity: int) -> dict:
+    def _profile_options(self, mega, make_inputs, capacity: int) -> dict:
+        if hasattr(self.backend.megakernel, "kernel_variant"):
+            tune_workspace = getattr(mega, "tune_workspace", None)
+            if tune_workspace is None:
+                raise RuntimeError(
+                    "FlashInfer MegaMoE startup tuning requires MoEEpMegaLayer.tune_workspace"
+                )
+            err: Exception | None = None
+            profile_inputs = None
+            try:
+                profile_inputs = make_inputs()
+            except Exception as exc:
+                err = exc
+            if not self._all_ranks_ok(err is None):
+                raise err or RuntimeError(
+                    "MegaMoE profile input allocation failed on another EP rank"
+                )
+            config = tune_workspace(profile_inputs, capacity, kernel_variant="auto")
+            del profile_inputs
+            if config is None:
+                return {}
+            return {"kernel_variant": config.kernel_variant, "knobs": config.knobs}
+
         context = _active_context
         assert context is not None
         profile_key = f"{self._geometry_key}:{capacity}"
@@ -326,10 +352,11 @@ class MegaMoeTunedForward:
         context.publish(profile_key, knobs)
         # Restore tuple-valued knobs after AutoTuner's JSON round trip, as
         # FlashInfer's native cache loader does.
-        return {
+        knobs = {
             key: tuple(value) if isinstance(value, list) else value
             for key, value in knobs.items()
         }
+        return {"knobs": knobs}
 
     def _all_ranks_ok(self, local_ok: bool) -> bool:
         if self.bootstrap.world_size == 1:
@@ -348,10 +375,11 @@ class MegaMoeTunedForward:
         return bool(flag.item() == 1)
 
     def _prepare_profiles(self, mega, tensors, capacities: list[int]) -> None:
-        num_experts = self.fleet_params.num_experts
         workspaces = {}
         profiles = []
-        share = self._share_scratch and len(capacities) > 1
+        num_experts = self.fleet_params.num_experts
+        warmup_inputs = _profile_inputs(tensors, 1, num_experts)
+        share_scratch = self._share_scratch and len(capacities) > 1
         pending_err: Exception | None = None
         try:
             for capacity in capacities:
@@ -363,44 +391,30 @@ class MegaMoeTunedForward:
                         inputs = _profile_inputs(tensors, cap, num_experts)
                     return inputs
 
-                knobs = self._profile_knobs(_make_inputs, capacity)
-                if share:
-                    # FlashInfer 0.7.8 needs fixed knobs for the entire group.
-                    profiles.append({"max_tokens_per_rank": capacity, "knobs": knobs})
-                    inputs = None
+                options = self._profile_options(mega, _make_inputs, capacity)
+                inputs = None
+                if share_scratch:
+                    profiles.append({"max_tokens_per_rank": capacity, **options})
                 else:
-                    workspace = mega.create_workspace(capacity, knobs=knobs)
+                    workspace = mega.create_workspace(capacity, **options)
                     workspaces[capacity] = workspace
-                    try:
-                        ws_inputs = _make_inputs()
-                    except Exception as exc:
-                        pending_err = exc
-                        ws_inputs = None
                     if not self._all_ranks_ok(pending_err is None):
                         raise pending_err or RuntimeError(
-                            "MegaMoE profile input allocation failed on another EP rank"
+                            "MegaMoE profile preparation failed on another EP rank"
                         )
-                    mega.warmup(ws_inputs, workspace=workspace)
-                    del ws_inputs
-                    inputs = None
-            if share:
+                    mega.warmup(warmup_inputs, workspace=workspace)
+            if share_scratch:
                 handles = _create_workspace_group(mega, profiles)
                 workspaces.update(zip(capacities, handles, strict=True))
-                for capacity, workspace in workspaces.items():
-                    try:
-                        ws_inputs = _profile_inputs(tensors, capacity, num_experts)
-                    except Exception as exc:
-                        pending_err = exc
-                        ws_inputs = None
+                for workspace in workspaces.values():
                     if not self._all_ranks_ok(pending_err is None):
                         raise pending_err or RuntimeError(
-                            "MegaMoE profile input allocation failed on another EP rank"
+                            "MegaMoE profile preparation failed on another EP rank"
                         )
-                    mega.warmup(ws_inputs, workspace=workspace)
-                    del ws_inputs
+                    mega.warmup(warmup_inputs, workspace=workspace)
         except Exception:
             # Workspace destruction is an EP collective; all ranks enter here
-            # together once _all_ranks_ok reports a rank-local allocation error.
+            # together once _all_ranks_ok reports a rank-local preparation error.
             for workspace in reversed(workspaces.values()):
                 workspace.destroy()
             raise
