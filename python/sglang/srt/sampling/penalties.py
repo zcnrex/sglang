@@ -176,7 +176,7 @@ class PenaltyStatePool:
             kinds = _penalty_kinds(req.sampling_params)
             if not kinds:
                 continue
-            if self.bitset_mode and (kinds & _FREQUENCY):
+            if self.bitset_mode and (kinds & (_FREQUENCY | _MIN_NEW_TOKENS)):
                 self.bitset_mode = False
                 self._needs_unpack = self._bitset.shape[0] > 0
             if self.free_indices:
@@ -326,13 +326,17 @@ class PenaltyStatePool:
                     set_penalty_bitset_bits,
                 )
 
-                set_penalty_bitset_bits(self._bitset, replay_indices, replay_tokens)
+                set_penalty_bitset_bits(
+                    self._bitset, replay_indices, replay_tokens, self.vocab_size
+                )
             elif _is_cuda and tables.counts.is_cuda:
                 from sglang.kernels.ops.sampling.penalty_replay import (
                     replay_penalty_counts_flat,
                 )
 
-                replay_penalty_counts_flat(tables.counts, replay_indices, replay_tokens)
+                replay_penalty_counts_flat(
+                    tables.counts, replay_indices, replay_tokens, self.vocab_size
+                )
             else:
                 tables.counts.index_put_(
                     (replay_indices, replay_tokens),

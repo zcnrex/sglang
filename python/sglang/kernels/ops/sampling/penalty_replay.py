@@ -7,38 +7,42 @@ import triton
 import triton.language as tl
 
 
-@triton.jit(do_not_specialize=["num_replays", "row_stride"])
+@triton.jit(do_not_specialize=["num_replays", "row_stride", "vocab_size"])
 def _atomic_add_one_kernel(
     counts_ptr,
     row_indices_ptr,
     token_ids_ptr,
     num_replays,
     row_stride,
+    vocab_size,
     BLOCK_SIZE: tl.constexpr,
 ):
     offs = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offs < num_replays
     rows = tl.load(row_indices_ptr + offs, mask=mask, other=0).to(tl.int64)
     toks = tl.load(token_ids_ptr + offs, mask=mask, other=0).to(tl.int64)
-    tl.atomic_add(counts_ptr + rows * row_stride + toks, 1, mask=mask)
+    valid = mask & (toks >= 0) & (toks < vocab_size)
+    tl.atomic_add(counts_ptr + rows * row_stride + toks, 1, mask=valid)
 
 
-@triton.jit(do_not_specialize=["num_replays", "bitset_stride"])
+@triton.jit(do_not_specialize=["num_replays", "bitset_stride", "vocab_size"])
 def _atomic_set_bit_kernel(
     bitset_ptr,
     row_indices_ptr,
     token_ids_ptr,
     num_replays,
     bitset_stride,
+    vocab_size,
     BLOCK_SIZE: tl.constexpr,
 ):
     offs = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offs < num_replays
     rows = tl.load(row_indices_ptr + offs, mask=mask, other=0).to(tl.int64)
     toks = tl.load(token_ids_ptr + offs, mask=mask, other=0).to(tl.int64)
+    valid = mask & (toks >= 0) & (toks < vocab_size)
     word_idx = toks >> 5
     bit = tl.full((BLOCK_SIZE,), 1, dtype=tl.int32) << (toks & 31).to(tl.int32)
-    tl.atomic_or(bitset_ptr + rows * bitset_stride + word_idx, bit, mask=mask)
+    tl.atomic_or(bitset_ptr + rows * bitset_stride + word_idx, bit, mask=valid)
 
 
 @triton.jit
@@ -68,11 +72,14 @@ def replay_penalty_counts_flat(
     counts: torch.Tensor,
     replay_indices: torch.Tensor,
     replay_tokens: torch.Tensor,
+    vocab_size: int | None = None,
 ) -> None:
     """Increment counts[replay_indices[i], replay_tokens[i]] by 1 without allocating ones."""
     num_replays = replay_indices.numel()
     if num_replays == 0:
         return
+    if vocab_size is None:
+        vocab_size = counts.shape[1]
     block = 256
     _atomic_add_one_kernel[(triton.cdiv(num_replays, block),)](
         counts,
@@ -80,6 +87,7 @@ def replay_penalty_counts_flat(
         replay_tokens,
         num_replays,
         counts.stride(0),
+        vocab_size,
         BLOCK_SIZE=block,
         num_warps=4,
     )
@@ -95,8 +103,10 @@ def _accumulate_bitset_kernel(
     accept_mask_ptr,
     vocab_size,
     bitset_stride,
-    token_stride,
-    accept_stride,
+    token_row_stride,
+    token_col_stride,
+    accept_row_stride,
+    accept_col_stride,
     width: tl.constexpr,
     HAS_ACCEPT: tl.constexpr,
 ):
@@ -105,11 +115,15 @@ def _accumulate_bitset_kernel(
     pidx = tl.load(indices_ptr + i).to(tl.int64)
     added = 0
     for k in range(width):
-        tok = tl.load(token_ids_ptr + row * token_stride + k).to(tl.int64)
+        tok = tl.load(token_ids_ptr + row * token_row_stride + k * token_col_stride).to(
+            tl.int64
+        )
         valid = (tok >= 0) & (tok < vocab_size)
         if HAS_ACCEPT:
             valid = valid & (
-                tl.load(accept_mask_ptr + row * accept_stride + k).to(tl.int1)
+                tl.load(
+                    accept_mask_ptr + row * accept_row_stride + k * accept_col_stride
+                ).to(tl.int1)
             )
         if valid:
             word_idx = tok >> 5
@@ -143,7 +157,9 @@ def accumulate_penalty_bitset(
         vocab_size,
         bitset.stride(0),
         token_ids.stride(0),
+        token_ids.stride(1),
         accept_mask.stride(0) if accept_mask is not None else 0,
+        accept_mask.stride(1) if accept_mask is not None else 0,
         width=token_ids.shape[1],
         HAS_ACCEPT=accept_mask is not None,
         num_warps=1,
@@ -154,11 +170,14 @@ def set_penalty_bitset_bits(
     bitset: torch.Tensor,
     row_indices: torch.Tensor,
     token_ids: torch.Tensor,
+    vocab_size: int | None = None,
 ) -> None:
     """Atomically set (row_indices[i], token_ids[i]) in packed int32 bitset."""
     num_items = row_indices.numel()
     if num_items == 0:
         return
+    if vocab_size is None:
+        vocab_size = bitset.shape[1] * 32
     block = 256
     _atomic_set_bit_kernel[(triton.cdiv(num_items, block),)](
         bitset,
@@ -166,6 +185,7 @@ def set_penalty_bitset_bits(
         token_ids,
         num_items,
         bitset.stride(0),
+        vocab_size,
         BLOCK_SIZE=block,
         num_warps=4,
     )
