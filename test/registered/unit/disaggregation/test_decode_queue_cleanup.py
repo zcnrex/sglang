@@ -1217,10 +1217,14 @@ class TestAsyncMetadataSenderAndStaging(CustomTestCase):
             deliveries.append((payload, threading.get_ident()))
 
         stalled = SimpleNamespace(
-            _is_send_cancelled=lambda: False, send_metadata=send_stalled
+            _lifecycle_lock=threading.RLock(),
+            _is_send_cancelled=lambda: False,
+            send_metadata=send_stalled,
         )
         healthy = SimpleNamespace(
-            _is_send_cancelled=lambda: False, send_metadata=send_healthy
+            _lifecycle_lock=threading.RLock(),
+            _is_send_cancelled=lambda: False,
+            send_metadata=send_healthy,
         )
         caller = threading.get_ident()
 
@@ -1233,6 +1237,104 @@ class TestAsyncMetadataSenderAndStaging(CustomTestCase):
             release.set()
             sender.close()
         self.assertEqual([payload for payload, _ in deliveries], ["healthy", "stalled"])
+
+    def test_async_send_waits_for_rebind_registration(self):
+        """Worker publication waits until _rebind() finishes registering under _lifecycle_lock."""
+        reg_paused = threading.Event()
+        reg_resume = threading.Event()
+        send_entered = threading.Event()
+        events = []
+
+        class _Rx(CommonKVReceiver):
+            def __init__(self):
+                self.bootstrap_room = 7
+                self.init_time = None
+                self.conclude_state = None
+                self.prefill_dp_rank = 0
+                self._lifecycle_lock = threading.RLock()
+                self._owns_bootstrap_room = True
+                self._send_cancelled = False
+                self._sent_metadata = None
+                self.bootstrap_infos = [{"rank_ip": "127.0.0.1", "rank_port": 1}]
+                self.kv_mgr = SimpleNamespace(
+                    record_failure=MagicMock(), update_status=MagicMock()
+                )
+
+            def init(self, prefill_dp_rank):
+                reg_paused.set()
+                assert reg_resume.wait(5)
+                events.append("rebind_registered")
+
+            def send_metadata(self, *args, **kwargs):
+                events.append("send_metadata")
+                send_entered.set()
+
+        rx = _Rx()
+        sender = _AsyncMetadataSender()
+
+        # Drive poll()/rebind() on a thread holding _lifecycle_lock.
+        def run_rebind():
+            with rx._lifecycle_lock:
+                rx._rebind()
+
+        poll_thread = threading.Thread(target=run_rebind)
+        poll_thread.start()
+        try:
+            self.assertTrue(reg_paused.wait(5))
+            sender.submit(rx, ("payload",), {})
+            self.assertFalse(send_entered.wait(0.05))
+        finally:
+            reg_resume.set()
+            poll_thread.join(timeout=5)
+            sender.close()
+        self.assertEqual(events, ["rebind_registered", "send_metadata"])
+
+    def test_dispatch_send_metadata_stays_inline_without_deferred_release(self):
+        """Async offload is disabled unless deferred decode KV release is enabled."""
+        from sglang.srt.disaggregation.base.conn import KVTransferDestination
+        from sglang.srt.environ import envs
+
+        queue = SimpleNamespace(enable_staging=False, _metadata_sender=None)
+
+        class _Rx(CommonKVReceiver):
+            def __init__(self, deferred: bool):
+                self.bootstrap_room = 9
+                self.init_time = None
+                self.conclude_state = None
+                self._lifecycle_lock = threading.RLock()
+                self._owns_bootstrap_room = True
+                self._send_cancelled = False
+                self.bootstrap_infos = [{"rank_ip": "127.0.0.1", "rank_port": 1}]
+                self.kv_mgr = SimpleNamespace(
+                    enable_deferred_decode_kv_release=deferred,
+                    record_failure=MagicMock(),
+                    update_status=MagicMock(),
+                )
+                self.send_metadata = MagicMock()
+
+        with envs.SGLANG_ENABLE_DISAGG_DECODE_ASYNC_SEND_METADATA.override(True):
+            rx_sync = _Rx(deferred=False)
+            req_sync = SimpleNamespace(kv_receiver=rx_sync, is_rebootstrap=False)
+            DecodeTransferQueue.dispatch_send_metadata(
+                queue, req_sync, ("p",), {"destination": KVTransferDestination.DEVICE}
+            )
+            self.assertIsNone(queue._metadata_sender)
+            rx_sync.send_metadata.assert_called_once_with(
+                "p", destination=KVTransferDestination.DEVICE
+            )
+
+            rx_async = _Rx(deferred=True)
+            req_async = SimpleNamespace(kv_receiver=rx_async, is_rebootstrap=False)
+            DecodeTransferQueue.dispatch_send_metadata(
+                queue, req_async, ("p",), {"destination": KVTransferDestination.DEVICE}
+            )
+            self.assertIsNotNone(queue._metadata_sender)
+            queue._metadata_sender.close()
+            rx_async.send_metadata.assert_called_once_with(
+                "p",
+                destination=KVTransferDestination.DEVICE,
+                timeout_started=True,
+            )
 
 
 if __name__ == "__main__":

@@ -641,14 +641,23 @@ class _AsyncMetadataSender:
         while (item := self._queue.get()) is not None:
             receiver, args, kwargs = item
             try:
-                if not receiver._is_send_cancelled():
-                    receiver.send_metadata(*args, **kwargs, timeout_started=True)
-            except Exception as e:
-                logger.exception(
-                    "Async send_metadata failed for bootstrap_room=%s",
-                    receiver.bootstrap_room,
-                )
-                receiver._record_async_failure(f"Async send_metadata failed: {e}")
+                # Hold _lifecycle_lock across send + failure handling so poll()/_rebind()
+                # cannot expose unregistered replacement endpoints or have an old send
+                # failure clobber a newly rebound connection.
+                with receiver._lifecycle_lock:
+                    try:
+                        if not receiver._is_send_cancelled():
+                            receiver.send_metadata(
+                                *args, **kwargs, timeout_started=True
+                            )
+                    except Exception as e:
+                        logger.exception(
+                            "Async send_metadata failed for bootstrap_room=%s",
+                            receiver.bootstrap_room,
+                        )
+                        receiver._record_async_failure(
+                            f"Async send_metadata failed: {e}"
+                        )
             finally:
                 # Drop pinned payloads before freeing a slot or waiting for more work.
                 del item, args, kwargs, receiver
@@ -2890,6 +2899,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             and kwargs.get("destination", KVTransferDestination.DEVICE)
             == KVTransferDestination.DEVICE
             and isinstance(receiver, CommonKVReceiver)
+            and receiver.kv_mgr.enable_deferred_decode_kv_release
             and receiver.bootstrap_infos is not None
         ):
             if not receiver._is_send_cancelled():
