@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from typing import Optional
 
 import torch
@@ -21,7 +20,7 @@ from .utils import make_name
 
 
 def is_indexer_amax_topk_enabled() -> bool:
-    return os.environ.get("SGLANG_DSV4_INDEXER_AMAX_TOPK", "1") != "0"
+    return envs.SGLANG_DSV4_INDEXER_AMAX_TOPK.get()
 
 
 @cache_once

@@ -298,20 +298,24 @@ struct AmaxParams {
   uint32_t max_blocks;
 };
 
+SGL_DEVICE uint16_t sanitize_nan_to_neginf(uint16_t const bits) {
+  return ((bits & 0x7FFFu) > 0x7F80u) ? kNegInfBits : bits;
+}
+
 template <bool kUsePDL, uint32_t kBlockTokens>
 __global__ __launch_bounds__(256, 4) void amax_bf16_128b_kernel(__grid_constant__ AmaxParams const params) {
   static_assert(kBlockTokens == 8u || kBlockTokens == 16u);
   constexpr uint32_t kThreads = 256u;
   constexpr uint32_t kUnroll = 4u;
   constexpr uint32_t kVecsPerCTA = kThreads * kUnroll;  // 1024 vectors = 8192 tokens/CTA
-  uint32_t const bx = blockIdx.y;
+  uint32_t const bx = blockIdx.x;
   uint32_t const tx = threadIdx.x;
   uint32_t const lane_id = tx & 31u;
   uint32_t const warp_id = tx >> 5u;
 
   uint32_t const seq_len = static_cast<uint32_t>(params.seq_lens[bx]);
   uint32_t const num_vecs = (seq_len + 7u) >> 3u;
-  uint32_t const vec_base = blockIdx.x * kVecsPerCTA;
+  uint32_t const vec_base = blockIdx.y * kVecsPerCTA;
   if (vec_base >= num_vecs) return;
 
   device::PDLWaitPrimary<kUsePDL>();
@@ -344,16 +348,17 @@ __global__ __launch_bounds__(256, 4) void amax_bf16_128b_kernel(__grid_constant_
 
     if constexpr (kBlockTokens == 8u) {
       if (v < nblocks) {
-        amax_row[v] = bitcast<uint16_t>(mx);
+        amax_row[v] = sanitize_nan_to_neginf(bitcast<uint16_t>(mx));
       }
     } else {
-      uint32_t const my_bits = static_cast<uint32_t>(bitcast<uint16_t>(mx));
+      uint32_t const my_bits = static_cast<uint32_t>(sanitize_nan_to_neginf(bitcast<uint16_t>(mx)));
       uint32_t const peer_bits = __shfl_xor_sync(device::warp::kFullMask, my_bits, 1);
-      bf16_t const pair_mx = __hmax(mx, bitcast<bf16_t>(static_cast<uint16_t>(peer_bits)));
+      bf16_t const pair_mx =
+          __hmax(bitcast<bf16_t>(static_cast<uint16_t>(my_bits)), bitcast<bf16_t>(static_cast<uint16_t>(peer_bits)));
       // Compact even lanes (0, 2, ..., 30) into lanes 0..15 for one contiguous 32B coalesced store per warp.
       uint32_t const out_bits = __shfl_sync(
           device::warp::kFullMask,
-          static_cast<uint32_t>(bitcast<uint16_t>(pair_mx)),
+          static_cast<uint32_t>(sanitize_nan_to_neginf(bitcast<uint16_t>(pair_mx))),
           static_cast<int32_t>((lane_id & 15u) * 2u));
       uint32_t const blk = ((vec_base + u * kThreads) >> 1u) + warp_id * 16u + lane_id;
       if (lane_id < 16u && blk < nblocks) {
@@ -1020,9 +1025,11 @@ struct TopKBF16BlockFilteredKernel {
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
-    TensorMatcher({B, L}).with_strides({S, 1}).with_dtype<bf16_t>().with_device(device_).verify(scores);
+    TensorMatcher({B, L}).with_strides({S, 1}).with_dtype<bf16_t>().with_device(device_).ensure_alignment(16).verify(
+        scores);
     TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(seq_lens);
-    TensorMatcher({B, NB}).with_strides({AS, 1}).with_dtype<bf16_t>().with_device(device_).verify(amax_out);
+    TensorMatcher({B, NB}).with_strides({AS, 1}).with_dtype<bf16_t>().with_device(device_).ensure_alignment(16).verify(
+        amax_out);
     CHECK_HOST(block_tokens == 8u || block_tokens == 16u) << "block_tokens must be 8 or 16";
     CHECK_HOST(S.unwrap() % impl::kVecSize == 0) << "score_stride must be 8-aligned";
 
@@ -1043,7 +1050,7 @@ struct TopKBF16BlockFilteredKernel {
     uint32_t const max_vecs = (max_len + 7u) >> 3u;
     uint32_t const chunks = (max_vecs + 1023u) / 1024u;
     if (batch == 0u || chunks == 0u) return;
-    dim3 const grid{chunks, batch, 1u};
+    dim3 const grid{batch, chunks, 1u};
     DLDevice const dev = device_.unwrap();
     if (block_tokens == 8u) {
       LaunchKernel(grid, 256u, dev).config({.use_pdl = kPDL}).launch(impl::amax_bf16_128b_kernel<kPDL, 8u>, params);
@@ -1071,8 +1078,10 @@ struct TopKBF16BlockFilteredKernel {
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
-    TensorMatcher({B, L}).with_strides({S, 1}).with_dtype<bf16_t>().with_device(device_).verify(scores);
-    TensorMatcher({B, NB}).with_strides({AS, 1}).with_dtype<bf16_t>().with_device(device_).verify(amax16);
+    TensorMatcher({B, L}).with_strides({S, 1}).with_dtype<bf16_t>().with_device(device_).ensure_alignment(16).verify(
+        scores);
+    TensorMatcher({B, NB}).with_strides({AS, 1}).with_dtype<bf16_t>().with_device(device_).ensure_alignment(16).verify(
+        amax16);
     TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(seq_lens);
     TensorMatcher({B, -1}).with_strides({-1, 1}).with_dtype<int32_t>().with_device(device_).verify(page_table);
     TensorMatcher({B, K}).with_strides({O, 1}).with_dtype<int32_t>().with_device(device_).verify(page_indices);
@@ -1137,8 +1146,10 @@ struct TopKBF16BlockFilteredKernel {
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
-    TensorMatcher({B, L}).with_strides({S, 1}).with_dtype<bf16_t>().with_device(device_).verify(scores);
-    TensorMatcher({B, NB}).with_strides({AS, 1}).with_dtype<bf16_t>().with_device(device_).verify(amax8);
+    TensorMatcher({B, L}).with_strides({S, 1}).with_dtype<bf16_t>().with_device(device_).ensure_alignment(16).verify(
+        scores);
+    TensorMatcher({B, NB}).with_strides({AS, 1}).with_dtype<bf16_t>().with_device(device_).ensure_alignment(16).verify(
+        amax8);
     TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(seq_lens);
     TensorMatcher({B, -1}).with_strides({-1, 1}).with_dtype<int32_t>().with_device(device_).verify(page_table);
     TensorMatcher({B, K}).with_strides({O, 1}).with_dtype<int32_t>().with_device(device_).verify(page_indices);

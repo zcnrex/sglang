@@ -1953,6 +1953,8 @@ class Envs:
     # (the DSV4.1 decode indexer at mixed contexts) and loses on uniform long ones.
     # Same values as off; on ties it may pick other columns.
     SGLANG_DEEP_SELECT_MULTIWAVE = EnvBool(False)
+    # Coalesced 128-bit BF16 block-max + fused block-filtered indexer top-k.
+    SGLANG_DSV4_INDEXER_AMAX_TOPK = EnvBool(True)
 
     # ===================================================================
     # Kernel selection and fused backends

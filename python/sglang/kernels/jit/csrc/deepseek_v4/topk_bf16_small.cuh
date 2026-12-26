@@ -397,6 +397,7 @@ struct TopKBF16Kernel {
         .with_strides({S, 1})
         .with_dtype<bf16_t>()
         .with_device(device_)
+        .ensure_alignment(16)
         .verify(scores);
     TensorMatcher({B})  // seq_lens
         .with_dtype<int32_t>()
@@ -445,7 +446,8 @@ struct TopKBF16Kernel {
     auto O = SymbolicSize{"out_indices_stride"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
-    TensorMatcher({B, L}).with_strides({S, 1}).with_dtype<bf16_t>().with_device(device_).verify(scores);
+    TensorMatcher({B, L}).with_strides({S, 1}).with_dtype<bf16_t>().with_device(device_).ensure_alignment(16).verify(
+        scores);
     TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(seq_lens);
     TensorMatcher({B, K}).with_strides({O, 1}).with_dtype<int32_t>().with_device(device_).verify(out_indices);
     CHECK_HOST(L.unwrap() <= C::kMaxSeqLen) << "rows longer than kMaxSeqLen take the streaming top-k";

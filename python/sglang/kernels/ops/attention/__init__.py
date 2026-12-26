@@ -78,6 +78,19 @@ del _mod, _fn
 
 register_op("attention.qk_norm_rope", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("attention.dcp_push_combine", KernelBackend.JIT, spec.CUDA_ONLY)
+for _fn in (
+    "amax_bf16_128b",
+    "topk_transform_bf16_block_filtered_16",
+    "topk_and_publish_bf16_from_amax8",
+    "publish_identity_candidate_blocks_bf16",
+):
+    register_op(
+        f"attention.{_fn}",
+        KernelBackend.JIT,
+        spec.CUDA_ONLY,
+        target=f"sglang.kernels.ops.attention.dsv4.topk:{_fn}",
+    )
+del _fn
 
 register_op(
     "attention.kda_qwen38_qsa_sm121",
