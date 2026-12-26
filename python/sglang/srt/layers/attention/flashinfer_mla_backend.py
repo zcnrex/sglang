@@ -373,6 +373,11 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             self._fast_plan_cpu_recorded = [False] * 4
             self._fast_plan_cpu_idx = 0
 
+    def requires_eager_metadata_for(self, forward_mode: ForwardMode) -> bool:
+        # Target-verify and draft-extend fast plans record CUDA completion events
+        # on the host staging ring, which cannot be captured into a glue graph.
+        return forward_mode.is_target_verify() or forward_mode.is_draft_extend_v2()
+
     def _acquire_fast_plan_cpu_buffers(
         self, bs: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[int]]:
@@ -381,7 +386,7 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         for offset in range(num_slots):
             slot = (self._fast_plan_cpu_idx + offset) % num_slots
             event = self._fast_plan_cpu_ring[slot][3]
-            if event is None or not self._fast_plan_cpu_recorded[slot] or event.query():
+            if not self._fast_plan_cpu_recorded[slot] or event.query():
                 self._fast_plan_cpu_idx = (slot + 1) % num_slots
                 qo_buf, kv_indptr_buf, kv_len_buf, _ = self._fast_plan_cpu_ring[slot]
                 return qo_buf, kv_indptr_buf, kv_len_buf, slot
@@ -396,10 +401,8 @@ class FlashInferMLAAttnBackend(AttentionBackend):
 
     def _record_fast_plan_cpu_slot(self, slot: Optional[int]) -> None:
         if slot is not None:
-            event = self._fast_plan_cpu_ring[slot][3]
-            if event is not None:
-                event.record()
-                self._fast_plan_cpu_recorded[slot] = True
+            self._fast_plan_cpu_ring[slot][3].record()
+            self._fast_plan_cpu_recorded[slot] = True
 
     def init_forward_metadata_out_graph(
         self,

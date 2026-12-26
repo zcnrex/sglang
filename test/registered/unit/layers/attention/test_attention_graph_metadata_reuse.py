@@ -95,16 +95,12 @@ class TestFlashInferCudaGraphMetadataReuse(CustomTestCase):
                 backend.device = "cpu"
                 backend.q_indptr_decode = torch.arange(3, dtype=torch.int32)
                 backend.kv_indptr = torch.zeros(3, dtype=torch.int32)
-                backend._fast_plan_cpu_ring = [
-                    (
-                        torch.zeros(3, dtype=torch.int32),
-                        torch.zeros(3, dtype=torch.int32),
-                        torch.zeros(2, dtype=torch.int32),
-                        None,
-                    )
-                ]
-                backend._fast_plan_cpu_recorded = [False]
-                backend._fast_plan_cpu_idx = 0
+                backend._acquire_fast_plan_cpu_buffers = lambda bs: (
+                    torch.zeros(bs + 1, dtype=torch.int32),
+                    torch.zeros(bs + 1, dtype=torch.int32),
+                    torch.zeros(bs, dtype=torch.int32),
+                    None,
+                )
                 _init_mla_graph_state(backend)
 
                 def update_decode(lengths, *args, decode_wrapper, **kwargs):
