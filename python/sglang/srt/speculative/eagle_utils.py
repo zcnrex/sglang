@@ -326,7 +326,8 @@ def build_tree_kernel_efficient(
         if tree_mask_mode == TreeMaskMode.QLEN_ONLY:
             tree_mask.fill_(True)
         elif tree_mask_mode == TreeMaskMode.QLEN_ONLY_BITPACKING:
-            tree_mask.fill_(0)
+            if not _is_cuda:
+                tree_mask.fill_(0)
         elif tree_mask_mode == TreeMaskMode.FULL_MASK:
             # Only the [0, seq_len) prefix columns depend on this fill; the
             # kernel below writes every tree cell itself. Skip the (up to
@@ -345,7 +346,8 @@ def build_tree_kernel_efficient(
     elif tree_mask_mode == TreeMaskMode.QLEN_ONLY_BITPACKING:
         packed_dtypes = [torch.uint8, torch.uint16, torch.uint32]
         packed_dtype_idx = int(math.ceil(math.log2((num_verify_tokens + 7) // 8)))
-        tree_mask = torch.zeros(
+        alloc = torch.empty if _is_cuda else torch.zeros
+        tree_mask = alloc(
             (num_verify_tokens * bs,),
             dtype=packed_dtypes[packed_dtype_idx],
             device=device,

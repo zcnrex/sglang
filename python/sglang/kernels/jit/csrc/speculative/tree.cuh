@@ -152,19 +152,35 @@ inline void verify_tree_greedy(
       .verify(predicts);
   CHECK_HOST(draft_tokens.unwrap() > 0 && spec_tokens.unwrap() > 0);
   if (batch_size.unwrap() == 0) return;
-  LaunchKernel(static_cast<uint32_t>(batch_size.unwrap()), 1, device.unwrap())(
-      speculative::VerifyTreeGreedy<int32_t, int64_t>,
-      static_cast<int32_t*>(predicts.data_ptr()),
-      static_cast<int32_t*>(accept_index.data_ptr()),
-      static_cast<int32_t*>(accept_token_num.data_ptr()),
-      static_cast<int64_t*>(candidates.data_ptr()),
-      static_cast<int64_t*>(retrive_index.data_ptr()),
-      static_cast<int64_t*>(retrive_next_token.data_ptr()),
-      static_cast<int64_t*>(retrive_next_sibling.data_ptr()),
-      static_cast<int64_t*>(target_predict.data_ptr()),
-      static_cast<uint32_t>(batch_size.unwrap()),
-      static_cast<uint32_t>(spec_tokens.unwrap()),
-      static_cast<uint32_t>(draft_tokens.unwrap()));
+  if (draft_tokens.unwrap() <= 32) {
+    LaunchKernel(static_cast<uint32_t>(batch_size.unwrap()), 32, device.unwrap())(
+        speculative::VerifyTreeGreedyWarp<int32_t, int64_t>,
+        static_cast<int32_t*>(predicts.data_ptr()),
+        static_cast<int32_t*>(accept_index.data_ptr()),
+        static_cast<int32_t*>(accept_token_num.data_ptr()),
+        static_cast<int64_t*>(candidates.data_ptr()),
+        static_cast<int64_t*>(retrive_index.data_ptr()),
+        static_cast<int64_t*>(retrive_next_token.data_ptr()),
+        static_cast<int64_t*>(retrive_next_sibling.data_ptr()),
+        static_cast<int64_t*>(target_predict.data_ptr()),
+        static_cast<uint32_t>(batch_size.unwrap()),
+        static_cast<uint32_t>(spec_tokens.unwrap()),
+        static_cast<uint32_t>(draft_tokens.unwrap()));
+  } else {
+    LaunchKernel(static_cast<uint32_t>(batch_size.unwrap()), 1, device.unwrap())(
+        speculative::VerifyTreeGreedy<int32_t, int64_t>,
+        static_cast<int32_t*>(predicts.data_ptr()),
+        static_cast<int32_t*>(accept_index.data_ptr()),
+        static_cast<int32_t*>(accept_token_num.data_ptr()),
+        static_cast<int64_t*>(candidates.data_ptr()),
+        static_cast<int64_t*>(retrive_index.data_ptr()),
+        static_cast<int64_t*>(retrive_next_token.data_ptr()),
+        static_cast<int64_t*>(retrive_next_sibling.data_ptr()),
+        static_cast<int64_t*>(target_predict.data_ptr()),
+        static_cast<uint32_t>(batch_size.unwrap()),
+        static_cast<uint32_t>(spec_tokens.unwrap()),
+        static_cast<uint32_t>(draft_tokens.unwrap()));
+  }
 }
 
 /// \brief Reconstruct retrieval links and positions from an ngram tree mask.
