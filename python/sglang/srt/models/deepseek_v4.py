@@ -819,6 +819,9 @@ def deepseek_v4_attention_with_output(
 
     original_out_cache_loc = forward_batch.out_cache_loc
     forward_batch.out_cache_loc = original_out_cache_loc[:real_num_tokens]
+    # The backend's verify-merged mixed split writes into this slice in place.
+    out_view = output[:real_num_tokens]
+    forward_batch.attn_output_buffer = out_view
 
     attn_backend = get_attn_backend()
     try:
@@ -834,6 +837,11 @@ def deepseek_v4_attention_with_output(
         )
     finally:
         forward_batch.out_cache_loc = original_out_cache_loc
+        forward_batch.attn_output_buffer = None
+
+    if ret is out_view:
+        output[real_num_tokens:].zero_()
+        return
 
     assert output[:real_num_tokens].numel() == ret.numel(), (
         f"Output tensor element mismatch: {output[:real_num_tokens].numel()} != {ret.numel()}"
@@ -3136,6 +3144,8 @@ class MQALayer(MqaAttentionBase):
                     save_kv_cache=save_kv_cache,
                     **attn_kwargs,
                 )
+            # Only heads [tp_slice] may be read: with
+            # SGLANG_OPT_DSV4_ATTN_OUTPUT_TP_LOCAL_COPY the other heads of `o` are stale.
             o = o[:, tp_slice, :]
         o = self._project_wo_a(
             o,

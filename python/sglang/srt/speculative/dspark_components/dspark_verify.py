@@ -51,6 +51,7 @@ from sglang.srt.speculative.dflash_utils import build_speculative_verify_target_
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
     TargetHiddenKvInjector,
+    VerifyPlacement,
 )
 from sglang.srt.speculative.dspark_components.dspark_planner import VerifyWindow
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
@@ -534,6 +535,7 @@ class TargetVerifyExecutor:
         commit_lens: torch.Tensor,
         bs: int,
         run_compact: bool,
+        placement: Optional[VerifyPlacement] = None,
     ) -> None:
         assert self.kv_injector is not None, "commit_hidden needs a kv_injector"
         if run_compact:
@@ -561,12 +563,20 @@ class TargetVerifyExecutor:
             state_slot = (
                 batch.req_pool_indices[:bs].view(-1, 1).expand(bs, vlen).reshape(-1)
             )
-        cache_loc = getattr(verify_window, "draft_ring_locs", None)
-        # Ring rows are addressed by position; the plan's window ids are pool slots.
         inject_iteration_ids = None
-        if cache_loc is None:
-            cache_loc = self.kv_injector.ids_for(verify_window.iteration_ids)
-            inject_iteration_ids = verify_window.iteration_ids
+        swa_loc = None
+        if placement is not None:
+            cache_loc = placement.cache_loc
+            swa_loc = placement.swa_loc
+            # Ring rows are addressed by position; the plan's window ids are pool slots.
+            if getattr(verify_window, "draft_ring_locs", None) is None:
+                inject_iteration_ids = verify_window.iteration_ids
+        else:
+            cache_loc = getattr(verify_window, "draft_ring_locs", None)
+            # Ring rows are addressed by position; the plan's window ids are pool slots.
+            if cache_loc is None:
+                cache_loc = self.kv_injector.ids_for(verify_window.iteration_ids)
+                inject_iteration_ids = verify_window.iteration_ids
         extra = {}
         pending, self._pending_commit_kv = self._pending_commit_kv, None
         if pending is not None:
@@ -583,6 +593,7 @@ class TargetVerifyExecutor:
             commit_lens=commit_lens,
             state_slot=state_slot,
             iteration_ids=inject_iteration_ids,
+            swa_loc=swa_loc,
             batch=batch,
             **extra,
         )
