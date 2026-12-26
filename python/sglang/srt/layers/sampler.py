@@ -72,16 +72,13 @@ def _fi_batch_invariant_logits_supported(
     logits: torch.Tensor,
     sampling_info: SamplingBatchInfo,
     simple_sampling_case: bool,
-    return_sampling_mask: bool,
 ) -> bool:
     """True when FlashInfer's SM100/SM103/SM107 batch-invariant logits kernel can run."""
     global _FI_BI_API_OK, _FI_BI_UNSUPPORTED_ERR
     if (
         not is_cuda()
-        or return_sampling_mask
         or sampling_info.sampling_seeds is None
         or sampling_info.temperatures is None
-        or sampling_info.facts.need_min_p
         or not logits.is_cuda
         or logits.ndim != 2
         or logits.shape[0] == 0
@@ -412,11 +409,12 @@ class Sampler(nn.Module):
                     )
                 )
             elif (
-                _fi_batch_invariant_logits_supported(
+                not return_sampling_mask
+                and not sampling_info.facts.need_min_p
+                and _fi_batch_invariant_logits_supported(
                     logits,
                     sampling_info,
                     simple_sampling_case,
-                    return_sampling_mask,
                 )
                 and (
                     fi_tokens := _run_fi_batch_invariant_logits(
@@ -444,6 +442,24 @@ class Sampler(nn.Module):
                     logprobs = logprobs_via_logsoftmax_kernel
                 batch_next_token_ids = fi_tokens
             else:
+                # If a batchmate forced the standard path via min_p or
+                # return_sampling_mask, keep eligible seeded rows on the exact
+                # FlashInfer batch-invariant draw so batch composition never
+                # changes their sampling algorithm.
+                fi_override_tokens = None
+                if (
+                    return_sampling_mask or sampling_info.facts.need_min_p
+                ) and _fi_batch_invariant_logits_supported(
+                    logits,
+                    sampling_info,
+                    simple_sampling_case,
+                ):
+                    fi_override_tokens = _run_fi_batch_invariant_logits(
+                        logits,
+                        sampling_info,
+                        positions,
+                        simple_sampling_case,
+                    )
                 # Standard path: do softmax and sample from probs.
                 need_log_softmax = (
                     return_logprob
@@ -484,6 +500,22 @@ class Sampler(nn.Module):
                     positions,
                     simple_sampling_case,
                 )
+                if fi_override_tokens is not None:
+                    override_mask = (
+                        sampling_info.min_ps.view(-1) == 0
+                        if sampling_info.facts.need_min_p
+                        else torch.ones(
+                            batch_next_token_ids.shape[0],
+                            dtype=torch.bool,
+                            device=batch_next_token_ids.device,
+                        )
+                    )
+                    if sampling_mask_batch_indices is not None:
+                        override_mask = override_mask.clone()
+                        override_mask[sampling_mask_batch_indices] = False
+                    batch_next_token_ids = torch.where(
+                        override_mask, fi_override_tokens, batch_next_token_ids
+                    )
                 if (
                     return_logprob
                     and not SGLANG_RETURN_ORIGINAL_LOGPROB
