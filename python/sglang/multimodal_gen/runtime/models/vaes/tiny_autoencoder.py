@@ -32,6 +32,55 @@ import torch
 import torch.nn as nn
 from torch.nn import functional as F
 
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except ImportError:
+    triton = None
+    tl = None
+    _HAS_TRITON = False
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _taehv_pack_memblock_kernel(
+        x_ptr,
+        prev_ptr,
+        packed_ptr,
+        carry_out_ptr,
+        T: int,
+        CHW: int,
+        HAS_PREV: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        tile = tl.program_id(1)
+        offs = tile * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < CHW
+
+        t = row % T
+        b = row // T
+
+        x_base = row * CHW
+        cur = tl.load(x_ptr + x_base + offs, mask=mask, other=0.0)
+        packed_base = row * (2 * CHW)
+        tl.store(packed_ptr + packed_base + offs, cur, mask=mask)
+
+        if t == 0:
+            if HAS_PREV:
+                past = tl.load(prev_ptr + b * CHW + offs, mask=mask, other=0.0)
+            else:
+                past = tl.zeros((BLOCK,), dtype=cur.dtype)
+        else:
+            past = tl.load(x_ptr + (row - 1) * CHW + offs, mask=mask, other=0.0)
+        tl.store(packed_ptr + packed_base + CHW + offs, past, mask=mask)
+
+        if t == T - 1:
+            tl.store(carry_out_ptr + b * CHW + offs, cur, mask=mask)
+
 
 def conv(n_in, n_out, **kwargs):
     return nn.Conv2d(n_in, n_out, 3, padding=1, **kwargs)
@@ -174,6 +223,9 @@ class MemBlock(nn.Module):
     def forward(self, x, past):
         return self.act(self.conv(torch.cat((x, past), dim=1)) + x)
 
+    def forward_packed(self, x, packed):
+        return self.act(self.conv(packed) + x)
+
 
 class TemporalGrow(nn.Module):
     def __init__(self, channels, stride):
@@ -227,16 +279,58 @@ class TinyVideoDecoder(nn.Module):
         """Run one chunk [B, T, C, H, W] through every layer, updating ``carry``."""
         b = x.shape[0]
         x = x.flatten(0, 1)
+        use_fused = (
+            _HAS_TRITON
+            and x.is_cuda
+            and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        )
         for index, layer in enumerate(self.decoder):
             if isinstance(layer, MemBlock):
-                frames = x.unflatten(0, (b, -1))
-                first = carry.get(index)
-                if first is None:
-                    first = torch.zeros_like(frames[:, :1])
-                past = torch.cat((first, frames[:, :-1]), dim=1)
-                # a copy, so the carry does not pin the whole chunk
-                carry[index] = frames[:, -1:].clone()
-                x = layer(x, past.flatten(0, 1))
+                if use_fused:
+                    x_c = x if x.is_contiguous() else x.contiguous()
+                    bt, c, h, w = x_c.shape
+                    # TemporalGrow multiplies the frame count between MemBlock groups.
+                    t = bt // b
+                    chw = c * h * w
+                    prev = carry.get(index)
+                    has_prev = prev is not None
+                    if has_prev and not prev.is_contiguous():
+                        prev = prev.contiguous()
+                    packed = torch.empty(
+                        (bt, 2 * c, h, w), dtype=x_c.dtype, device=x_c.device
+                    )
+                    # Ping-pong carry buffer avoids allocating every chunk after the first.
+                    spare_key = (index, "spare")
+                    carry_out = carry.pop(spare_key, None)
+                    if carry_out is None or carry_out.shape != (b, c, h, w):
+                        carry_out = torch.empty(
+                            (b, c, h, w), dtype=x_c.dtype, device=x_c.device
+                        )
+                    block = 1024
+                    grid = (bt, triton.cdiv(chw, block))
+                    _taehv_pack_memblock_kernel[grid](
+                        x_c,
+                        prev if has_prev else x_c,
+                        packed,
+                        carry_out,
+                        T=t,
+                        CHW=chw,
+                        HAS_PREV=has_prev,
+                        BLOCK=block,
+                    )
+                    if has_prev:
+                        carry[spare_key] = prev
+                    carry[index] = carry_out
+                    x = layer.forward_packed(x_c, packed)
+                else:
+                    frames = x.unflatten(0, (b, -1))
+                    first = carry.get(index)
+                    if first is None:
+                        first = torch.zeros_like(frames[:, :1])
+                    past = torch.cat((first, frames[:, :-1]), dim=1)
+                    # a copy, so the carry does not pin the whole chunk
+                    carry[index] = frames[:, -1:].clone()
+                    x = layer(x, past.flatten(0, 1))
             else:
                 x = layer(x)
         x = F.pixel_shuffle(x, self.patch_size)
