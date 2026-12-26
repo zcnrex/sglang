@@ -458,6 +458,7 @@ class MiniMaxM2QKRMSNorm:
                 self._forward_impl = self._forward_fused
                 if (
                     self._world_size == 8
+                    and get_exec().kernel.enable_fused_qk_norm_rope
                     and q_norm.weight.dtype == torch.bfloat16
                     and q_norm.weight.shape[0] == 768
                     and k_norm.weight.shape[0] == 128
@@ -860,6 +861,7 @@ class MiniMaxM2Attention(nn.Module):
             if (
                 not _is_xpu
                 and isinstance(self.rotary_emb, RotaryEmbedding)
+                and not self.rotary_emb._force_native
                 and self.qk_norm_impl.can_fuse_rope(
                     q,
                     positions,

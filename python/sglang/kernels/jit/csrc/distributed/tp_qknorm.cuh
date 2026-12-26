@@ -526,6 +526,9 @@ struct FusedParallelQKNormRopeAcrossHead {
     RuntimeCheck(std::bit_cast<intptr_t>(params.k_ptr) % 16 == 0, "k pointer is not properly aligned");
     RuntimeCheck(std::bit_cast<intptr_t>(params.q_weight) % 16 == 0, "q_weight pointer is not properly aligned");
     RuntimeCheck(std::bit_cast<intptr_t>(params.k_weight) % 16 == 0, "k_weight pointer is not properly aligned");
+    RuntimeCheck(std::bit_cast<intptr_t>(params.cos_sin_cache) % 8 == 0, "cos_sin_cache pointer is not 8-byte aligned");
+    RuntimeCheck(params.q_stride_bytes % 16 == 0, "q row stride is not 16-byte aligned");
+    RuntimeCheck(params.k_stride_bytes % 16 == 0, "k row stride is not 16-byte aligned");
     RuntimeCheck(needed_buffer_bytes <= push.slot_bytes, "Push buffer is too small");
 
     LaunchKernel(num_blocks, num_threads, device).enable_pdl(kUsePDL)(kernel, params, push.counter);
