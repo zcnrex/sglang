@@ -240,17 +240,19 @@ def select_optimal_verify_steps(
     candidate_steps: Sequence[int],
     batch_size: int,
     total_kv_tokens: int,
-    expected_accepted_by_step: Mapping[int, float],
+    expected_num_accept_tokens_by_step: Mapping[int, float],
     draft_step_ms: float = 0.0,
     draft_extend_ms: float = 0.0,
+    skip_zero_step_draft_extend: bool = False,
 ) -> int:
     """Pick the candidate step count maximizing expected accepted tokens per ms.
 
     KV read cost is identical across every candidate step for the current batch
     and is therefore amortized across verified drafts instead of penalizing
     longer draft counts. EAGLE draft workers execute ``max(0, steps - 1)`` inner
-    draft forwards (``steps == 1`` only samples) plus one draft extend even when
-    ``steps == 0``.
+    draft forwards (``steps == 1`` only samples) plus one draft extend, which
+    is skipped at ``steps == 0`` when ``skip_zero_step_draft_extend`` is true
+    (matching ``SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND``).
     """
     valid_candidates = sorted({s for s in candidate_steps if s >= 0})
     if not valid_candidates:
@@ -263,22 +265,25 @@ def select_optimal_verify_steps(
     best_steps = valid_candidates[0]
     best_key: tuple[float, float] = (-1.0, -1.0)
     for steps in valid_candidates:
-        expected_acc = expected_accepted_by_step.get(steps, 1.0)
+        expected_num_accept_tokens = expected_num_accept_tokens_by_step.get(steps, 1.0)
         verify_tokens = batch_size * (steps + 1)
         inner_draft_forwards = max(0, steps - 1)
+        row_extend_ms = (
+            0.0 if (steps == 0 and skip_zero_step_draft_extend) else extend_ms
+        )
         step_ms = (
             cost_model.token_cost_ms(verify_tokens)
             + kv_cost_ms
             + inner_draft_forwards * draft_fwd_ms
-            + extend_ms
+            + row_extend_ms
         )
         # Keep zero-cost candidates comparable in throughput units (infinite
         # tokens/ms, tie-broken by expected accepted tokens) instead of mixing
         # raw tokens with tokens/ms.
         key = (
-            (expected_acc / step_ms, expected_acc)
+            (expected_num_accept_tokens / step_ms, expected_num_accept_tokens)
             if step_ms > 0.0
-            else (math.inf, expected_acc)
+            else (math.inf, expected_num_accept_tokens)
         )
         if key > best_key:
             best_key = key
@@ -328,8 +333,10 @@ class AdaptiveStepSlot:
         self,
         batch_size: int,
         total_kv_tokens: int,
-        expected_accepted_by_step: Mapping[int, float],
+        expected_num_accept_tokens_by_step: Mapping[int, float],
         draft_step_ms: float = 0.0,
+        draft_extend_ms: float = 0.0,
+        skip_zero_step_draft_extend: bool = False,
     ) -> int:
         """Select optimal draft steps using the split token/KV verify cost model."""
         if self._verify_cost_model is None:
@@ -339,8 +346,10 @@ class AdaptiveStepSlot:
             candidate_steps=self.candidate_steps,
             batch_size=batch_size,
             total_kv_tokens=total_kv_tokens,
-            expected_accepted_by_step=expected_accepted_by_step,
+            expected_num_accept_tokens_by_step=expected_num_accept_tokens_by_step,
             draft_step_ms=draft_step_ms,
+            draft_extend_ms=draft_extend_ms,
+            skip_zero_step_draft_extend=skip_zero_step_draft_extend,
         )
 
     def update(self, num_correct_drafts_per_req: list[int]) -> bool:
