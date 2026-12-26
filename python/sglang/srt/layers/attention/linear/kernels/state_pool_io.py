@@ -201,12 +201,18 @@ def arena_verify_indices(
             f"are not laid out as committed states "
             f"{tuple(temporal.shape[2:])}/{temporal.stride()[2:]}"
         )
+    if state_slots.ndim != 1 or scratch_rows.shape != state_slots.shape:
+        raise ValueError(
+            f"state_slots {tuple(state_slots.shape)} and scratch_rows "
+            f"{tuple(scratch_rows.shape)} must be matching 1D index tensors"
+        )
     num_layers, batch_size = temporal.shape[0], state_slots.shape[0]
     t_base, t_layer_stride, t_pitch = _granules(temporal, (0, 1), granule)
     s_base, s_layer_stride, s_pitch, s_step = _granules(scratch, (0, 1, 2), granule)
     if (
-        state_slots.is_cuda
-        and scratch_rows.is_cuda
+        temporal.is_cuda
+        and state_slots.device == temporal.device
+        and scratch_rows.device == temporal.device
         and num_layers > 0
         and batch_size > 0
         and num_steps > 0
@@ -215,36 +221,37 @@ def arena_verify_indices(
         c_stride = -(-batch_size // 8) * 8
         bt = batch_size * num_steps
         s_out_stride = -(-bt // 8) * 8
-        committed_buf = torch.empty(
-            num_layers, c_stride, dtype=torch.int32, device=temporal.device
-        )
-        scratch_buf = torch.empty(
-            num_layers, s_out_stride, dtype=torch.int32, device=temporal.device
-        )
-        block_b = min(64, max(8, triton.next_power_of_2(batch_size)))
-        block_t = min(8, triton.next_power_of_2(num_steps))
-        kernel[(num_layers, triton.cdiv(batch_size, block_b))](
-            state_slots,
-            scratch_rows,
-            committed_buf,
-            scratch_buf,
-            state_slots.stride(0),
-            scratch_rows.stride(0),
-            t_base,
-            t_layer_stride,
-            t_pitch,
-            s_base,
-            s_layer_stride,
-            s_pitch,
-            s_step,
-            batch_size,
-            num_steps,
-            c_stride,
-            s_out_stride,
-            BLOCK_B=block_b,
-            BLOCK_T=block_t,
-            num_warps=4 if block_b * block_t >= 256 else 2,
-        )
+        with torch.cuda.device(temporal.device):
+            committed_buf = torch.empty(
+                num_layers, c_stride, dtype=torch.int32, device=temporal.device
+            )
+            scratch_buf = torch.empty(
+                num_layers, s_out_stride, dtype=torch.int32, device=temporal.device
+            )
+            block_b = min(64, max(8, triton.next_power_of_2(batch_size)))
+            block_t = min(8, triton.next_power_of_2(num_steps))
+            kernel[(num_layers, triton.cdiv(batch_size, block_b))](
+                state_slots,
+                scratch_rows,
+                committed_buf,
+                scratch_buf,
+                state_slots.stride(0),
+                scratch_rows.stride(0),
+                t_base,
+                t_layer_stride,
+                t_pitch,
+                s_base,
+                s_layer_stride,
+                s_pitch,
+                s_step,
+                batch_size,
+                num_steps,
+                c_stride,
+                s_out_stride,
+                BLOCK_B=block_b,
+                BLOCK_T=block_t,
+                num_warps=4 if block_b * block_t >= 256 else 2,
+            )
         return ArenaVerifyIndices(
             committed_buf[:, :batch_size],
             scratch_buf[:, :bt].unflatten(1, (batch_size, num_steps)),
