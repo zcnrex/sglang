@@ -26,10 +26,12 @@ from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
     rowmajor_gemm,
     rowmajor_gemm_applies,
 )
+from sglang.kernels.ops.memory.ptr_table import make_ptr_table
 from sglang.kernels.ops.speculative.dspark.fused_kv_write import (
     fused_kv_norm_rope_write,
 )
 from sglang.srt.utils import is_hip
+from sglang.srt.utils.device import get_device_sm
 
 _is_hip = is_hip()
 
@@ -509,6 +511,10 @@ class FusedKVMaterializeHelper:
             or ctx_hidden.dtype != torch.bfloat16
             or self.flat_kv_weight.dtype != torch.bfloat16
             or pool_dtype not in (torch.bfloat16, torch.float8_e4m3fn)
+            or (
+                pool_dtype == torch.float8_e4m3fn
+                and (not ctx_hidden.is_cuda or get_device_sm() < 89)
+            )
             or len(k_buffers) != self.n_layers
             or len(v_buffers) != self.n_layers
         ):
@@ -520,9 +526,13 @@ class FusedKVMaterializeHelper:
             positions = positions.reshape(-1)
         if positions.numel() != total_ctx or locs.numel() != total_ctx:
             return False
-        if (self.head_dim & (self.head_dim - 1)) != 0 or (
-            self.rotary_dim & (self.rotary_dim - 1)
-        ) != 0:
+        pass_dim = self.head_dim - self.rotary_dim
+        if not (
+            2 <= self.rotary_dim <= self.head_dim
+            and (self.head_dim & (self.head_dim - 1)) == 0
+            and (self.rotary_dim & (self.rotary_dim - 1)) == 0
+            and (pass_dim == 0 or (pass_dim & (pass_dim - 1)) == 0)
+        ):
             return False
         for l in range(self.n_layers):
             kb, vb = k_buffers[l], v_buffers[l]
@@ -560,9 +570,8 @@ class FusedKVMaterializeHelper:
         if self._pool_meta_key != meta_key or self._pool_meta is None:
             if torch.cuda.is_current_stream_capturing():
                 return False
-            self._pool_meta = torch.tensor(
+            self._pool_meta = make_ptr_table(
                 [list(row) for row in meta_key],
-                dtype=torch.int64,
                 device=self.device,
             )
             self._pool_meta_key = meta_key

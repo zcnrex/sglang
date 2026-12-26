@@ -3361,7 +3361,6 @@ class DFlashWorkerV2(BaseSpecWorker):
             type(token_to_kv_pool) is MHATokenToKVPool
             and ctx_swa_cache_loc is None
             and token_to_kv_pool.page_size == 1
-            and not token_to_kv_pool.is_mxfp8
             and token_to_kv_pool.dtype in (torch.bfloat16, torch.float8_e4m3fn)
         ):
             routers = [
