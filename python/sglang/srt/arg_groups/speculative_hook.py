@@ -1390,6 +1390,19 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
         logger.info("DFLASH draft KV ring: off, SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0.")
         return
     cfg = resolving_view(server_args)
+    # Heterogeneous PD peers under DP attention may differ in attention TP size,
+    # which the ring transfer validators reject, so require explicit opt-in.
+    if (
+        not switch.is_set()
+        and attn_dp_enabled_of(cfg)
+        and cfg.disaggregation_mode != "null"
+    ):
+        logger.info(
+            "DFLASH draft KV ring: off; SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1 asks "
+            "for it with DP attention under disaggregation mode %s.",
+            cfg.disaggregation_mode,
+        )
+        return
     reason = _draft_kv_ring_unsupported_reason(
         cfg,
         draft_backend=cfg.speculative_draft_attention_backend,
@@ -1484,7 +1497,6 @@ def _draft_kv_ring_unsupported_reason(
         dcp_size=cfg.dcp_size,
         attn_cp_size=cfg.attn_cp_size,
         enable_cp_tp_group_sharing=cfg.enable_cp_tp_group_sharing,
-        enable_dp_attention=attn_dp_enabled_of(cfg),
         draft_window_size=cfg.speculative_draft_window_size,
         is_cuda=current_platform.is_cuda(),
     )
