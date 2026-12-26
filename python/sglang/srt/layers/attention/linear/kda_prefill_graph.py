@@ -32,6 +32,7 @@ import msgspec
 import numpy as np
 import torch
 import triton
+import triton.language as tl
 
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     CAUSAL_CONV1D_FWD_BLOCK_M,
@@ -60,6 +61,27 @@ KDA_CHUNK_SIZE = 64
 # Chunk index of padded chunk_indices rows: past the end of any sequence, so
 # every varlen chunk kernel returns on its `i_t * BT >= T` guard.
 _PAD_CHUNK = 1 << 20
+
+
+@triton.jit
+def _fill_kda_meta_kernel(
+    cache_in_ptr,
+    prefix_in_ptr,
+    cache_out_ptr,
+    has_init_out_ptr,
+    bs,
+    max_seqs,
+    PAD_SLOT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Populate cache_indices and has_initial_state (with padded tails) in one launch."""
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    in_bounds = offs < max_seqs
+    valid = offs < bs
+    c = tl.load(cache_in_ptr + offs, mask=valid, other=PAD_SLOT)
+    p = tl.load(prefix_in_ptr + offs, mask=valid, other=0)
+    tl.store(cache_out_ptr + offs, tl.where(valid, c, PAD_SLOT), mask=in_bounds)
+    tl.store(has_init_out_ptr + offs, valid & (p > 0), mask=in_bounds)
 
 
 class KDAPrefillTrackRows(msgspec.Struct, frozen=True):
@@ -97,7 +119,7 @@ class KDAPrefillGraphMetadata(msgspec.Struct, frozen=True):
     track_mode: torch.Tensor  # [max_seqs]
     track_conv_start: torch.Tensor  # [max_seqs]
     num_logical_tokens: torch.Tensor  # [1]
-    host: np.ndarray  # int32 staging for `packed`
+    host: np.ndarray  # int32 staging for `packed` (slot 0 view when pinned)
 
     # Filled on the device from the batch.
     cache_indices: torch.Tensor  # [max_seqs], PAD_SLOT_ID past the batch
@@ -105,6 +127,10 @@ class KDAPrefillGraphMetadata(msgspec.Struct, frozen=True):
     track_dst: torch.Tensor  # [max_seqs] int64
     token_index: torch.Tensor  # [num_tokens] int32 arange
     flashinfer: Optional[FlashInferKDAPrefillGraph] = None
+    host_ring: tuple[torch.Tensor, ...] = ()
+    host_events: tuple[torch.cuda.Event, ...] = ()
+    host_cursor: list[int] = msgspec.field(default_factory=lambda: [0])
+    host_recorded: list[bool] = msgspec.field(default_factory=lambda: [False, False])
 
     @classmethod
     def allocate(
@@ -140,6 +166,18 @@ class KDAPrefillGraphMetadata(msgspec.Struct, frozen=True):
         ]
         packed = torch.zeros(sum(sizes), dtype=torch.int32, device=device)
         views = torch.split(packed, sizes)
+        total_host = sum(sizes)
+        if device.type == "cuda":
+            host_ring = (
+                torch.zeros(total_host, dtype=torch.int32, pin_memory=True),
+                torch.zeros(total_host, dtype=torch.int32, pin_memory=True),
+            )
+            host_events = (torch.cuda.Event(), torch.cuda.Event())
+            host_view = host_ring[0].numpy()
+        else:
+            host_ring = ()
+            host_events = ()
+            host_view = np.zeros(total_host, dtype=np.int32)
         return cls(
             num_tokens=num_tokens,
             max_seqs=max_seqs,
@@ -155,7 +193,9 @@ class KDAPrefillGraphMetadata(msgspec.Struct, frozen=True):
             track_mode=views[5],
             track_conv_start=views[6],
             num_logical_tokens=views[7],
-            host=np.zeros(sum(sizes), dtype=np.int32),
+            host=host_view,
+            host_ring=host_ring,
+            host_events=host_events,
             cache_indices=torch.full(
                 (max_seqs,), PAD_SLOT_ID, dtype=cache_index_dtype, device=device
             ),
@@ -197,53 +237,104 @@ class KDAPrefillGraphMetadata(msgspec.Struct, frozen=True):
             f"batch of {bs} sequences / {sum(extend_seq_lens)} tokens exceeds the "
             f"captured bounds ({self.max_seqs} / {self.num_tokens})"
         )
-        self._write_host_tables(
-            lens=np.asarray(extend_seq_lens, dtype=np.int64), track_rows=track_rows
-        )
-
-        # A pinned block from the caching host allocator keeps the copy
-        # asynchronous and is not reused before the copy completes.
-        self.packed.copy_(torch.from_numpy(self.host).pin_memory(), non_blocking=True)
-        self.cache_indices[:bs].copy_(cache_indices[:bs])
-        self.cache_indices[bs:].fill_(PAD_SLOT_ID)
-        torch.gt(extend_prefix_lens[:bs], 0, out=self.has_initial_state[:bs])
-        self.has_initial_state[bs:].fill_(False)
+        if self.host_ring:
+            slot = self.host_cursor[0]
+            self.host_cursor[0] = (slot + 1) % len(self.host_ring)
+            # Only fall back to a fresh pinned buffer if the prior async H2D copy
+            # from this slot has not completed yet, avoiding any host sync stall.
+            if self.host_recorded[slot] and not self.host_events[slot].query():
+                tmp_host = np.empty(self.host.shape, dtype=np.int32)
+                self._write_host_tables(
+                    lens=np.asarray(extend_seq_lens, dtype=np.int64),
+                    track_rows=track_rows,
+                    host=tmp_host,
+                )
+                self.packed.copy_(
+                    torch.from_numpy(tmp_host).pin_memory(), non_blocking=True
+                )
+            else:
+                host_tensor = self.host_ring[slot]
+                self._write_host_tables(
+                    lens=np.asarray(extend_seq_lens, dtype=np.int64),
+                    track_rows=track_rows,
+                    host=host_tensor.numpy(),
+                )
+                self.packed.copy_(host_tensor, non_blocking=True)
+                self.host_events[slot].record(
+                    torch.cuda.current_stream(self.packed.device)
+                )
+                self.host_recorded[slot] = True
+        else:
+            self._write_host_tables(
+                lens=np.asarray(extend_seq_lens, dtype=np.int64),
+                track_rows=track_rows,
+                host=self.host,
+            )
+            self.packed.copy_(
+                torch.from_numpy(self.host).pin_memory(), non_blocking=True
+            )
+        if self.cache_indices.is_cuda and self.max_seqs <= 1024:
+            block = triton.next_power_of_2(max(16, self.max_seqs))
+            _fill_kda_meta_kernel[(1,)](
+                cache_indices,
+                extend_prefix_lens,
+                self.cache_indices,
+                self.has_initial_state,
+                bs,
+                self.max_seqs,
+                PAD_SLOT=PAD_SLOT_ID,
+                BLOCK=block,
+            )
+        else:
+            self.cache_indices[:bs].copy_(cache_indices[:bs])
+            self.cache_indices[bs:].fill_(PAD_SLOT_ID)
+            torch.gt(extend_prefix_lens[:bs], 0, out=self.has_initial_state[:bs])
+            self.has_initial_state[bs:].fill_(False)
         if track_rows is not None:
             self.track_dst[:bs].copy_(track_rows.dst[:bs])
         if self.flashinfer is not None:
             self.flashinfer.fill(self, extend_seq_lens, track_rows)
 
     def _write_host_tables(
-        self, *, lens: np.ndarray, track_rows: Optional[KDAPrefillTrackRows]
+        self,
+        *,
+        lens: np.ndarray,
+        track_rows: Optional[KDAPrefillTrackRows],
+        host: Optional[np.ndarray] = None,
     ) -> None:
-        """Write every host-built table into ``self.host`` in ``packed`` order."""
+        """Write every host-built table into ``host`` in ``packed`` order."""
+        if host is None:
+            host = self.host
         bs = lens.shape[0]
         total = int(lens.sum())
-        host = self.host
 
         # Padded sequences are empty and sit at the end.
         cu = np.empty(self.max_seqs + 1, dtype=np.int64)
         cu[0] = 0
         np.cumsum(lens, out=cu[1 : bs + 1])
         cu[bs + 1 :] = total
-        o = self._write(o=0, values=cu)
+        o = self._write(o=0, values=cu, host=host)
 
         # Sequence-major (seq, chunk) pairs: chunk_gla_fwd_o reads the per-chunk
         # states by row, chunk_gated_delta_rule_fwd_h writes them at
         # chunk_offsets[seq] + chunk.
         n_chunks = (lens + KDA_CHUNK_SIZE - 1) // KDA_CHUNK_SIZE
         o = self._write_pairs(
-            o=o, counts=n_chunks, rows=self.max_chunks, pad=(0, _PAD_CHUNK)
+            o=o, counts=n_chunks, rows=self.max_chunks, pad=(0, _PAD_CHUNK), host=host
         )
         offsets = np.empty(self.max_seqs + 1, dtype=np.int64)
         offsets[0] = 0
         np.cumsum(n_chunks, out=offsets[1 : bs + 1])
         offsets[bs + 1 :] = offsets[bs]
-        o = self._write(o=o, values=offsets)
+        o = self._write(o=o, values=offsets, host=host)
 
         n_blocks = (lens + CAUSAL_CONV1D_FWD_BLOCK_M - 1) // CAUSAL_CONV1D_FWD_BLOCK_M
         o = self._write_pairs(
-            o=o, counts=n_blocks, rows=self.max_conv_blocks, pad=(PAD_SLOT_ID, 0)
+            o=o,
+            counts=n_blocks,
+            rows=self.max_conv_blocks,
+            pad=(PAD_SLOT_ID, 0),
+            host=host,
         )
 
         track_chunk_idx = np.full(self.max_seqs, -1, dtype=np.int64)
@@ -257,23 +348,33 @@ class KDAPrefillGraphMetadata(msgspec.Struct, frozen=True):
                 track_mode[row] = TRACK_FINAL_STATE
             for row, aligned_len in track_rows.conv_rows:
                 track_conv_start[row] = cu[row] + aligned_len - track_rows.conv_len
-        o = self._write(o=o, values=track_chunk_idx)
-        o = self._write(o=o, values=track_mode)
-        o = self._write(o=o, values=track_conv_start)
-        o = self._write(o=o, values=np.array([total]))
+        o = self._write(o=o, values=track_chunk_idx, host=host)
+        o = self._write(o=o, values=track_mode, host=host)
+        o = self._write(o=o, values=track_conv_start, host=host)
+        o = self._write(o=o, values=np.array([total]), host=host)
         assert o == host.shape[0]
 
-    def _write(self, *, o: int, values: np.ndarray) -> int:
-        self.host[o : o + values.shape[0]] = values
+    def _write(
+        self, *, o: int, values: np.ndarray, host: Optional[np.ndarray] = None
+    ) -> int:
+        dst = self.host if host is None else host
+        dst[o : o + values.shape[0]] = values
         return o + values.shape[0]
 
     def _write_pairs(
-        self, *, o: int, counts: np.ndarray, rows: int, pad: tuple[int, int]
+        self,
+        *,
+        o: int,
+        counts: np.ndarray,
+        rows: int,
+        pad: tuple[int, int],
+        host: Optional[np.ndarray] = None,
     ) -> int:
         """Write (seq, index) rows, `counts[seq]` indices per sequence, into a
         [rows, 2] table at `o`, padding the tail with `pad`."""
         n = int(counts.sum())
-        table = self.host[o : o + 2 * rows].reshape(rows, 2)
+        dst = self.host if host is None else host
+        table = dst[o : o + 2 * rows].reshape(rows, 2)
         if n:
             table[:n, 0] = np.repeat(np.arange(counts.shape[0]), counts)
             table[:n, 1] = np.arange(n) - np.repeat(np.cumsum(counts) - counts, counts)
