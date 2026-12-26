@@ -125,6 +125,22 @@ Result combineRootResults_(int last_token, int draft_token_num, const Result& pr
   return buildResultFromLeafPaths_(last_token, draft_token_num, merged_paths);
 }
 
+Result combineRootResultsMulti_(
+    int last_token, int draft_token_num, const Result& primary, const std::vector<Result>& secondaries) {
+  std::vector<std::vector<int32_t>> merged_paths = extractLeafPaths_(primary);
+  for (const auto& secondary : secondaries) {
+    auto secondary_paths = extractLeafPaths_(secondary);
+    merged_paths.reserve(merged_paths.size() + secondary_paths.size());
+    for (auto& path : secondary_paths) {
+      if (path.empty()) {
+        continue;
+      }
+      merged_paths.emplace_back(std::move(path));
+    }
+  }
+  return buildResultFromLeafPaths_(last_token, draft_token_num, merged_paths);
+}
+
 }  // namespace ngram
 
 }  // namespace sglang

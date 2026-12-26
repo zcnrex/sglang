@@ -178,6 +178,43 @@ std::vector<SamAnchor> SuffixAutomaton::match(const int32_t* context, size_t len
   return anchors;
 }
 
+size_t SuffixAutomaton::bestMatchLength(const int32_t* context, size_t len, size_t max_depth) const {
+  if (empty() || len == 0) {
+    return 0;
+  }
+  const auto start = len > max_depth ? len - max_depth : 0;
+  int state = 0;
+  int32_t matched_len = 0;
+  for (size_t i = start; i < len; ++i) {
+    const auto token = context[i];
+    while (state != 0 && !states_[state].next.contains(token)) {
+      state = states_[state].link;
+      matched_len = std::min<int32_t>(matched_len, states_[state].max_len);
+    }
+    if (auto iter = states_[state].next.find(token); iter != states_[state].next.end()) {
+      state = iter->second;
+      ++matched_len;
+    } else if (auto root_iter = states_[0].next.find(token); root_iter != states_[0].next.end()) {
+      state = root_iter->second;
+      matched_len = 1;
+    } else {
+      state = 0;
+      matched_len = 0;
+    }
+  }
+  while (state > 0 && matched_len > 0) {
+    if (!states_[state].children_by_freq.empty()) {
+      return static_cast<size_t>(matched_len);
+    }
+    state = states_[state].link;
+    if (state <= 0) {
+      break;
+    }
+    matched_len = std::min<int32_t>(matched_len, states_[state].max_len);
+  }
+  return 0;
+}
+
 Result SuffixAutomaton::buildRecency(
     const int32_t* context, size_t len, int32_t last_token, size_t draft_token_num, const Param& param) const {
   auto anchors = match(context, len, param.max_trie_depth);
