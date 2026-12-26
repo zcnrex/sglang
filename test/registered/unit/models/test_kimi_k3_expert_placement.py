@@ -267,6 +267,63 @@ class TestKimiK3PrefillTpFront(CustomTestCase):
             self.assertFalse(eligible(model, x))
 
 
+class TestKimiK3PrefillTpTail(CustomTestCase):
+    def test_shard_order_rounding_and_output_ownership(self):
+        # One column distinguishes BF16(BF16(256 + 1) - 256) from a
+        # reassociated sum. The other distinguishes every token and shard.
+        ids = torch.arange(16, dtype=torch.float32).bfloat16()
+        latent = torch.stack((torch.full_like(ids, 128), ids), dim=1)
+        shared = torch.stack((torch.ones_like(ids), 4 * ids), dim=1)
+        prefix = torch.stack((torch.full_like(ids, -256), 8 * ids), dim=1)
+        expected = (2 * latent + shared) + prefix
+        saved_shared, saved_prefix = shared.clone(), prefix.clone()
+        model = SimpleNamespace(
+            tp_size=8, layer_idx=1, routed_expert_up_proj=lambda x: (2 * x, None)
+        )
+
+        def gather(local, *, output):
+            # Simulate peers sending the same shard as this rank. Running
+            # every rank below recovers the actual rank-major concatenation.
+            output.copy_(local.repeat(8, 1))
+            return [output]
+
+        group = SimpleNamespace(rank_in_group=0, all_gatherv=gather)
+        outputs = []
+        with (
+            envs.SGLANG_OPT_K3_PREFILL_TP_TAIL.override(True),
+            patch.object(
+                kimi_k3, "get_parallel", return_value=SimpleNamespace(tp_group=group)
+            ),
+            patch.object(kimi_k3, "_PREFILL_TP_TAIL_LOGGED", False),
+        ):
+            for rank in range(8):
+                group.rank_in_group = rank
+                outputs.append(
+                    kimi_k3.KimiK3MoE._prefill_tp_tail(model, latent, shared, prefix)
+                )
+        self.assertTrue(torch.equal(shared, saved_shared))
+        self.assertTrue(torch.equal(prefix, saved_prefix))
+        shared.zero_()
+        prefix.zero_()
+        for output, shard in zip(outputs, expected.chunk(8)):
+            self.assertTrue(torch.equal(output, shard.repeat(8, 1)))
+
+    def test_tail_falls_back_before_collective(self):
+        model = SimpleNamespace(tp_size=8)
+        tail = kimi_k3.KimiK3MoE._prefill_tp_tail
+        latent = torch.empty((16, 2), dtype=torch.bfloat16)
+        shared = torch.empty((16, 4), dtype=torch.bfloat16)
+        prefix = torch.empty_like(shared)
+        with envs.SGLANG_OPT_K3_PREFILL_TP_TAIL.override(False):
+            self.assertIsNone(tail(model, latent, shared, prefix))
+        with envs.SGLANG_OPT_K3_PREFILL_TP_TAIL.override(True):
+            self.assertIsNone(tail(model, latent[:-1], shared[:-1], prefix[:-1]))
+            self.assertIsNone(tail(model, latent, shared, None))
+            self.assertIsNone(tail(model, latent, shared, prefix[:1]))
+            self.assertIsNone(tail(model, latent, shared, prefix.float()))
+            self.assertIsNone(tail(model, latent, shared, prefix.T.contiguous().T))
+
+
 class _TrtllmRoutedExperts(torch.nn.Module):
     """Routed experts whose NVFP4 method resolved ``auto`` to TRT-LLM at load."""
 

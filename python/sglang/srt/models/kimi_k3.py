@@ -526,6 +526,7 @@ def _add3(
 # One-shot log guard: proves the merged front is live (see _ep_front).
 _EP_FRONT_LOGGED = False
 _PREFILL_TP_FRONT_LOGGED = False
+_PREFILL_TP_TAIL_LOGGED = False
 
 
 @functools.cache
@@ -2048,6 +2049,48 @@ class KimiK3MoE(nn.Module):
                 q.shape[0],
             )
 
+    def _prefill_tp_tail(
+        self,
+        latent: torch.Tensor,
+        shared_output: torch.Tensor,
+        prefix_sum: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        """Project equal row shards of the fully reduced and normalized latent."""
+        num_tokens = latent.shape[0]
+        if not (
+            envs.SGLANG_OPT_K3_PREFILL_TP_TAIL.get()
+            and prefix_sum is not None
+            and num_tokens % self.tp_size == 0
+            and prefix_sum.shape == shared_output.shape
+            and prefix_sum.dtype == shared_output.dtype == torch.bfloat16
+            and prefix_sum.is_contiguous()
+        ):
+            return None
+
+        # Prepared prefill guarantees TP8 with PyNCCL and replicated rows.
+        # Keep the projection rounding before the two ordered BF16 adds.
+        group = get_parallel().tp_group
+        width = num_tokens // self.tp_size
+        first = group.rank_in_group * width
+        rows = slice(first, first + width)
+        projected, _ = self.routed_expert_up_proj(latent[rows])
+        local = _add3(
+            projected, shared_output[rows], prefix_sum[rows], prefetch_bc=True
+        )
+        # The next layer may retain the returned stream. Gather directly
+        # into its own storage, leaving the borrowed residual untouched.
+        output = torch.empty_like(shared_output)
+        group.all_gatherv(local, output=output)
+        global _PREFILL_TP_TAIL_LOGGED
+        if not _PREFILL_TP_TAIL_LOGGED:
+            _PREFILL_TP_TAIL_LOGGED = True
+            logger.info(
+                "K3 TP8 prefill tail active (layer %d, %d tokens)",
+                self.layer_idx,
+                num_tokens,
+            )
+        return output
+
     def _forward_fused(
         self,
         hidden_states: torch.Tensor,
@@ -2212,6 +2255,10 @@ class KimiK3MoE(nn.Module):
 
         if buf is not None:
             latent, shared_output = partials.split(buf, num_tokens)
+        if prepared and overlap and fused_norm:
+            gathered = self._prefill_tp_tail(latent, shared_output, prefix_sum)
+            if gathered is not None:
+                return gathered
         if not fused_norm:
             latent = self._latent_norm(latent)
         out, _ = self.routed_expert_up_proj(latent)
