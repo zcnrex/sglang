@@ -148,6 +148,44 @@ class LlavaBaseForCausalLM(nn.Module):
         image_inputs.image_offsets = offset_list
         return input_ids
 
+    def _extract_vision_layer_features(
+        self, pixel_values: torch.Tensor
+    ) -> torch.Tensor:
+        if not isinstance(self.vision_tower, (CLIPVisionModel, SiglipVisionModel)):
+            image_outputs = self.vision_tower(pixel_values, output_hidden_states=True)
+            return image_outputs.hidden_states[self.vision_feature_layer]
+        # transformers >= 5.6 flattened CLIPVisionModel/SiglipVisionModel by
+        # dropping the intermediate `vision_model` wrapper and causal_attention_mask arg.
+        has_wrapper = hasattr(self.vision_tower, "vision_model")
+        vision_model = (
+            self.vision_tower.vision_model if has_wrapper else self.vision_tower
+        )
+
+        layers = vision_model.encoder.layers
+        num_layers = len(layers)
+        target_idx = (
+            num_layers + 1 + self.vision_feature_layer
+            if self.vision_feature_layer < 0
+            else self.vision_feature_layer
+        )
+        if target_idx < 0 or target_idx > num_layers:
+            image_outputs = self.vision_tower(pixel_values, output_hidden_states=True)
+            return image_outputs.hidden_states[self.vision_feature_layer]
+
+        # Stop right at vision_feature_layer without retaining intermediate hidden states.
+        hidden_states = vision_model.embeddings(pixel_values)
+        is_clip = isinstance(self.vision_tower, CLIPVisionModel)
+        if is_clip:
+            hidden_states = vision_model.pre_layrnorm(hidden_states)
+        for layer in layers[:target_idx]:
+            layer_out = (
+                layer(hidden_states, None, None)
+                if is_clip and has_wrapper
+                else layer(hidden_states, None)
+            )
+            hidden_states = layer_out[0] if isinstance(layer_out, tuple) else layer_out
+        return hidden_states
+
     def encode_images(
         self, pixel_values: Union[torch.Tensor, List[torch.Tensor]]
     ) -> torch.Tensor:
@@ -158,9 +196,7 @@ class LlavaBaseForCausalLM(nn.Module):
         Returns:
             torch.Tensor: encoded image features from the input image; if multiple, flattened by seq_len axis
         """
-        image_outputs = self.vision_tower(pixel_values, output_hidden_states=True)
-        # NOTE: This is not memory efficient. (output_hidden_states=True) will save all the hidden stated.
-        selected_image_feature = image_outputs.hidden_states[self.vision_feature_layer]
+        selected_image_feature = self._extract_vision_layer_features(pixel_values)
         if self.vision_feature_select_strategy in ["default", "patch"]:
             selected_image_feature = selected_image_feature[:, 1:]
         elif self.vision_feature_select_strategy == "full":
@@ -510,16 +546,28 @@ class LlavaBaseForCausalLM(nn.Module):
             "model.image_newline": "language_model.model.image_newline",
         }
         params_dict = dict(self.named_parameters())
-        for name, loaded_weight in weights:
-            if "projector" in name or "vision_tower" in name or "image_newline" in name:
-                for weight_name, param_name in projector_weights.items():
-                    if weight_name in name:
-                        name = name.replace(weight_name, param_name)
-                param = params_dict[name]
-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                weight_loader(param, loaded_weight)
-            else:
-                self.language_model.load_weights([(name, loaded_weight)])
+
+        # Stream LLM weights into a single load_weights call instead of
+        # rebuilding the language model parameter dict once per tensor.
+        def _iter_llm_weights():
+            for name, loaded_weight in weights:
+                if (
+                    "projector" in name
+                    or "vision_tower" in name
+                    or "image_newline" in name
+                ):
+                    for weight_name, param_name in projector_weights.items():
+                        if weight_name in name:
+                            name = name.replace(weight_name, param_name)
+                    param = params_dict[name]
+                    weight_loader = getattr(
+                        param, "weight_loader", default_weight_loader
+                    )
+                    weight_loader(param, loaded_weight)
+                else:
+                    yield (name, loaded_weight)
+
+        self.language_model.load_weights(_iter_llm_weights())
 
     @property
     def num_patches_per_side(self):
