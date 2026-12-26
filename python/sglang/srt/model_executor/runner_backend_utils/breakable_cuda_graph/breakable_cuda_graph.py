@@ -23,6 +23,7 @@ captured region needs no other owner.
 """
 
 import functools
+import logging
 import threading
 import warnings
 from contextlib import AbstractContextManager, contextmanager
@@ -44,6 +45,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_ut
 )
 from sglang.srt.utils import (
     get_device_module,
+    is_cuda,
     is_cuda_alike,
     is_hip,
     is_mlu,
@@ -58,6 +60,33 @@ if TYPE_CHECKING:
     )
 
 _is_xpu = is_xpu()
+_is_cuda = is_cuda()
+logger = logging.getLogger(__name__)
+
+
+def _upload_cuda_graph_segment(graph: Any, stream: Any) -> bool:
+    """Pre-upload an instantiated CUDA graph segment onto the device so the
+    first serving-time replay does not incur a lazy upload stall."""
+    if (
+        not _is_cuda
+        or rt is None
+        or not isinstance(graph, torch.cuda.CUDAGraph)
+        or not isinstance(stream, torch.cuda.Stream)
+    ):
+        return False
+    try:
+        graph_exec = int(graph.raw_cuda_graph_exec())
+        if not graph_exec:
+            return False
+        checkCudaErrors(rt.cudaGraphUpload(graph_exec, stream.cuda_stream))
+    except RuntimeError as exc:
+        # Clear sticky recoverable CUDA error before falling back to lazy upload.
+        rt.cudaGetLastError()
+        logger.warning("Skipping breakable CUDA graph segment pre-upload: %s", exc)
+        return False
+    return True
+
+
 _is_mlu = is_mlu()
 
 __all__ = [
@@ -388,11 +417,16 @@ class BreakableCUDAGraph:
         self._deduped_cuda_graph = deduped_cuda_graph
         self._hicache_graph_events = hicache_graph_events
         self._hicache_wait_nodes = []
+        self._pending_upload_events: list[Any] = []
 
     def replay(self) -> None:
         stream = get_device_module().current_stream()
         token = _current_stream_var.set(stream)
         try:
+            if self._pending_upload_events:
+                for event in self._pending_upload_events:
+                    stream.wait_event(event)
+                self._pending_upload_events.clear()
             if self._hicache_graph_events is not None:
                 self._hicache_graph_events.bind(
                     self._segments, self._hicache_wait_nodes
@@ -404,17 +438,24 @@ class BreakableCUDAGraph:
         finally:
             _current_stream_var.reset(token)
 
-    def _append_segment(self, graph, needs_instantiate: bool) -> None:
+    def _append_segment(
+        self, graph, needs_instantiate: bool, upload_stream: Any = None
+    ) -> bool:
         if self._deduped_cuda_graph is not None:
             self._segments.append(self._deduped_cuda_graph.register(graph))
-            return
+            return False
         if needs_instantiate:
             graph.instantiate()
         self._segments.append(graph)
         if self._hicache_graph_events is not None:
+            # Event-rebind graphs mutate event handles before replay; skip upload.
             self._hicache_wait_nodes.append(
                 self._hicache_graph_events.find_wait_nodes(graph)
             )
+            return False
+        if upload_stream is not None:
+            return _upload_cuda_graph_segment(graph, upload_stream)
+        return False
 
     def reset(self) -> None:
         """Release segments even when cyclic GC is frozen."""
@@ -426,6 +467,7 @@ class BreakableCUDAGraph:
         self._segments.clear()
         self._break_fns.clear()
         self._hicache_wait_nodes.clear()
+        self._pending_upload_events.clear()
 
 
 class BreakableCUDAGraphCapture:
@@ -470,6 +512,8 @@ class BreakableCUDAGraphCapture:
         self._current_graph = None
         self._current_graph_needs_instantiate = False
         self._arc_capture_ctx = None
+        self._upload_stream = None
+        self._has_pending_upload = False
         # Makes each segment's graph on the plain path; None: the device graph class.
         self._segment_graph_factory = segment_graph_factory
 
@@ -501,7 +545,17 @@ class BreakableCUDAGraphCapture:
     def __exit__(self, *args: object):
         try:
             self._end_current_segment(exc_info=args if args[0] is not None else None)
+            if (
+                self._has_pending_upload
+                and self._upload_stream is not None
+                and args[0] is None
+            ):
+                event = get_device_module().Event(enable_timing=False)
+                event.record(self._upload_stream)
+                self.cuda_graph._pending_upload_events.append(event)
         finally:
+            self._upload_stream = None
+            self._has_pending_upload = False
             _forked_streams_var.reset(self._forked_token)
             _current_stream_var.reset(self._stream_token)
             self._capture_recorder_ctx.__exit__(*args)
@@ -600,7 +654,23 @@ class BreakableCUDAGraphCapture:
                 segment_ctx.__exit__(None, None, None)
             else:
                 graph.capture_end()
-        self.cuda_graph._append_segment(graph, self._current_graph_needs_instantiate)
+        upload_stream = None
+        if (
+            exc_info is None
+            and _is_cuda
+            and rt is not None
+            and isinstance(graph, torch.cuda.CUDAGraph)
+            and self.cuda_graph._deduped_cuda_graph is None
+            and self.cuda_graph._hicache_graph_events is None
+        ):
+            if self._upload_stream is None:
+                dev_mod = get_device_module()
+                self._upload_stream = dev_mod.Stream(device=dev_mod.current_device())
+            upload_stream = self._upload_stream
+        if self.cuda_graph._append_segment(
+            graph, self._current_graph_needs_instantiate, upload_stream=upload_stream
+        ):
+            self._has_pending_upload = True
         self._current_graph = None
         self._current_graph_needs_instantiate = False
 
