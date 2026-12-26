@@ -343,17 +343,66 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         self.decode_cuda_graph_metadata = {}
         self.prefill_cuda_graph_metadata = {}  # For verify
 
-        # Pinned host buffers for the fast prefill path plan
+        # Ring of pinned host buffers for fast prefill/verify plans; each slot is
+        # guarded by a CUDA event so async H2D copies never race with reuse.
         if not skip_prefill:
-            self.fast_plan_qo_indptr_cpu = torch.zeros(
-                (max_bs + 1,), dtype=torch.int32, device="cpu", pin_memory=True
-            )
-            self.fast_plan_kv_indptr_cpu = torch.zeros(
-                (max_bs + 1,), dtype=torch.int32, device="cpu", pin_memory=True
-            )
-            self.fast_plan_kv_len_arr_cpu = torch.zeros(
-                (max_bs,), dtype=torch.int32, device="cpu", pin_memory=True
-            )
+            self._fast_plan_cpu_ring = [
+                (
+                    torch.zeros(
+                        (max_bs + 1,),
+                        dtype=torch.int32,
+                        device="cpu",
+                        pin_memory=True,
+                    ),
+                    torch.zeros(
+                        (max_bs + 1,),
+                        dtype=torch.int32,
+                        device="cpu",
+                        pin_memory=True,
+                    ),
+                    torch.zeros(
+                        (max_bs,),
+                        dtype=torch.int32,
+                        device="cpu",
+                        pin_memory=True,
+                    ),
+                    torch.cuda.Event(),
+                )
+                for _ in range(4)
+            ]
+            self._fast_plan_cpu_recorded = [False] * 4
+            self._fast_plan_cpu_idx = 0
+
+    def requires_eager_metadata_for(self, forward_mode: ForwardMode) -> bool:
+        # Target-verify and draft-extend fast plans record CUDA completion events
+        # on the host staging ring, which cannot be captured into a glue graph.
+        return forward_mode.is_target_verify() or forward_mode.is_draft_extend_v2()
+
+    def _acquire_fast_plan_cpu_buffers(
+        self, bs: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[int]]:
+        """Return pinned CPU staging buffers and ring slot (None if fallback)."""
+        num_slots = len(self._fast_plan_cpu_ring)
+        for offset in range(num_slots):
+            slot = (self._fast_plan_cpu_idx + offset) % num_slots
+            event = self._fast_plan_cpu_ring[slot][3]
+            if not self._fast_plan_cpu_recorded[slot] or event.query():
+                self._fast_plan_cpu_idx = (slot + 1) % num_slots
+                qo_buf, kv_indptr_buf, kv_len_buf, _ = self._fast_plan_cpu_ring[slot]
+                return qo_buf, kv_indptr_buf, kv_len_buf, slot
+        # All ring slots still have in-flight H2D copies; allocate a fresh
+        # pinned buffer instead of blocking or overwriting DMA source memory.
+        return (
+            torch.zeros((bs + 1,), dtype=torch.int32, device="cpu", pin_memory=True),
+            torch.zeros((bs + 1,), dtype=torch.int32, device="cpu", pin_memory=True),
+            torch.zeros((bs,), dtype=torch.int32, device="cpu", pin_memory=True),
+            None,
+        )
+
+    def _record_fast_plan_cpu_slot(self, slot: Optional[int]) -> None:
+        if slot is not None:
+            self._fast_plan_cpu_ring[slot][3].record()
+            self._fast_plan_cpu_recorded[slot] = True
 
     def init_forward_metadata_out_graph(
         self,
@@ -502,6 +551,8 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             # build host indptr/len arrays for eager DRAFT_EXTEND_V2 fast plan path
             qo_indptr_cpu = kv_indptr_cpu = kv_len_arr_cpu = None
             spec_info = forward_batch.spec_info
+            qo_indptr_cpu = kv_indptr_cpu = kv_len_arr_cpu = None
+            fast_plan_slot = None
             if (
                 not use_ragged
                 and forward_batch.forward_mode.is_draft_extend_v2()
@@ -510,16 +561,17 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             ):
                 ndt = spec_info.num_tokens_per_req
                 bs = forward_batch.batch_size
-                self.fast_plan_qo_indptr_cpu[: bs + 1] = torch.arange(
+                qo_buf, kv_indptr_buf, kv_len_buf, fast_plan_slot = (
+                    self._acquire_fast_plan_cpu_buffers(bs)
+                )
+                qo_buf[: bs + 1] = torch.arange(
                     0, (bs + 1) * ndt, ndt, dtype=torch.int32
                 )
-                self.fast_plan_kv_len_arr_cpu[:bs] = forward_batch.seq_lens_cpu[:bs]
-                self.fast_plan_kv_indptr_cpu[1 : bs + 1] = torch.cumsum(
-                    self.fast_plan_kv_len_arr_cpu[:bs], dim=0
-                )
-                qo_indptr_cpu = self.fast_plan_qo_indptr_cpu[: bs + 1]
-                kv_indptr_cpu = self.fast_plan_kv_indptr_cpu[: bs + 1]
-                kv_len_arr_cpu = self.fast_plan_kv_len_arr_cpu[:bs]
+                kv_len_buf[:bs] = forward_batch.seq_lens_cpu[:bs]
+                kv_indptr_buf[1 : bs + 1] = torch.cumsum(kv_len_buf[:bs], dim=0)
+                qo_indptr_cpu = qo_buf[: bs + 1]
+                kv_indptr_cpu = kv_indptr_buf[: bs + 1]
+                kv_len_arr_cpu = kv_len_buf[:bs]
 
             self.indices_updater_prefill.update(
                 forward_batch.req_pool_indices,
@@ -534,6 +586,7 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                 kv_len_arr_cpu=kv_len_arr_cpu,
                 plan=forward_batch.iteration_ids,
             )
+            self._record_fast_plan_cpu_slot(fast_plan_slot)
             self.forward_metadata = PrefillMetadata(
                 self.prefill_wrapper_paged, use_ragged
             )
@@ -628,14 +681,6 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             assert seq_lens_cpu is not None and spec_info is not None, (
                 "target-verify cuda-graph replay requires host-resident seq_lens_cpu"
             )
-            ndt = spec_info.draft_token_num
-            self.fast_plan_qo_indptr_cpu[: bs + 1] = torch.arange(
-                0, (bs + 1) * ndt, ndt, dtype=torch.int32
-            )
-            self.fast_plan_kv_len_arr_cpu[:bs] = seq_lens_cpu[:bs] + ndt
-            self.fast_plan_kv_indptr_cpu[1 : bs + 1] = torch.cumsum(
-                self.fast_plan_kv_len_arr_cpu[:bs], dim=0
-            )
             fast_verify_plan_kwargs = self._build_fast_verify_plan_kwargs(
                 bs=bs,
                 spec_info=spec_info,
@@ -646,6 +691,21 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             use_generic_fast_plan = (
                 spec_info.spec_input_type != SpecInputType.DFLASH_VERIFY
             )
+            qo_indptr_cpu = kv_indptr_cpu = kv_len_arr_cpu = None
+            fast_plan_slot = None
+            if use_generic_fast_plan:
+                ndt = spec_info.draft_token_num
+                qo_buf, kv_indptr_buf, kv_len_buf, fast_plan_slot = (
+                    self._acquire_fast_plan_cpu_buffers(bs)
+                )
+                qo_buf[: bs + 1] = torch.arange(
+                    0, (bs + 1) * ndt, ndt, dtype=torch.int32
+                )
+                kv_len_buf[:bs] = seq_lens_cpu[:bs] + ndt
+                kv_indptr_buf[1 : bs + 1] = torch.cumsum(kv_len_buf[:bs], dim=0)
+                qo_indptr_cpu = qo_buf[: bs + 1]
+                kv_indptr_cpu = kv_indptr_buf[: bs + 1]
+                kv_len_arr_cpu = kv_len_buf[:bs]
             self.indices_updater_prefill.update(
                 req_pool_indices[:bs],
                 seq_lens[:bs],
@@ -657,23 +717,12 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                 use_ragged=False,
                 spec_info=spec_info,
                 fast_verify_plan_kwargs=fast_verify_plan_kwargs,
-                qo_indptr_cpu=(
-                    self.fast_plan_qo_indptr_cpu[: bs + 1]
-                    if use_generic_fast_plan
-                    else None
-                ),
-                kv_indptr_cpu=(
-                    self.fast_plan_kv_indptr_cpu[: bs + 1]
-                    if use_generic_fast_plan
-                    else None
-                ),
-                kv_len_arr_cpu=(
-                    self.fast_plan_kv_len_arr_cpu[:bs]
-                    if use_generic_fast_plan
-                    else None
-                ),
+                qo_indptr_cpu=qo_indptr_cpu,
+                kv_indptr_cpu=kv_indptr_cpu,
+                kv_len_arr_cpu=kv_len_arr_cpu,
                 plan=plan,
             )
+            self._record_fast_plan_cpu_slot(fast_plan_slot)
         else:
             raise ValueError(f"Invalid forward mode: {forward_mode=}")
 

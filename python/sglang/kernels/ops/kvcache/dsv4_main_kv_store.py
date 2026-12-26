@@ -128,8 +128,9 @@ def _set_k_and_s_triton_kernel(
     BLOCK_ROPE: tl.constexpr,
     BLOCK_SCALE: tl.constexpr,
 ):
-    token_id = tl.program_id(0)
-    loc = tl.load(loc_ptr + token_id)
+    token_id = tl.program_id(0).to(tl.int64)
+    # Cast slot index to int64 before multiplying by byte strides (>2 GiB pools).
+    loc = tl.load(loc_ptr + token_id).to(tl.int64)
 
     nope_range = tl.arange(0, BLOCK_NOPE)
     nope_mask = nope_range < NUM_NOPE_ELEMS_PER_TOKEN
