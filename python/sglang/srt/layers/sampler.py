@@ -57,6 +57,16 @@ if is_cuda():
     top_k_top_p_sampling_from_probs = LazyImport(
         "flashinfer.sampling", "top_k_top_p_sampling_from_probs"
     )
+    try:
+        from flashinfer.cake_sampling import (
+            cake_sampling_route,
+        )
+        from flashinfer.cake_sampling import (
+            top_k_top_p_sampling_from_probs as cake_top_k_top_p_sampling_from_probs,
+        )
+    except ImportError:
+        cake_sampling_route = None
+        cake_top_k_top_p_sampling_from_probs = None
 
 if is_musa() or is_xpu():
     from sgl_kernel import (
@@ -459,12 +469,38 @@ class Sampler(nn.Module):
                             batch_rows=capture_rows,
                         )
                 else:
-                    batch_next_token_ids = top_k_top_p_sampling_from_probs(
-                        probs.contiguous(),
-                        sampling_info.top_ks,
-                        sampling_info.top_ps,
-                        filter_apply_order="joint",
-                    )
+                    probs_c = probs.contiguous()
+                    max_top_k = sampling_info.facts.max_top_k
+                    if (
+                        backend == "flashinfer"
+                        and cake_sampling_route is not None
+                        and not return_sampling_mask
+                        and not sampling_info.facts.need_top_p
+                        and max_top_k is not None
+                        and 1 <= max_top_k <= 1024
+                        and probs_c.is_cuda
+                        and probs_c.dtype == torch.float32
+                        and sampling_info.top_ks.dtype == torch.int32
+                        and cake_sampling_route(
+                            probs_c, sampling_info.top_ks, max_top_k
+                        )
+                        == "pipeline"
+                    ):
+                        # Pure top-k makes top_k_first identical to joint; the
+                        # cluster radix pipeline uses 64-bit fixed-point determinism.
+                        batch_next_token_ids = cake_top_k_top_p_sampling_from_probs(
+                            probs_c,
+                            sampling_info.top_ks,
+                            1.0,
+                            top_k_max=max_top_k,
+                        )
+                    else:
+                        batch_next_token_ids = top_k_top_p_sampling_from_probs(
+                            probs_c,
+                            sampling_info.top_ks,
+                            sampling_info.top_ps,
+                            filter_apply_order="joint",
+                        )
                     if return_sampling_mask:
                         # Correctness invariant: the fused joint sampler and these
                         # separate renormalization primitives must share cutoff,

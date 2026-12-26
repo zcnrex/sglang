@@ -33,6 +33,13 @@ try:
 except ImportError:  # pragma: no cover - non-CUDA builds
     _flashinfer_sampling = None
 
+try:
+    from flashinfer._top_p_renorm_specialized import (
+        top_p_renorm_probs_specialized as _fi_top_p_renorm_specialized,
+    )
+except ImportError:
+    _fi_top_p_renorm_specialized = None
+
 
 def _flashinfer_has_deterministic(name: str) -> bool:
     # top-p has had is_deterministic since 0.6.7; top-k only since
@@ -95,6 +102,14 @@ def _top_p_renorm_prob(
     if deterministic is None:
         deterministic = renorm_deterministic()
     if deterministic and _FI_TOP_P_DETERMINISTIC and probs.is_cuda:
+        # The SM103 cluster kernel uses 64-bit fixed-point integer sums (no
+        # float atomics), so its result does not depend on summation order.
+        if _fi_top_p_renorm_specialized is not None:
+            specialized = _fi_top_p_renorm_specialized(
+                probs, top_p, is_deterministic=False
+            )
+            if specialized is not None:
+                return specialized
         return _flashinfer_sampling.top_p_renorm_probs(
             probs, top_p, is_deterministic=True
         )
