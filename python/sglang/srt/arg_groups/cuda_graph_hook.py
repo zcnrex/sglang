@@ -681,16 +681,22 @@ def select_decode_cuda_graph_batch_sizes_dp(
         raise ValueError(f"budget must be positive, got {budget}")
     if alignment <= 0:
         raise ValueError(f"alignment must be positive, got {alignment}")
+    if max_bs % alignment != 0:
+        raise ValueError(
+            f"max_bs ({max_bs}) must be divisible by alignment ({alignment})"
+        )
 
     items = histogram.items() if isinstance(histogram, Mapping) else histogram
     weights_by_bucket: dict[int, float] = {max_bs: 0.0}
     for raw_bs, raw_weight in items:
         weight = float(raw_weight)
-        if weight < 0.0:
-            raise ValueError(f"histogram weight must be non-negative, got {weight}")
+        if not math.isfinite(weight) or weight < 0.0:
+            raise ValueError(
+                f"histogram weight must be finite and non-negative, got {weight}"
+            )
         if weight == 0.0 or raw_bs <= 0 or raw_bs > max_bs:
             continue
-        aligned = min(((int(raw_bs) + alignment - 1) // alignment) * alignment, max_bs)
+        aligned = ((int(raw_bs) + alignment - 1) // alignment) * alignment
         weights_by_bucket[aligned] = weights_by_bucket.get(aligned, 0.0) + weight
 
     buckets = sorted(weights_by_bucket)
