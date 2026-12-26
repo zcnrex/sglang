@@ -31,6 +31,8 @@ Result fillResult(int last_token, int draft_token_num, std::vector<Node>& tree, 
     }
   }
 
+  info.real_node_counts = {static_cast<int32_t>(info.token.size())};
+
   // zero padding to length
   while (info.token.size() < static_cast<size_t>(draft_token_num)) {
     info.token.emplace_back(0);

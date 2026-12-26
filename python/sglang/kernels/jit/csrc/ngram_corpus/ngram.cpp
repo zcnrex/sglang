@@ -178,6 +178,8 @@ Result Ngram::batchMatch(
           suffix.data(), suffix.size(), suffix.back(), total_draft_token_num, param_, state, total_lens[i]);
       merged.token.insert(merged.token.end(), res.token.begin(), res.token.end());
       merged.mask.insert(merged.mask.end(), res.mask.begin(), res.mask.end());
+      merged.real_node_counts.insert(
+          merged.real_node_counts.end(), res.real_node_counts.begin(), res.real_node_counts.end());
       continue;
     }
 
@@ -192,6 +194,8 @@ Result Ngram::batchMatch(
 
     merged.token.insert(merged.token.end(), combined.token.begin(), combined.token.end());
     merged.mask.insert(merged.mask.end(), combined.mask.begin(), combined.mask.end());
+    merged.real_node_counts.insert(
+        merged.real_node_counts.end(), combined.real_node_counts.begin(), combined.real_node_counts.end());
   }
   return merged;
 }
