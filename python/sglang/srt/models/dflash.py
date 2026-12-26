@@ -922,17 +922,25 @@ class DFlashGroupedConv(nn.Module):
             and self.taps == 2
             and self.group_size == 16
             and self.num_groups % 16 == 0
+            and hidden_size == 16 * self.num_groups
             and hidden_size % 256 == 0
         )
         self._sm100_grouped_weight: Optional[torch.Tensor] = None
-        self._sm100_weight_version: int = -1
+        self._sm100_weight_key: Optional[tuple[int, Optional[int]]] = None
+        if self._sm100_conv_prepare:
+            # Startup-determined so update rejection stays uniform across DP/TP
+            # ranks regardless of which shards execute an eligible draft forward.
+            self._derived_weight_cache_error = (
+                "Online weight updates are not supported while the SM100 DFlash "
+                "convolution prepare weight cache is enabled."
+            )
 
     def _get_sm100_grouped_weight(self) -> torch.Tensor:
         weight = self.kernel_projection.weight
-        if (
-            self._sm100_grouped_weight is None
-            or self._sm100_weight_version != weight._version
-        ):
+        # Inference tensors do not track version counters.
+        version = None if weight.is_inference() else weight._version
+        key = (weight.data_ptr(), version)
+        if self._sm100_grouped_weight is None or self._sm100_weight_key != key:
             # Reorder [side=2, tap=2, group, hidden] -> [group, side=2, tap=2, hidden]
             # so each cta_m=64 tile holds all four coefficients for 16 contiguous groups.
             self._sm100_grouped_weight = (
@@ -942,13 +950,7 @@ class DFlashGroupedConv(nn.Module):
                 .reshape(weight.shape)
                 .contiguous()
             )
-            self._sm100_weight_version = weight._version
-            # ReplicatedLinear.weight_loader copies in place without bumping
-            # _version, and CUDA graphs hold this tensor's address directly.
-            self._derived_weight_cache_error = (
-                "Online weight updates are not supported while the SM100 DFlash "
-                "convolution prepare weight cache is active."
-            )
+            self._sm100_weight_key = key
         return self._sm100_grouped_weight
 
     def _fused_applies(self, hidden_states: torch.Tensor) -> bool:

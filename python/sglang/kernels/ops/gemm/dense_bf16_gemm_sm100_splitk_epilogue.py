@@ -1868,11 +1868,12 @@ def dflash_conv_prepare_applies(
     tactic = _select_dflash_conv_tactic(m)
     return (
         h > 0
+        and h == 16 * num_groups
         and h % (_CTA_K * tactic.split_k) == 0
         and num_groups % 16 == 0
         and (4 * num_groups) % tactic.mma_m == 0
-        and h // num_groups == 16
         and weight.shape == (4 * num_groups, h)
+        and base.shape == (2, h)
         and hidden_states.data_ptr() % 32 == 0
         and base.data_ptr() % 32 == 0
     )
@@ -1895,11 +1896,47 @@ def run_dflash_conv_prepare(
     ``d1`` is contiguous ``[M, 2, num_groups]`` BF16; side-0 coefficients are
     never materialized in global memory.
     """
+    if (
+        x.ndim != 2
+        or w_reordered.ndim != 2
+        or base.ndim != 2
+        or not x.is_cuda
+        or not w_reordered.is_cuda
+        or not base.is_cuda
+        or x.device != w_reordered.device
+        or x.device != base.device
+        or x.dtype != _torch.bfloat16
+        or w_reordered.dtype != _torch.bfloat16
+        or base.dtype != _torch.bfloat16
+        or not x.is_contiguous()
+        or not w_reordered.is_contiguous()
+        or not base.is_contiguous()
+    ):
+        raise ValueError(
+            "run_dflash_conv_prepare requires contiguous same-device CUDA BF16 2D tensors"
+        )
     m, h = x.shape
     n = w_reordered.shape[0]
+    if (
+        block_size <= 0
+        or (block_size & (block_size - 1)) != 0
+        or num_groups <= 0
+        or num_groups % 16 != 0
+        or h != 16 * num_groups
+        or w_reordered.shape != (4 * num_groups, h)
+        or base.shape != (2, h)
+        or x.data_ptr() % 32 != 0
+        or w_reordered.data_ptr() % 32 != 0
+        or base.data_ptr() % 32 != 0
+    ):
+        raise ValueError(
+            f"Invalid dflash_conv_prepare shapes/alignment: x={tuple(x.shape)}, "
+            f"w={tuple(w_reordered.shape)}, base={tuple(base.shape)}, "
+            f"block_size={block_size}, num_groups={num_groups}"
+        )
     if tactic is None:
         tactic = _select_dflash_conv_tactic(m)
-    validate_tactic(tactic, m, n, h)
+    validate_tactic(tactic, m, n, h, max_m=_DFLASH_CONV_MAX_M)
     if n % tactic.mma_m:
         raise ValueError(
             f"dflash_conv_prepare epilogue requires N={n} divisible by "
