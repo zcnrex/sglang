@@ -66,6 +66,8 @@ class _DispatchMetadata:
     decode_logical_positions = None
     pending_ring_slots = None
     prefill_tp_layout = None
+    prefill_row_sequence_lengths = None
+    prefill_row_lengths = None
     # Consumed by the real _pending_ring_slots helper the dispatch indexer
     # borrows: one token row owned by request slot 1.
     token_to_batch_idx = torch.zeros(2, dtype=torch.int32)
@@ -195,6 +197,9 @@ class TestQSACompressGroupOOBClampOnRealXpu(unittest.TestCase):
             ),
             is_cuda_graph=False,
             write_locs=torch.arange(3, dtype=torch.long, device="xpu"),
+            write_locs_int32=None,
+            mixed_ring_write_locs=None,
+            mixed_ring_group_locs=None,
             compress_group_positions=torch.zeros(3, dtype=torch.long, device="xpu"),
             extend_rope_matrix=None,
         )
@@ -225,6 +230,9 @@ class TestQSACompressGroupOOBClampOnRealXpu(unittest.TestCase):
             compress_member_rows=torch.tensor([5], dtype=torch.long, device="xpu"),
             is_cuda_graph=False,
             write_locs=torch.zeros(1, dtype=torch.long, device="xpu"),
+            write_locs_int32=None,
+            mixed_ring_write_locs=None,
+            mixed_ring_group_locs=None,
             compress_group_positions=torch.zeros(1, dtype=torch.long, device="xpu"),
             extend_rope_matrix=None,
         )

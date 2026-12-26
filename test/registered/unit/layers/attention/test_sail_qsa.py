@@ -125,6 +125,8 @@ class TestSailQSA(CustomTestCase):
             pending_ring_slots=batch.out_cache_loc,
             token_to_kv_pool=None,
             prefill_tp_layout=None,
+            prefill_row_sequence_lengths=None,
+            prefill_row_lengths=None,
             is_cuda_graph=False,
             get_decode_mqa_inputs=lambda _: (None, None, batch.seq_lens, 20),
             get_seqlens_int32=lambda: batch.seq_lens,
