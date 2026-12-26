@@ -57,7 +57,11 @@ def build_grammar_mask(
         for row, grammar in enumerate(grammars)
         if grammar and not grammar.finished and not grammar.is_terminated()
     ]
-    if entries and type(entries[0].grammar).__name__ == "ReasonerGrammarObject":
+    if (
+        entries
+        and torch.device(device).type == "cuda"
+        and type(entries[0].grammar).__name__ == "ReasonerGrammarObject"
+    ):
         from sglang.srt.constrained.reasoner_grammar_backend import (
             try_build_strict_think_grammar_mask,
         )

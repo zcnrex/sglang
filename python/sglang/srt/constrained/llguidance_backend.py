@@ -46,10 +46,16 @@ _LLGUIDANCE_LOG_LEVEL = get_int_env_var("LLGUIDANCE_LOG_LEVEL", 1)
 
 
 _RING_SIZE = 2
-_CPU_BITMAP_RINGS: dict[int, tuple[int, list[Optional[torch.Tensor]]]] = {}
-_GPU_BITMAP_RINGS: dict[
-    tuple[torch.device, int], tuple[int, list[Optional[torch.Tensor]]]
-] = {}
+# Each slot stores [buffer, last_copy_done_event(s)]. A slot is reused only
+# once its last async copy event has completed; otherwise an independent buffer
+# is allocated so in-flight non-blocking H2D copies and live masks cannot race.
+_CPU_BITMAP_RINGS: dict[int, tuple[int, list[Optional[list]]]] = {}
+_GPU_BITMAP_RINGS: dict[tuple[torch.device, int], tuple[int, list[Optional[list]]]] = {}
+_CPU_BUF_EVENTS: dict[int, list[torch.cuda.Event]] = {}
+
+
+def _event_ready(event: Optional[torch.cuda.Event]) -> bool:
+    return event is None or event.query()
 
 
 def _get_ring_cpu_bitmask(batch_size: int, vocab_size: int) -> torch.Tensor:
@@ -57,15 +63,28 @@ def _get_ring_cpu_bitmask(batch_size: int, vocab_size: int) -> torch.Tensor:
     cursor, slots = _CPU_BITMAP_RINGS.get(vocab_words, (0, [None] * _RING_SIZE))
     slot_idx = cursor % _RING_SIZE
     _CPU_BITMAP_RINGS[vocab_words] = (cursor + 1, slots)
-    buf = slots[slot_idx]
-    if buf is None or buf.shape[0] < batch_size:
-        new_rows = batch_size if buf is None else max(batch_size, buf.shape[0])
+    entry = slots[slot_idx]
+    if entry is not None:
+        buf, events = entry
+        if not all(_event_ready(ev) for ev in events):
+            return allocate_token_bitmask(batch_size, vocab_size)
+        if buf.shape[0] >= batch_size:
+            events.clear()
+            view = buf[:batch_size]
+            view.fill_(-1)
+            return view
+        new_rows = max(batch_size, buf.shape[0])
+        _CPU_BUF_EVENTS.pop(buf.untyped_storage().data_ptr(), None)
         buf = allocate_token_bitmask(new_rows, vocab_size)
-        slots[slot_idx] = buf
+        events = []
+        slots[slot_idx] = [buf, events]
+        _CPU_BUF_EVENTS[buf.untyped_storage().data_ptr()] = events
         return buf[:batch_size]
-    view = buf[:batch_size]
-    view.fill_(-1)
-    return view
+    buf = allocate_token_bitmask(batch_size, vocab_size)
+    events: list[torch.cuda.Event] = []
+    slots[slot_idx] = [buf, events]
+    _CPU_BUF_EVENTS[buf.untyped_storage().data_ptr()] = events
+    return buf[:batch_size]
 
 
 def _move_ring_gpu_bitmask(vocab_mask: torch.Tensor, device) -> torch.Tensor:
@@ -77,15 +96,33 @@ def _move_ring_gpu_bitmask(vocab_mask: torch.Tensor, device) -> torch.Tensor:
     cursor, slots = _GPU_BITMAP_RINGS.get(key, (0, [None] * _RING_SIZE))
     slot_idx = cursor % _RING_SIZE
     _GPU_BITMAP_RINGS[key] = (cursor + 1, slots)
-    buf = slots[slot_idx]
-    if buf is None or buf.shape[0] < batch_size:
-        new_rows = batch_size if buf is None else max(batch_size, buf.shape[0])
+    entry = slots[slot_idx]
+    if entry is not None and not _event_ready(entry[1]):
+        out = torch.empty(
+            (batch_size, vocab_words), dtype=vocab_mask.dtype, device=target
+        )
+        out.copy_(vocab_mask, non_blocking=True)
+        cpu_events = _CPU_BUF_EVENTS.get(vocab_mask.untyped_storage().data_ptr())
+        if cpu_events is not None:
+            ev = torch.cuda.Event()
+            ev.record(torch.cuda.current_stream(target))
+            cpu_events.append(ev)
+        return out
+    if entry is None or entry[0].shape[0] < batch_size:
+        new_rows = batch_size if entry is None else max(batch_size, entry[0].shape[0])
         buf = torch.empty(
             (new_rows, vocab_words), dtype=vocab_mask.dtype, device=target
         )
-        slots[slot_idx] = buf
-    view = buf[:batch_size]
+        entry = [buf, None]
+        slots[slot_idx] = entry
+    view = entry[0][:batch_size]
     view.copy_(vocab_mask, non_blocking=True)
+    ev = torch.cuda.Event()
+    ev.record(torch.cuda.current_stream(target))
+    entry[1] = ev
+    cpu_events = _CPU_BUF_EVENTS.get(vocab_mask.untyped_storage().data_ptr())
+    if cpu_events is not None:
+        cpu_events.append(ev)
     return view
 
 
