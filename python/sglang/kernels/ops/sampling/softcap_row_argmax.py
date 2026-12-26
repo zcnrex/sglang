@@ -64,7 +64,8 @@ def _softcap_row_argmax_partial_kernel(
         x = x / softcapping_value
         x = libdevice.tanh(x)
         x = x * softcapping_value
-    x = tl.where(mask, x, -float("inf"))
+    # Map NaN to -inf so all-NaN chunks stay in-bounds and match the single-pass (-inf, col_offset) fallback.
+    x = tl.where(mask & (x == x), x, -float("inf"))
     top = tl.max(x, axis=0)
     idx = tl.min(tl.where(x == top, cols, 0x7FFFFFFF), axis=0)
     tl.store(part_val_ptr + row * NSPLIT + split, top)
