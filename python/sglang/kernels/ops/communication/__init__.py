@@ -79,6 +79,12 @@ register_op(
 )
 
 register_op("communication.engram_gather_peer", KernelBackend.TRITON)
+register_op(
+    "communication.all_gather_rmsnorm_inner",
+    KernelBackend.TRITON,
+    spec.CUDA_SM90_PLUS,
+    module="symm_mem_ag_rmsnorm",
+)
 
 
 # Muse Spark collectives. The MoE finalize op (with its optional fused TP
