@@ -49,6 +49,26 @@ logger = logging.getLogger(__name__)
 NGRAM_EXTEND_PROMPT_WINDOW = 1024
 
 
+def _non_pad_slot_mask(
+    req_drafts: np.ndarray, mask: np.ndarray, bs: int, draft_token_num: int
+) -> np.ndarray:
+    """Return bool array ``[bs, D]`` marking non-pad nodes in BFS ngram trees.
+
+    Slot 0 is always the root (last accepted token). Trailing filler slots
+    emitted by ``fillResult`` have token id 0, immediate parent 0, and no
+    children.
+    """
+    drafts = req_drafts.reshape(bs, draft_token_num)
+    tree = mask.reshape(bs, draft_token_num, draft_token_num).astype(bool, copy=False)
+    node_order = np.arange(draft_token_num)
+    ancestors = tree & (node_order < node_order[:, None])
+    parents = np.where(ancestors.any(-1), (ancestors * node_order).argmax(-1), -1)
+    has_descendant = ancestors.any(axis=1)
+    is_pad = (drafts == 0) & (parents == 0) & (~has_descendant)
+    is_pad[:, 0] = False
+    return ~is_pad
+
+
 def _derive_tree_links(
     mask: np.ndarray, bs: int, draft_token_num: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -114,6 +134,11 @@ class NGRAMWorker(BaseSpecWorker):
         # requests that left the batch (see forward_batch_generation).
         self._prev_decode_rids: set = set()
         self.staged_tree_parts: Optional[tuple] = None
+        # Per-request bounded deduped guess pool (insertion-ordered dict: LRU/FIFO).
+        self._guess_pools: dict[str, dict[int, None]] = {}
+        self._guess_pool_max_size: int = max(self.draft_token_num * 4, 32)
+        # Deferred verify tensors consumed alongside the next step's accept sync.
+        self._pending_verify_capture: Optional[tuple] = None
 
         self.ngram_corpus = NgramCorpus(
             min_bfs_breadth=get_spec().speculative_ngram_min_bfs_breadth,
@@ -156,6 +181,8 @@ class NGRAMWorker(BaseSpecWorker):
         self.ngram_corpus.synchronize()
         self.ngram_corpus.reset()
         self._prev_decode_rids = set()
+        self._guess_pools.clear()
+        self._pending_verify_capture = None
 
     def init_attention_backends(self):
         super().init_attention_backends()
@@ -233,6 +260,107 @@ class NGRAMWorker(BaseSpecWorker):
                 self.tree_mask[: bs * self.draft_token_num * self.draft_token_num]
             )
 
+    def _push_guess_pool(self, rid: str, token_id: int) -> None:
+        if token_id < 0:
+            return
+        pool = self._guess_pools.get(rid)
+        if pool is None:
+            pool = {}
+            self._guess_pools[rid] = pool
+        pool.pop(token_id, None)
+        pool[token_id] = None
+        while len(pool) > self._guess_pool_max_size:
+            pool.pop(next(iter(pool)))
+
+    def _update_guess_pools(self, active_rids: set) -> None:
+        capture = self._pending_verify_capture
+        self._pending_verify_capture = None
+        if capture is None:
+            return
+        prev_rids, prev_drafts, prev_mask, prev_predict, prev_accept_index = capture
+        prev_bs = len(prev_rids)
+        if prev_bs == 0:
+            return
+        predict_cpu = prev_predict if prev_predict.is_cpu else prev_predict.cpu()
+        accept_idx_cpu = (
+            prev_accept_index if prev_accept_index.is_cpu else prev_accept_index.cpu()
+        )
+        is_global_idx = prev_predict.ndim == 1
+        predict_flat = predict_cpu.reshape(-1).tolist()
+        predict_len = len(predict_flat)
+        accept_idx_2d = accept_idx_cpu.reshape(prev_bs, -1).tolist()
+        stride = self.draft_token_num
+        prev_non_pad = _non_pad_slot_mask(prev_drafts, prev_mask, prev_bs, stride)
+
+        for i, rid in enumerate(prev_rids):
+            if rid not in active_rids:
+                self._guess_pools.pop(rid, None)
+                continue
+            selected_slots: set[int] = set()
+            for raw_idx in accept_idx_2d[i]:
+                idx = int(raw_idx)
+                if idx < 0:
+                    continue
+                if is_global_idx:
+                    if idx < predict_len:
+                        self._push_guess_pool(rid, int(predict_flat[idx]))
+                    local_slot = idx - i * stride
+                else:
+                    flat_idx = i * stride + idx
+                    if 0 <= flat_idx < predict_len:
+                        self._push_guess_pool(rid, int(predict_flat[flat_idx]))
+                    local_slot = idx
+                if 0 <= local_slot < stride:
+                    selected_slots.add(local_slot)
+            # Harvest target predictions on unselected non-pad branch slots.
+            for s in range(1, stride):
+                if prev_non_pad[i, s] and s not in selected_slots:
+                    flat_idx = i * stride + s
+                    if flat_idx < predict_len:
+                        self._push_guess_pool(rid, int(predict_flat[flat_idx]))
+
+    def _refill_short_trees_from_guess_pool(
+        self,
+        req_ids: list,
+        req_drafts: np.ndarray,
+        mask: np.ndarray,
+        bs: int,
+    ) -> np.ndarray:
+        stride = self.draft_token_num
+        if stride <= 1 or bs == 0:
+            return req_drafts
+        non_pad = _non_pad_slot_mask(req_drafts, mask, bs, stride)
+        if non_pad.all():
+            return req_drafts
+        drafts_2d = req_drafts.reshape(bs, stride)
+        tree_3d = mask.reshape(bs, stride, stride).astype(bool, copy=False)
+        node_order = np.arange(stride)
+        ancestors = tree_3d & (node_order < node_order[:, None])
+        parents = np.where(ancestors.any(-1), (ancestors * node_order).argmax(-1), -1)
+        for i, rid in enumerate(req_ids):
+            pool = self._guess_pools.get(rid)
+            if not pool:
+                continue
+            pad_slots = np.flatnonzero(~non_pad[i])
+            if pad_slots.size == 0:
+                continue
+            # Avoid duplicating existing depth-1 children under root slot 0.
+            existing_root_children = {
+                int(drafts_2d[i, s])
+                for s in range(1, stride)
+                if non_pad[i, s] and parents[i, s] == 0
+            }
+            slot_pos = 0
+            for cand_tok in reversed(pool):
+                if slot_pos >= pad_slots.size:
+                    break
+                if cand_tok in existing_root_children:
+                    continue
+                drafts_2d[i, pad_slots[slot_pos]] = cand_tok
+                existing_root_children.add(cand_tok)
+                slot_pos += 1
+        return req_drafts
+
     def _prepare_draft_tokens(
         self, batch: ScheduleBatch
     ) -> tuple[np.ndarray, np.ndarray]:
@@ -281,6 +409,11 @@ class NGRAMWorker(BaseSpecWorker):
             self.prev_accept_lens = [0] * bs
 
         self.ngram_corpus.synchronize()
+        active_rids = set(req_ids)
+        self._update_guess_pools(active_rids)
+        for i, rid in enumerate(req_ids):
+            for tok in output_tails[i]:
+                self._push_guess_pool(rid, int(tok))
         batch_tokens = []
         total_lens = []
         for i in range(bs):
@@ -296,6 +429,9 @@ class NGRAMWorker(BaseSpecWorker):
             total_lens.append(base_lens[i] + len(prev_tokens))
         req_drafts, mask = self.ngram_corpus.batch_get(
             req_ids, batch_tokens, total_lens
+        )
+        req_drafts = self._refill_short_trees_from_guess_pool(
+            req_ids, req_drafts, mask, bs
         )
         total_draft_token_num = len(req_drafts)
 
@@ -518,14 +654,27 @@ class NGRAMWorker(BaseSpecWorker):
                 on_publish(new_seq_lens)
 
             self._update_ngram_corpus(batch)
-            # Erase match state of requests that left the decode batch.
+            # Stage verify tensors so guess pools update alongside the next
+            # step's accept D2H copy with zero extra sync here.
+            cur_rid_list = [req.rid for req in batch.reqs]
+            staged_mask, staged_drafts = self.staged_tree_parts
+            self._pending_verify_capture = (
+                cur_rid_list,
+                staged_drafts,
+                staged_mask,
+                predict,
+                accept_index,
+            )
+            # Erase match state and guess pools of requests that left the decode batch.
             # req.finished() is unusable here: under overlap it flips at result
             # processing, one iteration after the request left the batch.
             # The last batch's entries persist while idle (bounded, small).
-            cur_rids = {req.rid for req in batch.reqs}
+            cur_rids = set(cur_rid_list)
             departed_rids = self._prev_decode_rids - cur_rids
             if departed_rids:
                 self.ngram_corpus.erase_match_state(list(departed_rids))
+                for rid in departed_rids:
+                    self._guess_pools.pop(rid, None)
             self._prev_decode_rids = cur_rids
             batch.forward_mode = ForwardMode.DECODE
 
