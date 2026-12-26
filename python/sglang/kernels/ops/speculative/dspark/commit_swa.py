@@ -87,11 +87,22 @@ def committed_swa_ring_locations(
 ) -> torch.Tensor:
     """Compute per-token SWA ring row indices with window and commit masks in one launch."""
     n = positions.numel()
+    assert state_slot.numel() == n, (
+        f"state_slot has {state_slot.numel()} elements, expected {n}"
+    )
+    has_final_pos = final_pos is not None
+    if has_final_pos:
+        assert final_pos.numel() == n, (
+            f"final_pos has {final_pos.numel()} elements, expected {n}"
+        )
+    has_commit = commit_lens is not None
+    if has_commit:
+        assert width > 0 and commit_lens.numel() * width == n, (
+            f"commit_lens ({commit_lens.numel()}) * width ({width}) != {n}"
+        )
     out = torch.empty((n,), dtype=torch.int32, device=positions.device)
     if n == 0:
         return out
-    has_final_pos = final_pos is not None
-    has_commit = commit_lens is not None
     _committed_swa_ring_locations[(triton.cdiv(n, 256),)](
         state_slot,
         positions,

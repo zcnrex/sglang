@@ -428,10 +428,22 @@ class TargetHiddenKvInjector:
         if (
             positions.is_cuda
             and state_slot.is_contiguous()
+            and state_slot.numel() == positions.numel()
             and positions.is_contiguous()
-            and (final_pos is None or final_pos.is_contiguous())
-            and (not has_commit or commit_lens.is_contiguous())
-            and (not has_commit or positions.numel() == cache_loc_2d.numel())
+            and (
+                final_pos is None
+                or (
+                    final_pos.is_contiguous() and final_pos.numel() == positions.numel()
+                )
+            )
+            and (
+                not has_commit
+                or (
+                    commit_lens.is_contiguous()
+                    and cache_loc_2d.shape[1] > 0
+                    and commit_lens.numel() * cache_loc_2d.shape[1] == positions.numel()
+                )
+            )
         ):
             from sglang.kernels.ops.speculative.dspark.commit_swa import (
                 committed_swa_ring_locations,
