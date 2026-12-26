@@ -102,19 +102,15 @@ def _top_p_renorm_prob(
     if deterministic is None:
         deterministic = renorm_deterministic()
     if deterministic and _FI_TOP_P_DETERMINISTIC and probs.is_cuda:
-        # The SM103 cluster kernel uses 64-bit fixed-point integer sums (no
-        # float atomics), so its result does not depend on summation order.
-        if _fi_top_p_renorm_specialized is not None:
-            specialized = _fi_top_p_renorm_specialized(
-                probs, top_p, is_deterministic=False
-            )
-            if specialized is not None:
-                return specialized
         return _flashinfer_sampling.top_p_renorm_probs(
             probs, top_p, is_deterministic=True
         )
     if deterministic and probs.device.type == "mlu":
         return _platform.top_p_renorm_prob(probs, top_p, deterministic=True)
+    if not deterministic and _fi_top_p_renorm_specialized is not None and probs.is_cuda:
+        specialized = _fi_top_p_renorm_specialized(probs, top_p, is_deterministic=False)
+        if specialized is not None:
+            return specialized
     # The platform's fast kernel: flashinfer's default on CUDA, Triton on HIP,
     # sgl_kernel's single-CTA kernel on MUSA / XPU (fixed-order block
     # reductions, deterministic already).
