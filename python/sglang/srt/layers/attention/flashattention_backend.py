@@ -4055,16 +4055,12 @@ class FlashAttentionBackend(AttentionBackend):
 
         elif forward_mode.is_draft_extend_v2():
             metadata = self.draft_extend_metadata[bs]
-            metadata.cache_seqlens_int32.copy_(seq_lens)
 
             # Tight page-table bound when the CPU mirror is free.
             metadata.max_seq_len_k = (
                 seq_lens_cpu.max().item()
                 if seq_lens_cpu is not None
                 else self.max_kv_len
-            )
-            metadata.cu_seqlens_k[1:].copy_(
-                torch.cumsum(metadata.cache_seqlens_int32, dim=0, dtype=torch.int32)
             )
 
             extend_seq_lens_tensor = getattr(spec_info, "extend_seq_lens_tensor", None)
@@ -4089,14 +4085,35 @@ class FlashAttentionBackend(AttentionBackend):
             else:
                 metadata.max_seq_len_q = spec_info.num_tokens_per_req
 
-            metadata.cu_seqlens_q[1:].copy_(
-                torch.cumsum(extend_seq_lens, dim=0, dtype=torch.int32)
-            )
-
             max_seq_pages = (
                 metadata.max_seq_len_k + self.page_size - 1
             ) // self.page_size
+            pow2_page_size = (
+                self.page_size > 0 and (self.page_size & (self.page_size - 1)) == 0
+            )
             if self.runner_ids.reads_are_translated:
+                if pow2_page_size:
+                    draft_extend_set_metadata(
+                        cache_seqlens_int32=metadata.cache_seqlens_int32,
+                        cu_seqlens_k=metadata.cu_seqlens_k,
+                        cu_seqlens_q=metadata.cu_seqlens_q,
+                        page_table=metadata.page_table[:, :0],
+                        req_to_token=self.req_to_token,
+                        req_pool_indices=req_pool_indices[:bs],
+                        seq_lens=seq_lens[:bs],
+                        extend_seq_lens=extend_seq_lens[:bs],
+                        page_size=self.page_size,
+                    )
+                else:
+                    metadata.cache_seqlens_int32.copy_(seq_lens)
+                    metadata.cu_seqlens_k[1:].copy_(
+                        torch.cumsum(
+                            metadata.cache_seqlens_int32, dim=0, dtype=torch.int32
+                        )
+                    )
+                    metadata.cu_seqlens_q[1:].copy_(
+                        torch.cumsum(extend_seq_lens, dim=0, dtype=torch.int32)
+                    )
                 rows = int(req_pool_indices.numel())
                 self.runner_ids.copy_page_table(plan, out=metadata.page_table[:rows])
                 if (
@@ -4109,23 +4126,71 @@ class FlashAttentionBackend(AttentionBackend):
                         kind=IdSpaceKind.SLIDING_WINDOW,
                     )
             else:
-                page_indices = self.req_to_token[
-                    req_pool_indices[:, None],
-                    self.draft_extend_metadata["strided_indices"][:max_seq_pages],
-                ]
-                if (
+                has_swa_table = (
                     self.use_sliding_window_kv_pool
                     and metadata.swa_page_table is not None
-                ):
-                    swa_page_indices = self.runner_ids.ids_in(
-                        IdSpaceKind.SLIDING_WINDOW, page_indices
-                    )
-                    metadata.swa_page_table[:, :max_seq_pages].copy_(
-                        swa_page_indices // self.page_size
-                    )
-                metadata.page_table[:, :max_seq_pages].copy_(
-                    page_indices // self.page_size
                 )
+                mapping = (
+                    self._in_graph_full_to_swa_index_mapping()
+                    if has_swa_table
+                    else None
+                )
+                can_fuse_swa = (
+                    mapping is not None
+                    and out_cache_loc is not None
+                    and metadata.swa_out_cache_loc is not None
+                    and out_cache_loc.shape[0] > 0
+                    and out_cache_loc.shape[0] % bs == 0
+                    and metadata.swa_out_cache_loc.shape[0] == out_cache_loc.shape[0]
+                    and metadata.swa_page_table.shape == metadata.page_table.shape
+                    and metadata.swa_page_table.stride() == metadata.page_table.stride()
+                )
+                if pow2_page_size and (not has_swa_table or can_fuse_swa):
+                    draft_extend_set_metadata(
+                        cache_seqlens_int32=metadata.cache_seqlens_int32,
+                        cu_seqlens_k=metadata.cu_seqlens_k,
+                        cu_seqlens_q=metadata.cu_seqlens_q,
+                        page_table=metadata.page_table[:, :max_seq_pages],
+                        req_to_token=self.req_to_token,
+                        req_pool_indices=req_pool_indices[:bs],
+                        seq_lens=seq_lens[:bs],
+                        extend_seq_lens=extend_seq_lens[:bs],
+                        page_size=self.page_size,
+                        full_to_swa_index_mapping=mapping if can_fuse_swa else None,
+                        swa_page_table=(
+                            metadata.swa_page_table[:, :max_seq_pages]
+                            if can_fuse_swa
+                            else None
+                        ),
+                        out_cache_loc=out_cache_loc if can_fuse_swa else None,
+                        swa_out_cache_loc=(
+                            metadata.swa_out_cache_loc if can_fuse_swa else None
+                        ),
+                    )
+                else:
+                    metadata.cache_seqlens_int32.copy_(seq_lens)
+                    metadata.cu_seqlens_k[1:].copy_(
+                        torch.cumsum(
+                            metadata.cache_seqlens_int32, dim=0, dtype=torch.int32
+                        )
+                    )
+                    metadata.cu_seqlens_q[1:].copy_(
+                        torch.cumsum(extend_seq_lens, dim=0, dtype=torch.int32)
+                    )
+                    page_indices = self.req_to_token[
+                        req_pool_indices[:, None],
+                        self.draft_extend_metadata["strided_indices"][:max_seq_pages],
+                    ]
+                    if has_swa_table:
+                        swa_page_indices = self.runner_ids.ids_in(
+                            IdSpaceKind.SLIDING_WINDOW, page_indices
+                        )
+                        metadata.swa_page_table[:, :max_seq_pages].copy_(
+                            swa_page_indices // self.page_size
+                        )
+                    metadata.page_table[:, :max_seq_pages].copy_(
+                        page_indices // self.page_size
+                    )
 
         else:
             raise ValueError(
