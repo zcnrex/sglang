@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+import math
+from typing import Any, Mapping, Optional, Sequence
 
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
@@ -663,6 +664,80 @@ def generate_decode_cuda_graph_batch_sizes(server_args: Any, max_bs: int):
         capture_bs.append(max_bs)
 
     return capture_bs
+
+
+def select_decode_cuda_graph_batch_sizes_dp(
+    histogram: Mapping[int, float] | Sequence[tuple[int, float]],
+    max_bs: int,
+    budget: int,
+    *,
+    alignment: int = 1,
+) -> list[int]:
+    """Select up to ``budget`` decode CUDA-graph batch sizes minimizing weighted
+    padded rows over ``histogram``, preserving ``max_bs`` and ``alignment``."""
+    if max_bs <= 0:
+        raise ValueError(f"max_bs must be positive, got {max_bs}")
+    if budget <= 0:
+        raise ValueError(f"budget must be positive, got {budget}")
+    if alignment <= 0:
+        raise ValueError(f"alignment must be positive, got {alignment}")
+
+    items = histogram.items() if isinstance(histogram, Mapping) else histogram
+    weights_by_bucket: dict[int, float] = {max_bs: 0.0}
+    for raw_bs, raw_weight in items:
+        weight = float(raw_weight)
+        if weight < 0.0:
+            raise ValueError(f"histogram weight must be non-negative, got {weight}")
+        if weight == 0.0 or raw_bs <= 0 or raw_bs > max_bs:
+            continue
+        aligned = min(((int(raw_bs) + alignment - 1) // alignment) * alignment, max_bs)
+        weights_by_bucket[aligned] = weights_by_bucket.get(aligned, 0.0) + weight
+
+    buckets = sorted(weights_by_bucket)
+    n = len(buckets)
+    k_max = min(budget, n)
+    if k_max == n:
+        return buckets
+
+    prefix_w = [0.0] * (n + 1)
+    prefix_wc = [0.0] * (n + 1)
+    for i, b in enumerate(buckets):
+        w = weights_by_bucket[b]
+        prefix_w[i + 1] = prefix_w[i] + w
+        prefix_wc[i + 1] = prefix_wc[i] + w * b
+
+    # Base case: 1 bucket placed at buckets[r] covering buckets[0..r].
+    prev_dp = [buckets[r] * prefix_w[r + 1] - prefix_wc[r + 1] for r in range(n)]
+    split = [[-1] * n for _ in range(k_max + 1)]
+    for k in range(2, k_max + 1):
+        curr_dp = [math.inf] * n
+        row_split = split[k]
+        for r in range(k - 1, n):
+            b_r = buckets[r]
+            pw_r = prefix_w[r + 1]
+            pwc_r = prefix_wc[r + 1]
+            best_cost = math.inf
+            best_j = -1
+            for j in range(k - 2, r):
+                cost = (
+                    prev_dp[j]
+                    + b_r * (pw_r - prefix_w[j + 1])
+                    - (pwc_r - prefix_wc[j + 1])
+                )
+                if cost < best_cost:
+                    best_cost = cost
+                    best_j = j
+            curr_dp[r] = best_cost
+            row_split[r] = best_j
+        prev_dp = curr_dp
+
+    selected: list[int] = []
+    idx = n - 1
+    for k in range(k_max, 0, -1):
+        selected.append(buckets[idx])
+        idx = split[k][idx]
+    selected.reverse()
+    return selected
 
 
 def generate_cpu_graph_batch_sizes(server_args: Any):
