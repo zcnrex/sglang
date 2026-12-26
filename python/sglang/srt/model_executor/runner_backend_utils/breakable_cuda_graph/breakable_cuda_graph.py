@@ -23,6 +23,7 @@ captured region needs no other owner.
 """
 
 import functools
+import re
 import threading
 import warnings
 from contextlib import AbstractContextManager, contextmanager
@@ -58,6 +59,7 @@ if TYPE_CHECKING:
     )
 
 _is_xpu = is_xpu()
+_EMPTY_GRAPH_WARNING_RE = re.compile(r"The (CUDA|XPU|MLU) Graph is empty")
 _is_mlu = is_mlu()
 
 __all__ = [
@@ -388,6 +390,7 @@ class BreakableCUDAGraph:
         self._deduped_cuda_graph = deduped_cuda_graph
         self._hicache_graph_events = hicache_graph_events
         self._hicache_wait_nodes = []
+        self._empty_segments: set[int] = set()
 
     def replay(self) -> None:
         stream = get_device_module().current_stream()
@@ -397,20 +400,27 @@ class BreakableCUDAGraph:
                 self._hicache_graph_events.bind(
                     self._segments, self._hicache_wait_nodes
                 )
+            empty_segments = self._empty_segments
             for i, seg in enumerate(self._segments):
-                seg.replay()
+                if not empty_segments or i not in empty_segments:
+                    seg.replay()
                 if i < len(self._break_fns):
                     self._break_fns[i]()
         finally:
             _current_stream_var.reset(token)
 
-    def _append_segment(self, graph, needs_instantiate: bool) -> None:
+    def _append_segment(
+        self, graph, needs_instantiate: bool, *, is_empty: bool = False
+    ) -> None:
         if self._deduped_cuda_graph is not None:
             self._segments.append(self._deduped_cuda_graph.register(graph))
             return
         if needs_instantiate:
             graph.instantiate()
+        idx = len(self._segments)
         self._segments.append(graph)
+        if is_empty:
+            self._empty_segments.add(idx)
         if self._hicache_graph_events is not None:
             self._hicache_wait_nodes.append(
                 self._hicache_graph_events.find_wait_nodes(graph)
@@ -426,6 +436,7 @@ class BreakableCUDAGraph:
         self._segments.clear()
         self._break_fns.clear()
         self._hicache_wait_nodes.clear()
+        self._empty_segments.clear()
 
 
 class BreakableCUDAGraphCapture:
@@ -591,16 +602,22 @@ class BreakableCUDAGraphCapture:
         # A segment that enqueued no kernels (back-to-back breaks, or a segment
         # whose ops all ran eagerly) captures an empty graph, which replays as a
         # no-op. Torch warns about it on every such capture_end; expected here.
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore", message=r"The (CUDA|XPU|MLU) Graph is empty"
-            )
+        is_empty = False
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.filterwarnings("always", message=_EMPTY_GRAPH_WARNING_RE.pattern)
             if self._segment_ctx is not None:
                 segment_ctx, self._segment_ctx = self._segment_ctx, None
                 segment_ctx.__exit__(None, None, None)
             else:
                 graph.capture_end()
-        self.cuda_graph._append_segment(graph, self._current_graph_needs_instantiate)
+        for w in caught:
+            if _EMPTY_GRAPH_WARNING_RE.search(str(w.message)):
+                is_empty = True
+            else:
+                warnings.warn_explicit(w.message, w.category, w.filename, w.lineno)
+        self.cuda_graph._append_segment(
+            graph, self._current_graph_needs_instantiate, is_empty=is_empty
+        )
         self._current_graph = None
         self._current_graph_needs_instantiate = False
 
