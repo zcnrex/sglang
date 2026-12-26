@@ -110,9 +110,6 @@ def _build_moe(
 ):
     quant_config = None
     if nvfp4:
-        os.environ["SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION"] = (
-            "1" if per_token else "0"
-        )
         quant_config = ModelOptFp4Config(
             is_checkpoint_nvfp4_serialized=True,
             group_size=16,

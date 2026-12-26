@@ -50,16 +50,21 @@ _NVFP4_SCALE_MATCH_CACHE: dict[tuple[int, int, int], bool] = {}
 
 def _all_ranks_agree(group, ok: bool) -> bool:
     """Return True only if every rank in ``group`` reports ``ok=True``."""
-    cpu_group = getattr(group, "cpu_group", None)
-    if cpu_group is None or not torch.distributed.is_initialized():
+    if group is None or not torch.distributed.is_initialized():
         return ok
-    if torch.distributed.get_world_size(cpu_group) <= 1:
+    if torch.distributed.get_world_size(group) <= 1:
         return ok
     flag = torch.tensor([1 if ok else 0], dtype=torch.int32)
-    torch.distributed.all_reduce(
-        flag, op=torch.distributed.ReduceOp.MIN, group=cpu_group
-    )
+    torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN, group=group)
     return bool(flag.item() == 1)
+
+
+def invalidate_nvfp4_scale_match_cache(experts) -> None:
+    """Drop cached cross-rank NVFP4 static-scale agreement for ``experts``."""
+    target_id = id(experts)
+    stale_keys = [key for key in _NVFP4_SCALE_MATCH_CACHE if key[0] == target_id]
+    for key in stale_keys:
+        del _NVFP4_SCALE_MATCH_CACHE[key]
 
 
 def _nvfp4_input_scales_match(experts, tp_group) -> bool:
@@ -272,7 +277,10 @@ def build_dp_gather_spec(
     )
     has_pts = gather_nvfp4 and bool(moe.experts.quant_config.use_per_token_activation)
     if gather_nvfp4 and not has_pts:
-        gather_nvfp4 = _nvfp4_input_scales_match(moe.experts, parallel.tp_group)
+        if world_dp_gather_enabled():
+            gather_nvfp4 = False
+        else:
+            gather_nvfp4 = _nvfp4_input_scales_match(moe.experts, parallel.tp_group)
     apply_bf16_norm = (
         not gather_nvfp4
         and moe.pre_expert_norm is not None

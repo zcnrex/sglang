@@ -282,6 +282,11 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         )
         copy_or_rebind_param(layer, "w13_input_scale_quant", input_scale.reciprocal())
         copy_or_rebind_param(layer, "w2_input_scale_quant", output_scale.reciprocal())
+        from sglang.srt.layers.muse_spark.muse_spark_dp_comm import (
+            invalidate_nvfp4_scale_match_cache,
+        )
+
+        invalidate_nvfp4_scale_match_cache(layer)
         for weight, scale in (
             (layer.gate_up_proj, layer.gate_up_proj_weight_scale),
             (layer.down_proj, layer.down_proj_weight_scale),
