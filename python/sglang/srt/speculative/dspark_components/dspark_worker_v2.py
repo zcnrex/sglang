@@ -489,6 +489,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
             and not self._greedy_draft
             and self._acceptance_estimator is None
+            and not block_accept_estimate_enabled()
             and markov_head is not None
             and markov_head.vocab_shard is not None
         )
