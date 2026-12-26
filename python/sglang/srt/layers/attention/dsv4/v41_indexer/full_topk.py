@@ -82,9 +82,9 @@ class FullTopKIndexer:
             self._torch_decode(inputs)
 
     def _deep_gemm_prefill(self, inputs: PrefillInputs) -> None:
-        inputs.reset_outputs()
         data = get_deep_gemm_prefill_data(inputs)
         if data is None:
+            inputs.reset_outputs()
             return
         out = inputs.out_raw_indices[: data.num_rows]
         shard = inputs.row_shard
@@ -104,6 +104,7 @@ class FullTopKIndexer:
                 )
                 out.copy_(shard.gather(local, data.num_rows))
             data.write_page_indices(inputs)
+            inputs.reset_outputs(data.num_rows)
             return
         kv = self.token_to_kv_pool.get_low_ratio_index_k_fp4(
             inputs.layer_id, data.k_slots
@@ -115,6 +116,7 @@ class FullTopKIndexer:
                 data, kv, out=out, shard=shard, selector=self.selector
             )
         data.write_page_indices(inputs)
+        inputs.reset_outputs(data.num_rows)
 
     def _prefill_lite_topk(
         self,
