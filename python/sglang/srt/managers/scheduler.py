@@ -6231,13 +6231,17 @@ class Scheduler(
             # Prefill-only (scoring, max_new_tokens=0) rows must stay in an
             # is_prefill_only batch; mixing would sample them.
             and not any(r.is_prefill_only for r in new_batch.reqs)
-            # Grammar masks, custom logit processors and sampling-mask capture
-            # are not applied inside a verify-merged mixed step.
+            # Logits-editing stages (grammar masks, custom logit processors,
+            # penalties, logit bias, watermarking, NaN sanitization) and
+            # sampling-mask capture are not applied inside a verify-merged mixed step.
             and not (
                 self.verify_merged_mixed
                 and any(
                     b.has_grammar
-                    or b.sampling_info.has_custom_logit_processor
+                    or (
+                        b.sampling_info is not None
+                        and b.sampling_info.facts.edits_logits
+                    )
                     or any(r.return_sampling_mask for r in b.reqs)
                     for b in (new_batch, running_batch)
                 )
@@ -7203,7 +7207,7 @@ class Scheduler(
 
         if batch.forward_mode.is_decode():
             self.batch_result_processor.process_batch_result_decode(batch, result)
-        elif batch.forward_mode.is_mixed() and batch.num_prefill_rows is not None:
+        elif batch.forward_mode.is_mixed() and batch.mixed_num_prefill_rows is not None:
             self.batch_result_processor.process_batch_result_mixed(batch, result)
         elif batch.forward_mode.is_extend():
             if batch.is_dllm():
@@ -7248,7 +7252,7 @@ class Scheduler(
     ) -> None:
         mode = batch.forward_mode
         # A verify-merged mixed step is timed as a decode step.
-        is_mixed_spec = batch.num_prefill_rows is not None and mode.is_mixed()
+        is_mixed_spec = batch.mixed_num_prefill_rows is not None and mode.is_mixed()
         is_prefill = mode.is_extend_without_speculative() and not is_mixed_spec
         if not (
             is_prefill or is_mixed_spec or mode.is_decode() or mode.is_target_verify()

@@ -4,6 +4,7 @@ import logging
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
@@ -48,10 +49,7 @@ from sglang.srt.speculative.dflash_draft_ring import (
     build_draft_kv_ring,
 )
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
-from sglang.srt.speculative.dflash_utils import (
-    apply_dflash_verify_logits_adjustments,
-    dspark_split_accept_group,
-)
+from sglang.srt.speculative.dflash_utils import dspark_split_accept_group
 from sglang.srt.speculative.dp_spec_prefill_coordination import (
     DPSpecPrefillCoordinationPlan,
 )
@@ -1007,7 +1005,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
             return batch_output
-        if batch.forward_mode.is_mixed() and batch.num_prefill_rows is not None:
+        if batch.forward_mode.is_mixed() and batch.mixed_num_prefill_rows is not None:
             self._verify_planner.note_non_decode_step()
             self._observers.note_prefill_step()
             return self._forward_mixed(batch, on_publish)
@@ -1133,18 +1131,37 @@ class DSparkWorkerV2(BaseSpecWorker):
         def rows(value):
             return None if value is None else value[lo:hi]
 
-        out = dataclasses.replace(si, grammars=None)
+        out = dataclasses.replace(
+            si,
+            grammars=None,
+            penalties=None,
+            watermark=None,
+            watermark_prefill=None,
+            logit_bias=None,
+            custom_params=None,
+            custom_logit_processors=None,
+            sampling_mask_batch_indices=None,
+            sampling_support_logprobs_capture_indices=None,
+            sampling_mask_top_ks=None,
+        )
         out.temperatures = rows(si.temperatures)
         out.top_ps = rows(si.top_ps)
         out.top_ks = rows(si.top_ks)
         out.min_ps = rows(si.min_ps)
-        out.sampling_seed = rows(si.sampling_seed)
-        out.logit_bias = rows(si.logit_bias)
-        out.acc_additive_penalties = rows(si.acc_additive_penalties)
-        out.acc_scaling_penalties = rows(si.acc_scaling_penalties)
-        out.return_sampling_masks = rows(si.return_sampling_masks)
-        out.is_all_greedy = all(r.sampling_params.top_k <= 1 for r in reqs)
-        out.is_any_greedy = any(r.sampling_params.top_k <= 1 for r in reqs)
+        out.sampling_seeds = rows(si.sampling_seeds)
+        out.request_filtered_rows = rows(si.request_filtered_rows)
+        out.facts = msgspec.structs.replace(
+            si.facts,
+            all_greedy=all(r.sampling_params.top_k <= 1 for r in reqs),
+            any_greedy=any(r.sampling_params.top_k <= 1 for r in reqs),
+            grammar=False,
+            watermark=False,
+            penalties=False,
+            logit_bias=False,
+            custom_logit_processor=False,
+            sanitize=False,
+            seeded=out.sampling_seeds is not None,
+        )
         return out
 
     def _forward_mixed(self, batch: ScheduleBatch, on_publish) -> GenerationBatchResult:
@@ -1152,7 +1169,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         chunk (rows [0, n_pre)) and every running row's W verify positions
         (bonus + drafts, rows [n_pre, bs)), verified with extend-shaped causal
         attention. The draft phase runs first, on the running rows only."""
-        n_pre = batch.num_prefill_rows
+        n_pre = batch.mixed_num_prefill_rows
         bs = batch.batch_size()
         n_tail = bs - n_pre
         draft_input = batch.spec_info
@@ -1170,11 +1187,6 @@ class DSparkWorkerV2(BaseSpecWorker):
         si_pre = self._slice_sampling_info(sampling_info, 0, n_pre, batch.reqs[:n_pre])
         si_tail = self._slice_sampling_info(sampling_info, n_pre, bs, tail_reqs)
 
-        # As in _forward_prefill: the prefill rows' draft KV may land in slots a
-        # pending commit targets.
-        commit = self._deferred_commit()
-        if commit is not None:
-            commit.flush("mixed")
         # Placing the draft KV reads scheduler-shared tables, which prefill
         # read-done releases once the target forward's own reads end.
         prefill_placement = self._place_mixed_prefill(batch, n_pre)
@@ -1267,17 +1279,22 @@ class DSparkWorkerV2(BaseSpecWorker):
         if on_publish is not None:
             on_publish(new_seq_lens)
         next_token_ids_pre = next_token_ids_pre.to(torch.int64)
+        block_accept_lens = (
+            accept.accept_lens
+            if accept.cap_trim_lens is None
+            else accept.accept_lens + accept.cap_trim_lens
+        )
         return GenerationBatchResult(
             logits_output=logits_output,
             next_token_ids=torch.cat(
-                [next_token_ids_pre, accept.out_tokens.reshape(-1).to(torch.int64)]
+                [next_token_ids_pre, accept.tokens.reshape(-1).to(torch.int64)]
             ),
-            accept_lens=accept.commit_lens,
-            block_accept_lens=accept.commit_lens + accept.cap_trim_lens,
+            accept_lens=accept.accept_lens,
+            block_accept_lens=block_accept_lens,
             can_run_cuda_graph=bool(target_out.can_run_cuda_graph),
             next_draft_input=make_next_draft_input(
                 bonus_tokens=torch.cat(
-                    [next_token_ids_pre, accept.bonus.to(torch.int64)]
+                    [next_token_ids_pre, accept.bonus_tokens.to(torch.int64)]
                 ),
                 new_seq_lens=new_seq_lens,
             ),
@@ -1309,7 +1326,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         tail.forward_mode = ForwardMode.DECODE
         tail.sampling_info = si_tail
         tail.input_ids = tail.out_cache_loc = None
-        tail.num_prefill_rows = None
+        tail.mixed_num_prefill_rows = None
         tail.global_num_tokens = tail.global_num_tokens_for_logprob = None
         tail.has_grammar = tail.return_logprob = False
         prefix_lens = tail.seq_lens
@@ -1509,9 +1526,10 @@ class DSparkWorkerV2(BaseSpecWorker):
         """Verify rows: accept / finalize / commit (eager, non-compact layout)."""
         W = int(self.verify_num_draft_tokens)
         tail_logits = logits[n_pre:]
-        apply_dflash_verify_logits_adjustments(
-            next_token_logits=tail_logits, sampling_info=si_tail, draft_token_num=W
-        )
+        if si_tail is not None and si_tail.facts.edits_logits:
+            raise RuntimeError(
+                "verify-merged mixed step does not apply logits-editing stages"
+            )
         accept = self._verify_executor.accept_and_finalize(
             folded_accept=False,
             bs=n_tail,
@@ -1527,13 +1545,13 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.model_runner.ngram_embedding_manager.update_after_verify(
             verify_ids_2d=verify_ids_2d,
             req_pool_indices=tail.req_pool_indices,
-            commit_lens=accept.commit_lens,
+            accept_lens=accept.accept_lens,
         )
         self._commit_target_mamba_states_after_verify(
             batch=tail,
             seq_lens_pre_verify=prefix_lens,
             seq_lens_post_verify=accept.new_seq_lens,
-            commit_lens=accept.commit_lens,
+            accept_lens=accept.accept_lens,
         )
         self._verify_executor.commit_hidden(
             batch=tail,
@@ -1544,7 +1562,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 next_token_logits=None,
                 hidden_states=hidden[n_pre_tokens : n_pre_tokens + n_tail * W],
             ),
-            commit_lens=accept.commit_lens,
+            commit_lens=accept.accept_lens,
             bs=n_tail,
             run_compact=False,
             placement=placement,

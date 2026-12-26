@@ -466,9 +466,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     inner_idle_batch: Optional[ScheduleBatch] = None
     # Decode requests carried alongside a chunked-prefill batch
     decoding_reqs: List[Req] = None
-    # Verify-merged mixed step: rows [0, num_prefill_rows) prefill, the rest
+    # Verify-merged mixed step: rows [0, mixed_num_prefill_rows) prefill, the rest
     # running DSPARK rows verifying W draft positions each. None otherwise.
-    num_prefill_rows: Optional[int] = None
+    mixed_num_prefill_rows: Optional[int] = None
 
     req_pool_indices_cpu: torch.Tensor = None  # shape: [b], int64
 
@@ -706,6 +706,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if not self.forward_mode.is_extend_without_speculative():
             return 0
         if self.forward_mode.is_mixed():
+            if self.mixed_num_prefill_rows is not None:
+                return self.mixed_num_prefill_rows
             return len(self.reqs) - len(self.mix_running_indices_cpu)
         if self.decoding_reqs is not None:
             return 0
@@ -1269,7 +1271,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.extend_logprob_start_lens = (
             self.extend_logprob_start_lens + [0] * running_bs
         )
-        self.num_prefill_rows = num_prefill_rows
+        self.mixed_num_prefill_rows = num_prefill_rows
         self.is_prefill_only = False
 
     def convert_decode_to_extend(self):
@@ -1604,7 +1606,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             return_hidden_states=self.return_hidden_states,
             return_hidden_states_mode=self.return_hidden_states_mode,
             decoding_reqs=self.decoding_reqs,
-            num_prefill_rows=self.num_prefill_rows,
+            mixed_num_prefill_rows=self.mixed_num_prefill_rows,
             spec_algorithm=self.spec_algorithm,
             spec_info=self.spec_info,
             dp_spec_prefill_coordination_metadata=self.dp_spec_prefill_coordination_metadata,

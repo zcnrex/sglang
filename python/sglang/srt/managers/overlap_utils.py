@@ -768,7 +768,7 @@ class FutureMap:
             else:
                 self.publish_ready.wait()
         self._pregathered_bonus = None
-        n = batch.num_prefill_rows
+        n = batch.mixed_num_prefill_rows
         if batch.forward_mode.is_mixed() and n is not None:
             # Verify-merged mixed step: only the running (tail) rows have a
             # relayed length. Their exact committed lengths stay on the device

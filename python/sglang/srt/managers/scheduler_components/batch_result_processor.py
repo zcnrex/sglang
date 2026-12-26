@@ -1446,7 +1446,7 @@ class SchedulerBatchResultProcessor:
         """Verify-merged mixed step: rows [0, n) are prefill rows (one sampled
         token each), rows [n, bs) verify rows (accept_lens, stride W). Split the
         batch and result positionally and run the prefill / decode processors."""
-        n = batch.num_prefill_rows
+        n = batch.mixed_num_prefill_rows
         if get_observability().enable_metrics:
             self.metrics_collector.increment_mixed_verify_step()
 
@@ -1454,7 +1454,7 @@ class SchedulerBatchResultProcessor:
         pre.reqs = batch.reqs[:n]
         pre.forward_mode = ForwardMode.EXTEND
         pre.decoding_reqs = None
-        pre.num_prefill_rows = None
+        pre.mixed_num_prefill_rows = None
         pre.extend_lens = batch.extend_lens[:n]
         pre.prefix_lens = batch.prefix_lens[:n]
         r_pre = copy.copy(result)
@@ -1466,7 +1466,7 @@ class SchedulerBatchResultProcessor:
         dec.reqs = batch.reqs[n:]
         dec.forward_mode = ForwardMode.DECODE
         dec.decoding_reqs = None
-        dec.num_prefill_rows = None
+        dec.mixed_num_prefill_rows = None
         r_dec = copy.copy(result)
         r_dec.next_token_ids = result.next_token_ids[n:]
         self.process_batch_result_decode(dec, r_dec)
