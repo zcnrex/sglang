@@ -1396,15 +1396,17 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 variant = _chunked_prefix_variant(captured_n)
         elif getattr(self, "_capture_split_prefix_variant", False):
             prefix_lens = forward_batch.extend_prefix_lens_cpu
-            local_max_prefix_len = (
-                max(prefix_lens, default=0) if prefix_lens is not None else 0
-            )
-            max_prefix_len = max(
-                local_max_prefix_len,
-                forward_batch.dp_prefill_cuda_graph_max_prefix_len,
-            )
-            if max_prefix_len > 0:
+            if prefix_lens is None:
+                # Host prefix lengths unavailable: select the prefixed variant
+                # so cached context is never silently skipped.
                 variant = _SPLIT_PREFIX_VARIANT
+            else:
+                max_prefix_len = max(
+                    max(prefix_lens, default=0),
+                    forward_batch.dp_prefill_cuda_graph_max_prefix_len,
+                )
+                if max_prefix_len > 0:
+                    variant = _SPLIT_PREFIX_VARIANT
         return ShapeKey(size=num_tokens, variant_label=variant)
 
     def _create_chunked_prefix_buffers(self) -> _ChunkedPrefixCaptureBuffers:

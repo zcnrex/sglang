@@ -248,6 +248,10 @@ def run_dense_full_prefill_cuda_graph_cases(
             for req_idx, (p_len, e_len) in enumerate(
                 zip(case.prefix_lens, case.extend_lens)
             ):
+                for tok in range(p_len):
+                    runner.req_to_token_pool.req_to_token[req_idx, tok] = loc_fn(
+                        req_idx, tok
+                    )
                 eager_starts.append(offset)
                 offset += e_len
                 for tok in range(e_len):
@@ -309,9 +313,9 @@ def run_dense_full_prefill_cuda_graph_cases(
             for req_idx, (p_len, e_len) in enumerate(
                 zip(case.prefix_lens, case.extend_lens)
             ):
-                for tok in range(e_len):
-                    runner.req_to_token_pool.req_to_token[req_idx, p_len + tok] = (
-                        loc_fn(req_idx, p_len + tok)
+                for tok in range(p_len + e_len):
+                    runner.req_to_token_pool.req_to_token[req_idx, tok] = loc_fn(
+                        req_idx, tok
                     )
 
             bs = case.batch_size
