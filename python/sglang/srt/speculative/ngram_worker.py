@@ -37,9 +37,11 @@ from sglang.srt.speculative.spec_utils import (
     prepare_mamba_track_for_verify,
     record_stream_for_v2_verify,
 )
-from sglang.srt.utils import is_cpu, is_npu
+from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu
 
 _is_cpu = is_cpu()
+_is_cuda = is_cuda()
+_is_hip = is_hip()
 _is_npu = is_npu()
 
 logger = logging.getLogger(__name__)
@@ -321,6 +323,17 @@ class NGRAMWorker(BaseSpecWorker):
         tree_mask = self.tree_mask_batch[bs]
         draft_tokens = self.draft_tokens_batch[bs]
 
+        # Pre-sync on non-CUDA/HIP GPU backends (e.g. XPU): only needs
+        # seq_lens_cpu, so build before the blocking accept sync.
+        ones_masks = None
+        if not (_is_cpu or _is_npu or _is_cuda or _is_hip):
+            ones_masks = [
+                torch.ones(
+                    (self.draft_token_num, batch.seq_lens_cpu[i]), device=self.device
+                )
+                for i in range(bs)
+            ]
+
         req_drafts, mask = self._prepare_draft_tokens(batch)
         tree_mask.copy_(torch.from_numpy(mask), non_blocking=True)
         draft_tokens.copy_(torch.from_numpy(req_drafts), non_blocking=True)
@@ -343,14 +356,34 @@ class NGRAMWorker(BaseSpecWorker):
 
         # NOTE: QLEN_MASK is faster than FULL_MASK, but requires corresponding changes in flashinfer.
         # Testing shows about 8% performance improvement (the effect is roughly proportional to batch size).
-        if not (_is_cpu or _is_npu):
+        # Match speculative.concat_varlen_prefix_tree_mask (CUDA_OR_HIP).
+        if _is_cuda or _is_hip:
             from sglang.kernels.ops.speculative.ngram_mask import (
                 concat_varlen_prefix_tree_mask,
             )
 
             tree_mask = concat_varlen_prefix_tree_mask(
-                tree_mask, batch.seq_lens_cpu, bs, self.draft_token_num
+                tree_mask,
+                batch.seq_lens,
+                batch.seq_lens_cpu,
+                bs,
+                self.draft_token_num,
             )
+        elif ones_masks is not None:
+            tree_mask = []
+            mask = mask.reshape(bs, self.draft_token_num, self.draft_token_num)
+            for i in range(bs):
+                req_mask = torch.cat(
+                    (
+                        ones_masks[i],
+                        torch.from_numpy(mask[i]).to(
+                            device=self.device, non_blocking=True
+                        ),
+                    ),
+                    dim=1,
+                ).to(torch.bool)
+                tree_mask.append(req_mask.flatten())
+            tree_mask = torch.cat(tree_mask, dim=0)
 
         batch.forward_mode = ForwardMode.TARGET_VERIFY
         batch.input_ids = draft_tokens

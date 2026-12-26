@@ -9,6 +9,41 @@ namespace sglang {
 
 namespace ngram {
 
+namespace {
+
+size_t countNonPadDraftTokens(const Result& res) {
+  const auto n = res.token.size();
+  if (n <= 1 || res.mask.size() < n * n) {
+    return 0;
+  }
+  size_t count = 0;
+  for (size_t i = 1; i < n; ++i) {
+    bool attached_to_root = true;
+    for (size_t j = 1; j < i; ++j) {
+      if (res.mask[i * n + j]) {
+        attached_to_root = false;
+        break;
+      }
+    }
+    if (res.token[i] == 0 && attached_to_root) {
+      bool has_child = false;
+      for (size_t c = i + 1; c < n; ++c) {
+        if (res.mask[c * n + i]) {
+          has_child = true;
+          break;
+        }
+      }
+      if (!has_child) {
+        continue;
+      }
+    }
+    ++count;
+  }
+  return count;
+}
+
+}  // namespace
+
 Ngram::Ngram(size_t capacity, const Param& param) : param_(param) {
   if (!(param_.max_trie_depth > 1)) {
     throw std::runtime_error(
@@ -228,21 +263,35 @@ Result Ngram::batchMatch(
       continue;
     }
 
-    const size_t req_trie_budget = total_draft_token_num - allocated_sam;
-    auto primary_res = (trie_.get()->*trie_result_build_fn)(
-        suffix.data(), suffix.size(), suffix.back(), req_trie_budget, param_, state, total_lens[i]);
-
     std::vector<Result> sam_results;
     sam_results.reserve(num_sams);
+    size_t actual_sam_tokens = 0;
     size_t sam_idx = 0;
     for (const auto& [_, sam] : sams_) {
       const size_t budget = sam_budgets[sam_idx++];
       if (budget == 0) {
         continue;
       }
-      sam_results.emplace_back(
-          (sam.get()->*sam_result_build_fn)(suffix.data(), suffix.size(), suffix.back(), budget, param_));
+      auto sam_res = (sam.get()->*sam_result_build_fn)(suffix.data(), suffix.size(), suffix.back(), budget, param_);
+      const size_t non_pad = countNonPadDraftTokens(sam_res);
+      if (non_pad > 0) {
+        actual_sam_tokens += non_pad;
+        sam_results.emplace_back(std::move(sam_res));
+      }
     }
+
+    // Return any unused weighted SAM allocation back to the online trie.
+    if (sam_results.empty()) {
+      auto res = (trie_.get()->*trie_result_build_fn)(
+          suffix.data(), suffix.size(), suffix.back(), total_draft_token_num, param_, state, total_lens[i]);
+      merged.token.insert(merged.token.end(), res.token.begin(), res.token.end());
+      merged.mask.insert(merged.mask.end(), res.mask.begin(), res.mask.end());
+      continue;
+    }
+
+    const size_t req_trie_budget = total_draft_token_num - std::min(actual_sam_tokens, total_draft_token_num);
+    auto primary_res = (trie_.get()->*trie_result_build_fn)(
+        suffix.data(), suffix.size(), suffix.back(), req_trie_budget, param_, state, total_lens[i]);
 
     // Single-merge all corpus leaf paths into one combined tree.
     auto combined =

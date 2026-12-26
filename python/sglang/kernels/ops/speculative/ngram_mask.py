@@ -48,15 +48,16 @@ def _concat_varlen_prefix_tree_mask_kernel(
 
 def concat_varlen_prefix_tree_mask(
     tree_mask: torch.Tensor,
+    seq_lens: torch.Tensor,
     seq_lens_cpu: Sequence[int],
     bs: int,
     draft_token_num: int,
 ) -> torch.Tensor:
     """Build flattened ``[sum((seq_lens[i] + D) * D)]`` bool full mask in one launch.
 
-    Reads the device-resident ``tree_mask`` (shape ``[bs * D * D]`` bool)
-    directly and prepends ``seq_lens[i]`` True prefix columns per row, replacing
-    the per-request ``torch.ones`` + H2D copy + ``torch.cat`` loop.
+    Reads the device-resident ``tree_mask`` (shape ``[bs * D * D]`` bool) and
+    ``seq_lens`` directly and prepends ``seq_lens[i]`` True prefix columns per
+    row, replacing the per-request ``torch.ones`` + H2D copy + ``torch.cat`` loop.
     """
     device = tree_mask.device
     if bs == 0:
@@ -64,18 +65,15 @@ def concat_varlen_prefix_tree_mask(
 
     offsets = [0]
     max_width = draft_token_num
-    seq_lens_list = []
     for i in range(bs):
-        sl = int(seq_lens_cpu[i])
-        seq_lens_list.append(sl)
-        w = sl + draft_token_num
+        w = int(seq_lens_cpu[i]) + draft_token_num
         if w > max_width:
             max_width = w
         offsets.append(offsets[-1] + w * draft_token_num)
     total_elems = offsets[-1]
 
-    seq_lens_t = torch.tensor(seq_lens_list, dtype=torch.int64, device=device)
-    offsets_t = torch.tensor(offsets[:-1], dtype=torch.int64, device=device)
+    offsets_host = torch.tensor(offsets[:-1], dtype=torch.int64, pin_memory=True)
+    offsets_t = offsets_host.to(device=device, non_blocking=True)
     out = torch.empty((total_elems,), dtype=torch.bool, device=device)
 
     block_cols = 512 if max_width >= 512 else triton.next_power_of_2(max_width)
@@ -83,7 +81,7 @@ def concat_varlen_prefix_tree_mask(
     grid = (bs, draft_token_num, triton.cdiv(max_width, block_cols))
     _concat_varlen_prefix_tree_mask_kernel[grid](
         tree_mask,
-        seq_lens_t,
+        seq_lens,
         offsets_t,
         out,
         draft_token_num,
