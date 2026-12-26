@@ -28,30 +28,46 @@ class TestCudaGraphDedup(CustomTestCase):
     def test_grid_sizes_share_one_executable(self):
         registry = dedup.DedupedCudaGraphRegistry()
         self.addCleanup(registry.close)
-        captures = [self.capture(size) for size in (4096, 8192)]
-        self.assertEqual(
-            dedup.graph_signature(captures[0][0].raw_cuda_graph()),
-            dedup.graph_signature(captures[1][0].raw_cuda_graph()),
-        )
+        captures = [self.capture(size) for size in (4096, 8192, 16384)]
+        sig = dedup.graph_signature(captures[0][0].raw_cuda_graph())
+        for capture in captures[1:]:
+            self.assertEqual(dedup.graph_signature(capture[0].raw_cuda_graph()), sig)
         with patch.object(
             registry, "instantiate", wraps=registry.instantiate
         ) as instantiate:
             graphs = [registry.register(capture[0]) for capture in captures]
         self.assertEqual(instantiate.call_count, 1)
-        self.assertEqual(registry.stats(), (2, 1))
-        self.assertEqual(graphs[0].group.current_raw_graph, graphs[1].raw_graph)
+        self.assertEqual(registry.stats(), (3, 1))
+        self.assertEqual(graphs[0].group.current_raw_graph, graphs[2].raw_graph)
         registry.seal()
         registry.seal()
-        with patch.object(registry, "upload", wraps=registry.upload) as upload:
+        with (
+            patch.object(
+                registry, "instantiate", wraps=registry.instantiate
+            ) as replay_instantiate,
+            patch.object(
+                registry, "_upload_exec", wraps=registry._upload_exec
+            ) as upload_exec,
+        ):
+            # Cold replay of graphs[0] reuses the unlaunched primary executable.
             for value in (3, 7):
-                for graph, (_, inputs, outputs) in zip(graphs, captures):
+                for graph, (_, inputs, outputs) in zip(graphs[:2], captures[:2]):
                     inputs.fill_(value)
                     graph.replay()
                     torch.cuda.synchronize()
                     self.assertTrue(
                         torch.equal(outputs, torch.full_like(outputs, value + 1))
                     )
-        self.assertEqual(upload.call_count, 1)
+            self.assertEqual(replay_instantiate.call_count, 1)
+            self.assertEqual(upload_exec.call_count, 2)
+            # Replaying a 3rd compatible capture evicts the LRU slot (no 3rd exec).
+            inputs3, outputs3 = captures[2][1], captures[2][2]
+            inputs3.fill_(13)
+            graphs[2].replay()
+            torch.cuda.synchronize()
+            self.assertTrue(torch.equal(outputs3, torch.full_like(outputs3, 14)))
+            self.assertEqual(replay_instantiate.call_count, 1)
+            self.assertEqual(upload_exec.call_count, 2)
 
     def test_rejected_registration_preserves_live_executable(self):
         registry = dedup.DedupedCudaGraphRegistry()
