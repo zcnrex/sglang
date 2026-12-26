@@ -424,12 +424,46 @@ class TargetHiddenKvInjector:
             )
         ring = pool.swa_req_ring_size
         win = pool.sliding_window
+        has_commit = commit_lens is not None and cache_loc_2d is not None
+        if (
+            positions.is_cuda
+            and state_slot.is_contiguous()
+            and state_slot.numel() == positions.numel()
+            and positions.is_contiguous()
+            and (
+                final_pos is None
+                or (
+                    final_pos.is_contiguous() and final_pos.numel() == positions.numel()
+                )
+            )
+            and (
+                not has_commit
+                or (
+                    commit_lens.is_contiguous()
+                    and cache_loc_2d.shape[1] > 0
+                    and commit_lens.numel() * cache_loc_2d.shape[1] == positions.numel()
+                )
+            )
+        ):
+            from sglang.kernels.ops.speculative.dspark.commit_swa import (
+                committed_swa_ring_locations,
+            )
+
+            return committed_swa_ring_locations(
+                state_slot=state_slot,
+                positions=positions,
+                ring_size=ring,
+                sliding_window=win,
+                final_pos=final_pos,
+                commit_lens=commit_lens if has_commit else None,
+                width=cache_loc_2d.shape[1] if has_commit else 1,
+            )
         pos = positions.to(torch.int64)
         loc = swa_ring_rows(state_slot, pos, ring)
         if final_pos is not None:
             keep = pos > (final_pos.to(torch.int64) - win)
             loc = torch.where(keep, loc, torch.full_like(loc, -1))
-        if commit_lens is not None and cache_loc_2d is not None:
+        if has_commit:
             bs, verify_len = cache_loc_2d.shape
             col = torch.arange(verify_len, device=positions.device).view(1, -1)
             committed = (col < commit_lens.to(torch.long).view(-1, 1)).reshape(-1)
