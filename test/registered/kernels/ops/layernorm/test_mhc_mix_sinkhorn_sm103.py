@@ -260,6 +260,48 @@ def test_hc_mix_sinkhorn_sm103_unaligned_weight_and_model_dispatch():
     torch.testing.assert_close(post_u, post_ref, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(comb_u, comb_ref, rtol=1e-4, atol=1e-4)
 
+    # For M >= 257, unaligned weight_parts must route to the 3-part Triton fallback
+    # (not the 2-part packed TMA kernel) so weight_parts[2] precision is preserved.
+    a = 0.25 + 2.0**-11
+    w_alt = torch.empty((24, 20480), dtype=torch.float32, device="cuda")
+    w_alt[:, 0::2] = a + 2.0**-21
+    w_alt[:, 1::2] = -a
+    alt_parts = split_bf16_hc_weight(w_alt)
+    alt_packed = sm103.pack_hc_weight_sm103(alt_parts[0], alt_parts[1])
+    raw_alt = torch.empty(alt_parts[0].numel() + 1, dtype=torch.bfloat16, device="cuda")
+    alt0_unaligned = raw_alt[1:].view_as(alt_parts[0]).copy_(alt_parts[0])
+    assert alt0_unaligned.is_contiguous() and alt0_unaligned.data_ptr() % 16 != 0
+    x_alt = torch.ones((257, 20480), dtype=torch.bfloat16, device="cuda")
+    scale_one = torch.ones((3,), dtype=torch.float32, device="cuda")
+    base_zero = torch.zeros((24,), dtype=torch.float32, device="cuda")
+    with (
+        patch.object(
+            sm103,
+            "_hc_mix_stats_sinkhorn_sm103_umma",
+            side_effect=AssertionError("umma"),
+        ),
+        patch.object(
+            sm103,
+            "_hc_mix_stats_sinkhorn_sm103",
+            side_effect=AssertionError("packed"),
+        ),
+    ):
+        pre_alt, post_alt, comb_alt = sm103.hc_mix_stats_sinkhorn_sm103(
+            x_alt,
+            alt_packed,
+            scale_one,
+            base_zero,
+            EPS,
+            EPS,
+            weight_parts=(alt0_unaligned, alt_parts[1], alt_parts[2]),
+        )
+    pre_alt_ref, post_alt_ref, comb_alt_ref = _hc_mix_fp32_ref(
+        x_alt, w_alt, scale_one, base_zero
+    )
+    torch.testing.assert_close(pre_alt, pre_alt_ref, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(post_alt, post_alt_ref, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(comb_alt, comb_alt_ref, rtol=1e-4, atol=1e-4)
+
     # Model-level dispatch hits UMMA at M=2048 and exits SM103 fast path at M=2049.
     cfg = model_mhc.HcConfig(
         mult=4,

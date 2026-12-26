@@ -145,29 +145,43 @@ def hc_mix_stats_sinkhorn_sm103(
     if m == 0:
         return pre, post, comb
 
-    if (
-        m >= _UMMA_MIN_ROWS
-        and weight_parts is not None
-        and all(w.data_ptr() % 16 == 0 for w in weight_parts)
-    ):
-        k_splits = _num_umma_splits_for_m(m)
-        part_buf = torch.empty((m, k_splits, 32), device=x.device, dtype=torch.float32)
-        _hc_mix_stats_sinkhorn_sm103_umma(
+    if m >= _UMMA_MIN_ROWS and weight_parts is not None:
+        if all(w.data_ptr() % 16 == 0 for w in weight_parts):
+            k_splits = _num_umma_splits_for_m(m)
+            part_buf = torch.empty(
+                (m, k_splits, 32), device=x.device, dtype=torch.float32
+            )
+            _hc_mix_stats_sinkhorn_sm103_umma(
+                x,
+                weight_parts[0],
+                weight_parts[1],
+                weight_parts[2],
+                part_buf,
+                scale,
+                base,
+                pre,
+                post,
+                comb,
+                1.0 / k,
+                rms_eps,
+                hc_eps,
+            )
+            return pre, post, comb
+        # Preserve all three bf16x3 weight parts for unaligned views rather than
+        # falling through to the two-part packed TMA kernel.
+        from sglang.kernels.ops.layernorm.mhc import hc_mix_stats_sinkhorn_bf16x3
+
+        return hc_mix_stats_sinkhorn_bf16x3(
             x,
-            weight_parts[0],
-            weight_parts[1],
-            weight_parts[2],
-            part_buf,
+            weight_parts,
             scale,
             base,
-            pre,
-            post,
-            comb,
-            1.0 / k,
+            20,
             rms_eps,
             hc_eps,
+            decode_grid=True,
+            sm103_packed=None,
         )
-        return pre, post, comb
 
     k_splits = _num_tiled_splits_for_m(m)
     part_buf = torch.empty((m, k_splits, 32), device=x.device, dtype=torch.float32)
