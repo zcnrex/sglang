@@ -8,6 +8,7 @@ import torch
 from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
     supports_early_pdl_mhc_post,
 )
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=20, stage="base-c", runner_config="2-gpu-gb300")
@@ -41,11 +42,11 @@ def _post_inputs(m: int, seed: int = 0):
     return x, residual, post, comb, pre, weight
 
 
-@pytest.mark.parametrize("m", [0, 16, 32, 33, 128, 129, 152, 153, 256, 640, 641])
+@pytest.mark.parametrize(
+    "m", [0, 16, 32, 33, 128, 129, 152, 153, 256, 304, 305, 640, 645, 800, 1024, 2048]
+)
 @pytest.mark.parametrize("quant", [False, True])
-def test_post_combine_sm103_matches_fallback_across_boundaries(
-    m: int, quant: bool, monkeypatch: pytest.MonkeyPatch
-):
+def test_post_combine_sm103_matches_fallback_across_boundaries(m: int, quant: bool):
     from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
         mhc_post_combine_norm_decode,
     )
@@ -56,10 +57,10 @@ def test_post_combine_sm103_matches_fallback_across_boundaries(
 
     x, residual, post, comb, pre, weight = _post_inputs(m)
 
-    monkeypatch.setenv("SGLANG_OPT_USE_EARLY_PDL_MHC_POST", "0")
-    ref_upd, ref_y, ref_q, ref_sf = mhc_post_combine_norm_decode(
-        x, residual, post, comb, pre, weight, EPS, quant=quant
-    )
+    with envs.SGLANG_OPT_USE_EARLY_PDL_MHC_POST.override(False):
+        ref_upd, ref_y, ref_q, ref_sf = mhc_post_combine_norm_decode(
+            x, residual, post, comb, pre, weight, EPS, quant=quant
+        )
 
     for prefetch_residual in (False, True):
         upd, y, q, sf = mhc_post_combine_norm_decode_sm103(
@@ -89,7 +90,38 @@ def test_post_combine_sm103_matches_fallback_across_boundaries(
                 assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
 
 
-@pytest.mark.parametrize("m", [16, 48, 256, 641])
+@pytest.mark.parametrize("m", [640, 800, 1024, 2048, 2049])
+def test_post_combine_sm103_dispatch_matches_fallback(m, monkeypatch):
+    from sglang.kernels.ops.layernorm import mhc_post_combine_norm_sm103 as sm103_mod
+    from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
+        MAX_ROWS,
+        mhc_post_combine_norm_decode,
+    )
+
+    real_sm103 = sm103_mod.mhc_post_combine_norm_decode_sm103
+    sm103_calls = 0
+
+    def _spy(*args, **kwargs):
+        nonlocal sm103_calls
+        sm103_calls += 1
+        return real_sm103(*args, **kwargs)
+
+    monkeypatch.setattr(sm103_mod, "mhc_post_combine_norm_decode_sm103", _spy)
+
+    inputs = _post_inputs(m)
+    with envs.SGLANG_OPT_USE_EARLY_PDL_MHC_POST.override(False):
+        ref_upd, ref_y, _, _ = mhc_post_combine_norm_decode(*inputs, EPS)
+    assert sm103_calls == 0
+
+    with envs.SGLANG_OPT_USE_EARLY_PDL_MHC_POST.override(True):
+        upd, y, _, _ = mhc_post_combine_norm_decode(*inputs, EPS)
+    expected_calls = 1 if m <= MAX_ROWS else 0
+    assert sm103_calls == expected_calls
+    assert torch.equal(upd, ref_upd)
+    torch.testing.assert_close(y.float(), ref_y.float(), rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("m", [16, 48, 256, 641, 645, 800, 1024])
 @pytest.mark.parametrize("block_m", [64, 128])
 def test_post_combine_sm103_moe_input_matches_mega_moe_pre_dispatch(
     m: int, block_m: int
@@ -173,7 +205,7 @@ def test_post_combine_sm103_back_to_back_pdl_no_race():
         assert torch.equal(y2, y2_ref)
 
 
-def test_post_combine_sm103_unaligned_and_cuda_graph(monkeypatch: pytest.MonkeyPatch):
+def test_post_combine_sm103_unaligned_and_cuda_graph():
     from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
         mhc_post_combine_norm_decode,
     )
@@ -186,17 +218,17 @@ def test_post_combine_sm103_unaligned_and_cuda_graph(monkeypatch: pytest.MonkeyP
 
     # 4-byte-aligned contiguous post falls back to the generic scalar-ldg kernel,
     # while SM103 itself requires 16-byte alignment on post/comb/pre.
-    monkeypatch.setenv("SGLANG_OPT_USE_EARLY_PDL_MHC_POST", "0")
-    ref_fb_upd, ref_fb_y, _, _ = mhc_post_combine_norm_decode(
-        x, residual, post, comb, pre, weight, EPS
-    )
-    monkeypatch.setenv("SGLANG_OPT_USE_EARLY_PDL_MHC_POST", "1")
+    with envs.SGLANG_OPT_USE_EARLY_PDL_MHC_POST.override(False):
+        ref_fb_upd, ref_fb_y, _, _ = mhc_post_combine_norm_decode(
+            x, residual, post, comb, pre, weight, EPS
+        )
     post_buf = torch.empty(m * 4 + 1, device="cuda", dtype=torch.float32)
     post_unaligned = post_buf[1:].view(m, 4).copy_(post)
     assert post_unaligned.is_contiguous() and (post_unaligned.data_ptr() & 15) == 4
-    fb_upd, fb_y, _, _ = mhc_post_combine_norm_decode(
-        x, residual, post_unaligned, comb, pre, weight, EPS
-    )
+    with envs.SGLANG_OPT_USE_EARLY_PDL_MHC_POST.override(True):
+        fb_upd, fb_y, _, _ = mhc_post_combine_norm_decode(
+            x, residual, post_unaligned, comb, pre, weight, EPS
+        )
     assert torch.equal(fb_upd, ref_fb_upd)
     assert torch.equal(fb_y, ref_fb_y)
 
@@ -230,6 +262,43 @@ def test_post_combine_sm103_unaligned_and_cuda_graph(monkeypatch: pytest.MonkeyP
     assert torch.equal(g_y, ref_y)
     assert torch.equal(g_q.view(torch.uint8), ref_q.view(torch.uint8))
     assert torch.equal(g_sf, ref_sf)
+
+
+@pytest.mark.parametrize("m", [0, 16, 48, 128, 304, 768, 960, 1344])
+def test_post_combine_sm103_skip_output_matches_full_quant(m: int):
+    from sglang.kernels.ops.layernorm.mhc_post_combine_norm_sm103 import (
+        mhc_post_combine_norm_decode_sm103,
+    )
+
+    x, residual, post, comb, pre, weight = _post_inputs(m, seed=41)
+    ref_upd, _, ref_q, ref_sf = mhc_post_combine_norm_decode_sm103(
+        x,
+        residual,
+        post,
+        comb,
+        pre,
+        weight,
+        EPS,
+        quant=True,
+        residual_ready_before_pdl=True,
+        skip_output=False,
+    )
+    skip_upd, skip_y, skip_q, skip_sf = mhc_post_combine_norm_decode_sm103(
+        x,
+        residual,
+        post,
+        comb,
+        pre,
+        weight,
+        EPS,
+        quant=True,
+        residual_ready_before_pdl=True,
+        skip_output=True,
+    )
+    assert skip_y.shape == (m, HIDDEN) and skip_y.dtype == torch.bfloat16
+    assert torch.equal(skip_upd, ref_upd)
+    assert torch.equal(skip_q.view(torch.uint8), ref_q.view(torch.uint8))
+    assert torch.equal(skip_sf, ref_sf)
 
 
 if __name__ == "__main__":

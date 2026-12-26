@@ -275,6 +275,7 @@ class HcNextBoundary(NamedTuple):
     accepts_mxfp8_deepgemm: bool = False
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None
     extend: bool = False
+    skip_bf16_output: bool = False
 
 
 def is_local_extend(forward_batch: Optional[ForwardBatch]) -> bool:
@@ -314,6 +315,7 @@ def make_boundary(
     accepts_mxfp8_deepgemm: bool = False,
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None,
     extend: bool = False,
+    skip_bf16_output: bool = False,
 ) -> HcNextBoundary:
     """Can this hyper-connection's norm fold into the previous post, and does its
     sublayer take a pre-quantized input."""
@@ -332,6 +334,7 @@ def make_boundary(
         accepts_mxfp8_deepgemm=accepts_mxfp8_deepgemm,
         mega_moe_input=mega_moe_input,
         extend=extend,
+        skip_bf16_output=skip_bf16_output,
     )
 
 
@@ -935,6 +938,13 @@ def _post_fusion(
             quant=quant,
             moe_input=None if moe_input is None else moe_input.views(),
             residual_ready_before_pdl=True,
+            skip_output=(
+                quant
+                and next.skip_bf16_output
+                and not next.extend
+                and not is_in_prefill_graph_scope()
+                and envs.SGLANG_OPT_MHC_POST_SKIP_DEAD_BF16.get()
+            ),
         )
         if quant:
             return HcState(
