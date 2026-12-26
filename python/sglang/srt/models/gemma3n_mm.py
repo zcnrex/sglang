@@ -410,16 +410,28 @@ class Gemma3nForConditionalGeneration(PreTrainedModel):
 
         for name, loaded_weight in weights:
             name = re.sub(r"^model\.", "", name)
+            # Shared-KV layers expose a Q-only ColumnParallelLinear (q_proj) and
+            # drop K/V projections and norms.
+            if ".q_proj." in name and name in params_dict:
+                param = params_dict[name]
+                weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                weight_loader(param, loaded_weight)
+                loaded_params.add(name)
+                continue
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
                     continue
-                name = name.replace(weight_name, param_name)
-                # Skip loading extra bias for GPTQ models
-                if name.endswith(".bias") and name not in params_dict:
-                    continue
+                mapped_name = name.replace(weight_name, param_name)
+                if mapped_name.endswith(".bias") and mapped_name not in params_dict:
+                    break
+                if mapped_name not in params_dict:
+                    # Skip K/V weights on shared-KV layers and other absent params.
+                    break
+                name = mapped_name
                 param = params_dict[name]
                 weight_loader = param.weight_loader
                 weight_loader(param, loaded_weight, shard_id)
+                loaded_params.add(name)
                 break
             else:
                 if "vision_model" in name:
@@ -430,12 +442,12 @@ class Gemma3nForConditionalGeneration(PreTrainedModel):
                     continue
                 # Remapping the name of FP8 kv-scale
                 name = maybe_remap_kv_scale_name(name, params_dict)
-                if name is None:
+                if name is None or name not in params_dict:
                     continue
                 param = params_dict[name]
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
-            loaded_params.add(name)
+                loaded_params.add(name)
         return loaded_params
 
     lora_pattern = re.compile(
