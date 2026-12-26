@@ -185,7 +185,7 @@ class ModernBertSelfAttention(nn.Module):
         q = q.view(-1, self.num_heads, self.head_dim)
         k = k.view(-1, self.num_kv_heads, self.head_dim)
         v = v.view(-1, self.num_kv_heads, self.head_dim)
-        output = torch.empty_like(q)
+        total_tokens = q.shape[0]
 
         if forward_batch.extend_seq_lens_cpu is not None:
             seq_lens = forward_batch.extend_seq_lens_cpu
@@ -196,24 +196,106 @@ class ModernBertSelfAttention(nn.Module):
         else:
             seq_lens = forward_batch.seq_lens.tolist()
 
+        cu_list = [0]
+        max_seqlen = 0
         start = 0
-        for seq_len in seq_lens:
-            seq_len = int(seq_len)
+        for raw_len in seq_lens:
+            seq_len = int(raw_len)
             if seq_len <= 0:
                 continue
-            end = min(start + seq_len, q.shape[0])
+            end = min(start + seq_len, total_tokens)
             if start >= end:
                 break
-
             cur_len = end - start
+            cu_list.append(end)
+            if cur_len > max_seqlen:
+                max_seqlen = cur_len
+            start = end
+
+        use_varlen_fa = (
+            q.is_cuda
+            and max_seqlen > 0
+            and q.dtype in (torch.float16, torch.bfloat16)
+            and self.head_dim <= 256
+        )
+        if use_varlen_fa:
+            major = torch.cuda.get_device_capability(q.device)[0]
+            if major in (9, 10, 11, 12):
+                window = (self.local_attention_window, self.local_attention_window)
+                cu_seqlens = torch.tensor(cu_list, dtype=torch.int32, device=q.device)
+                q_pack = q[:start]
+                k_pack = k[:start]
+                v_pack = v[:start]
+                if major == 9:
+                    from sglang.kernels.ops.attention.flash_attention import (
+                        flash_attn_varlen_func,
+                    )
+
+                    result = flash_attn_varlen_func(
+                        q_pack,
+                        k_pack,
+                        v_pack,
+                        cu_seqlens_q=cu_seqlens,
+                        cu_seqlens_k=cu_seqlens,
+                        max_seqlen_q=max_seqlen,
+                        max_seqlen_k=max_seqlen,
+                        softmax_scale=self.scaling,
+                        causal=False,
+                        window_size=window,
+                        ver=3,
+                    )
+                else:
+                    from sglang.kernels.ops.attention.flash_attention_v4 import (
+                        interface_flash_attn_varlen_func,
+                    )
+
+                    fa4_varlen = interface_flash_attn_varlen_func(q.device)
+                    result = fa4_varlen(
+                        q_pack,
+                        k_pack,
+                        v_pack,
+                        cu_seqlens_q=cu_seqlens,
+                        cu_seqlens_k=cu_seqlens,
+                        max_seqlen_q=max_seqlen,
+                        max_seqlen_k=max_seqlen,
+                        softmax_scale=self.scaling,
+                        causal=False,
+                        window_size=window,
+                    )
+                pack_out = result[0] if isinstance(result, tuple) else result
+                if start == total_tokens:
+                    return pack_out.reshape(-1, self.num_heads * self.head_dim)
+                output = torch.empty_like(q)
+                output[:start] = pack_out
+                q_seq = q[start:].transpose(0, 1).unsqueeze(0)
+                k_seq = k[start:].transpose(0, 1).unsqueeze(0)
+                v_seq = v[start:].transpose(0, 1).unsqueeze(0)
+                output[start:] = (
+                    F.scaled_dot_product_attention(
+                        q_seq,
+                        k_seq,
+                        v_seq,
+                        dropout_p=0.0,
+                        scale=self.scaling,
+                    )
+                    .squeeze(0)
+                    .transpose(0, 1)
+                )
+                return output.reshape(-1, self.num_heads * self.head_dim)
+
+        output = torch.empty_like(q)
+        for idx in range(len(cu_list) - 1):
+            seg_start = cu_list[idx]
+            seg_end = cu_list[idx + 1]
+            cur_len = seg_end - seg_start
             token_positions = torch.arange(cur_len, device=q.device)
             local_mask = (
                 token_positions[:, None] - token_positions[None, :]
             ).abs() <= self.local_attention_window
 
-            q_seq = q[start:end].transpose(0, 1).unsqueeze(0)
-            k_seq = k[start:end].transpose(0, 1).unsqueeze(0)
-            v_seq = v[start:end].transpose(0, 1).unsqueeze(0)
+            q_seq = q[seg_start:seg_end].transpose(0, 1).unsqueeze(0)
+            k_seq = k[seg_start:seg_end].transpose(0, 1).unsqueeze(0)
+            v_seq = v[seg_start:seg_end].transpose(0, 1).unsqueeze(0)
             output_seq = F.scaled_dot_product_attention(
                 q_seq,
                 k_seq,
@@ -222,10 +304,9 @@ class ModernBertSelfAttention(nn.Module):
                 dropout_p=0.0,
                 scale=self.scaling,
             )
-            output[start:end] = output_seq.squeeze(0).transpose(0, 1)
-            start = end
+            output[seg_start:seg_end] = output_seq.squeeze(0).transpose(0, 1)
 
-        if start < q.shape[0]:
+        if start < total_tokens:
             q_seq = q[start:].transpose(0, 1).unsqueeze(0)
             k_seq = k[start:].transpose(0, 1).unsqueeze(0)
             v_seq = v[start:].transpose(0, 1).unsqueeze(0)
