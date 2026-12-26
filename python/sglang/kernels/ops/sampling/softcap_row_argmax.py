@@ -5,8 +5,6 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from sglang.srt.utils.device import is_hip
-
 
 @triton.jit
 def _softcap_row_argmax_kernel(
@@ -50,6 +48,7 @@ def _softcap_row_argmax_partial_kernel(
     row_stride,
     valid_width,
     softcapping_value,
+    HAS_SOFTCAP: tl.constexpr,
     NSPLIT: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -58,11 +57,15 @@ def _softcap_row_argmax_partial_kernel(
     split = tl.program_id(1)
     cols = split * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = cols < valid_width
-    x = tl.load(logits_ptr + row * row_stride + cols, mask=mask, other=0.0)
-    x = x / softcapping_value
-    x = libdevice.tanh(x)
-    x = x * softcapping_value
-    x = tl.where(mask, x, -float("inf"))
+    x = tl.load(logits_ptr + row * row_stride + cols, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    if HAS_SOFTCAP:
+        x = x / softcapping_value
+        x = libdevice.tanh(x)
+        x = x * softcapping_value
+    # Map NaN to -inf so all-NaN chunks stay in-bounds and match the single-pass (-inf, col_offset) fallback.
+    x = tl.where(mask & (x == x), x, -float("inf"))
     top = tl.max(x, axis=0)
     idx = tl.min(tl.where(x == top, cols, 0x7FFFFFFF), axis=0)
     tl.store(part_val_ptr + row * NSPLIT + split, top)
@@ -75,12 +78,14 @@ def _softcap_row_argmax_final_kernel(
     part_idx_ptr,
     out_ptr,
     col_offset,
+    num_chunks,
     NSPLIT: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     s = tl.arange(0, NSPLIT)
-    val = tl.load(part_val_ptr + row * NSPLIT + s)
-    idx = tl.load(part_idx_ptr + row * NSPLIT + s)
+    mask = s < num_chunks
+    val = tl.load(part_val_ptr + row * NSPLIT + s, mask=mask, other=-float("inf"))
+    idx = tl.load(part_idx_ptr + row * NSPLIT + s, mask=mask, other=0x7FFFFFFF)
     top = tl.max(val, axis=0)
     best = tl.min(tl.where(val == top, idx, 0x7FFFFFFF), axis=0)
     tl.store(out_ptr + row * 2, top)
@@ -136,7 +141,8 @@ def softcap_row_argmax(logits, final_logit_softcapping, valid_width, col_offset)
     assert logits.stride(1) == 1
     assert col_offset + logits.shape[1] < 2**24
     num_rows = logits.shape[0]
-    if not (is_hip() and final_logit_softcapping and logits.dtype == torch.float32):
+    block = 4096
+    if valid_width <= block:
         out = torch.empty(num_rows, 2, dtype=torch.float32, device=logits.device)
         _softcap_row_argmax_kernel[(num_rows,)](
             logits,
@@ -146,29 +152,29 @@ def softcap_row_argmax(logits, final_logit_softcapping, valid_width, col_offset)
             col_offset,
             final_logit_softcapping or 1.0,
             HAS_SOFTCAP=bool(final_logit_softcapping),
-            BLOCK_SIZE=4096,
+            BLOCK_SIZE=block,
             num_warps=8,
         )
         return out
-    # ROCm, softcapped fp32 logits: a verify has only bs x block rows; spreading each over
-    # chunks fills the GPU.
-    block = 4096
-    nsplit = triton.next_power_of_2(max(1, triton.cdiv(valid_width, block)))
+    # Split across vocab chunks so small-batch verify rows fill the GPU.
+    num_chunks = triton.cdiv(valid_width, block)
+    nsplit = triton.next_power_of_2(num_chunks)
     part_val = torch.empty(num_rows, nsplit, dtype=torch.float32, device=logits.device)
     part_idx = torch.empty(num_rows, nsplit, dtype=torch.int32, device=logits.device)
-    _softcap_row_argmax_partial_kernel[(num_rows, nsplit)](
+    _softcap_row_argmax_partial_kernel[(num_rows, num_chunks)](
         logits,
         part_val,
         part_idx,
         logits.stride(0),
         valid_width,
-        final_logit_softcapping,
+        final_logit_softcapping or 1.0,
+        HAS_SOFTCAP=bool(final_logit_softcapping),
         NSPLIT=nsplit,
         BLOCK_SIZE=block,
         num_warps=8,
     )
     out = torch.empty(num_rows, 2, dtype=torch.float32, device=logits.device)
     _softcap_row_argmax_final_kernel[(num_rows,)](
-        part_val, part_idx, out, col_offset, NSPLIT=nsplit, num_warps=1
+        part_val, part_idx, out, col_offset, num_chunks, NSPLIT=nsplit, num_warps=1
     )
     return out
