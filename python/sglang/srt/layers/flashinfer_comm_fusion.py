@@ -1352,13 +1352,22 @@ def ensure_workspace_initialized(
     group_registry = buffers.setdefault(_GROUP_WORKSPACES_BUFFER_KEY, {})
     reg_key = _group_registry_key(group_key)
     role_key = _workspace_buffer_key(use_attn_tp_group)
+    role_mgr = buffers.get(role_key)
+    if (
+        not allow_resize
+        and role_mgr is not None
+        and role_mgr.initialized
+        and role_mgr.group != group_key
+    ):
+        # Never rebind a live role slot to another group's registered workspace
+        # from a runtime fused op (e.g. a scoped topology override).
+        return False
 
     owner = group_registry.get(reg_key)
     if owner is not None and owner.group != group_key:
         owner = None
 
     if owner is None:
-        role_mgr = buffers.get(role_key)
         other_mgr = buffers.get(_workspace_buffer_key(not use_attn_tp_group))
         if (
             isinstance(role_mgr, FlashInferWorkspaceManager)
@@ -1368,16 +1377,6 @@ def ensure_workspace_initialized(
         ):
             owner = role_mgr
         else:
-            if (
-                not allow_resize
-                and role_mgr is not None
-                and role_mgr.initialized
-                and role_mgr.group != group_key
-            ):
-                # Do not allocate a new workspace or rebind the role slot from
-                # a runtime fused op when another group's workspace is already
-                # live (e.g. a draft worker under a narrowed draft_tp_context).
-                return False
             # Create a fresh owner for this group so an already-initialized
             # manager belonging to another group or shared with the other role
             # is never mutated or destroyed (protecting captured CUDA graphs).
@@ -1816,10 +1815,23 @@ def pre_initialize_workspaces(
         )
         return
 
+    from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+
+    moe_hint_reachable = (
+        getattr(moe_coord, "_fi_workspace_hint", None) == "moe"
+        if moe_coord is not None
+        else False
+    )
+    # Residual AR fusion is disabled under DP attention, so only enlarge the
+    # MoE workspace when it is tagged for allreduce-only or fusion can reach it.
     effective_moe_budget = (
-        moe_prefill_token_budget
-        if moe_prefill_token_budget is not None
-        else prefill_token_budget
+        (
+            moe_prefill_token_budget
+            if moe_prefill_token_budget is not None
+            else prefill_token_budget
+        )
+        if (moe_hint_reachable or not is_dp_attention_enabled())
+        else max_token_num
     )
     moe_target, moe_backend = (
         _plan_group(moe_ws, moe_coord, effective_moe_budget)
