@@ -6021,6 +6021,7 @@ class DeepseekSparseAttnBackend(
         cos_sin_cache: torch.Tensor,
         is_neox: bool,
         out: torch.Tensor,
+        save_kv_cache: bool = True,
     ) -> None:
         """The FP8 fused-top-k TRT-LLM sparse MLA prefill over every bucket row,
         with per-row lengths from ``_prefill_graph_seq_lens``."""
@@ -6038,9 +6039,10 @@ class DeepseekSparseAttnBackend(
             self.kv_lora_rank,
             self.qk_rope_head_dim,
         )
-        self.kv_layers.layer(layer.layer_id).store_mla(
-            layer, out_cache_loc, k, k_rope_fp8
-        )
+        if save_kv_cache:
+            self.kv_layers.layer(layer.layer_id).store_mla(
+                layer, out_cache_loc, k, k_rope_fp8
+            )
 
         # Padded rows store their KV to the dummy slot 0 (out_cache_loc is
         # zero-padded) and the indexer fills their top-k with -1; give them that

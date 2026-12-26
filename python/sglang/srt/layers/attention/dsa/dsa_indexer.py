@@ -3372,6 +3372,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             if (
                 return_indices
                 and not isinstance(x, tuple)
+                and positions.ndim == 1
                 and self._prefill_prep_in_graph(forward_batch, num_rows=x.shape[0])
             ):
                 # Row-wise Q/K prep and index-K store over every bucket row

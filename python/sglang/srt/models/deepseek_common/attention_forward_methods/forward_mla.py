@@ -1183,6 +1183,7 @@ class DeepseekMLAForwardMixin:
                     cos_sin_cache=extra_args["cos_sin_cache"],
                     is_neox=extra_args["is_neox"],
                     out=fusion_plan.attn_output_buf,
+                    save_kv_cache=save_kv_cache,
                 )
                 attn_output = fusion_plan.attn_output_buf
             elif fusion_plan is not None:
