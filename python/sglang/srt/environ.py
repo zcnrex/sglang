@@ -716,6 +716,11 @@ class Envs:
     # Sampled DSpark verify accepts draw with block-wise rejection (blockwise_rejection.py:
     # exact in law, counter-based draws agree across TP ranks) instead of the classic kernel.
     SGLANG_OPT_DSV41_BLOCKWISE_REJECTION = EnvBool(_nv_mega_default)
+    # Skip dead BF16 normalized output write in mhc_post_combine_norm_sm103 when quant=True
+    # and the downstream attention layer consumes only the MXFP8 swizzled pair.
+    SGLANG_OPT_MHC_POST_SKIP_DEAD_BF16 = EnvBool(False)
+    # SM103a fused Engram gate + mHC combine + RMSNorm (+ MXFP8 quant) kernel.
+    SGLANG_OPT_SM103_ENGRAM_GATE_FUSED = EnvBool(False)
 
     # ===================================================================
     # Memory pools and KV-cache sizing
