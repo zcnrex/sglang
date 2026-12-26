@@ -118,6 +118,110 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 
 
+def _has_prefix_mlp_savings(
+    reqs: List[Any],
+    extend_seq_lens: List[int],
+    extend_prefix_lens: List[int],
+) -> bool:
+    """Host-side exact check for shared causal-prefix MLP deduplication.
+
+    Matches the thresholds in
+    ``sglang.kernels.ops.attention.prefix_mlp_plan.build_prefix_mlp_plan``
+    without touching the GPU or mutating request/batch objects.
+    """
+    bs = len(reqs)
+    if (
+        bs < 2
+        or bs > 128
+        or bs != len(extend_seq_lens)
+        or bs != len(extend_prefix_lens)
+    ):
+        return False
+    num_tokens = 0
+    for seq_len, prefix_len in zip(extend_seq_lens, extend_prefix_lens):
+        if seq_len <= 0 or prefix_len != 0:
+            return False
+        num_tokens += seq_len
+    if num_tokens < 256:
+        return False
+    min_saved = num_tokens - int(0.85 * num_tokens) + 1
+    seqs: List[Tuple[Any, int]] = []
+    for req, seq_len in zip(reqs, extend_seq_lens):
+        ids = req.full_untruncated_fill_ids
+        if len(ids) < seq_len:
+            return False
+        seqs.append((ids, seq_len))
+
+    groups: Dict[int, List[Tuple[Any, int]]] = {}
+    for item in seqs:
+        groups.setdefault(item[0][0], []).append(item)
+    active = [g for g in groups.values() if len(g) >= 2]
+    if not active:
+        return False
+
+    saved = sum(len(g) - 1 for g in active)
+    if saved >= min_saved:
+        return True
+
+    def _group_upper(g: List[Tuple[Any, int]], offset: int) -> int:
+        total = 0
+        max_rem = 0
+        for _, length in g:
+            rem = length - offset
+            if rem > 0:
+                total += rem
+                if rem > max_rem:
+                    max_rem = rem
+        return total - max_rem
+
+    stack: List[Tuple[List[Tuple[Any, int]], int, int]] = []
+    remaining_upper = 0
+    for g in active:
+        g_next = [item for item in g if item[1] > 1]
+        if len(g_next) >= 2:
+            ub = _group_upper(g_next, 1)
+            remaining_upper += ub
+            stack.append((g_next, 1, ub))
+
+    while stack:
+        if saved + remaining_upper < min_saved:
+            return False
+        g, offset, ub = stack.pop()
+        remaining_upper -= ub
+        min_rem = min(length - offset for _, length in g)
+        if min_rem >= 64:
+            ref_chunk = g[0][0][offset : offset + 64]
+            if all(ids[offset : offset + 64] == ref_chunk for ids, _ in g[1:]):
+                saved += (len(g) - 1) * 64
+                if saved >= min_saved:
+                    return True
+                next_offset = offset + 64
+                g_next = [item for item in g if item[1] > next_offset]
+                if len(g_next) >= 2:
+                    next_ub = _group_upper(g_next, next_offset)
+                    remaining_upper += next_ub
+                    stack.append((g_next, next_offset, next_ub))
+                continue
+
+        buckets: Dict[int, List[Tuple[Any, int]]] = {}
+        for item in g:
+            buckets.setdefault(item[0][offset], []).append(item)
+        next_offset = offset + 1
+        for b in buckets.values():
+            if len(b) < 2:
+                continue
+            saved += len(b) - 1
+            if saved >= min_saved:
+                return True
+            b_next = [item for item in b if item[1] > next_offset]
+            if len(b_next) >= 2:
+                next_ub = _group_upper(b_next, next_offset)
+                remaining_upper += next_ub
+                stack.append((b_next, next_offset, next_ub))
+
+    return saved >= min_saved
+
+
 def _build_forward_token_modalities(
     mm_inputs: Optional[List[MultimodalInputs]],
     extend_prefix_lens: Optional[List[int]],
@@ -674,6 +778,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # Per-request (state end, question end) token indices, (-1, -1) for causal;
     # the question block ends at the prompt, so re-prefilled outputs stay causal.
     bidir_blocks: Optional[List[Tuple[int, int]]] = None
+    # Host-side exact check for shared causal-prefix MLP deduplication;
+    # None when host prefix metadata is unavailable.
+    prefix_mlp_candidate: Optional[bool] = None
 
     # Model-owned decision layouts (one per request, None if absent)
     decision_layouts: Optional[List[Optional[List[int]]]] = None
@@ -1150,6 +1257,17 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     for req in batch.reqs
                 ]
 
+        prefix_mlp_candidate = None
+        if (
+            batch.forward_mode == ForwardMode.EXTEND
+            and bidir_blocks is None
+            and isinstance(extend_seq_lens, list)
+            and isinstance(extend_prefix_lens, list)
+        ):
+            prefix_mlp_candidate = _has_prefix_mlp_savings(
+                batch.reqs, extend_seq_lens, extend_prefix_lens
+            )
+
         ret = cls(
             # Required core inputs
             forward_mode=batch.forward_mode,
@@ -1228,6 +1346,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             lora_ids=[req.lora_id for req in batch.reqs],
             rids=[req.rid for req in batch.reqs],
             bidir_blocks=bidir_blocks,
+            prefix_mlp_candidate=prefix_mlp_candidate,
             attention_kv_len_lower_bound=(
                 batch.reqs[0].kv.kv_committed_len if len(batch.reqs) == 1 else None
             ),
