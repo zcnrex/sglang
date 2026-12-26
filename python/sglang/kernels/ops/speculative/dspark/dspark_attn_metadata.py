@@ -440,6 +440,73 @@ def swa_ring_rows(
     return slots.to(torch.int64) * ring_size + positions.to(torch.int64) % ring_size
 
 
+@triton.jit
+def _ring_prefill_swa_loc_kernel(
+    req_pool_indices_ptr,
+    prefix_lens_ptr,
+    extend_lens_ptr,
+    positions_ptr,
+    out_ptr,
+    num_reqs,
+    ring_size,
+    sliding_window,
+    BLOCK_SIZE: tl.constexpr,
+):
+    req = tl.program_id(0)
+    # Prefix sum of extend_lens[0..req) keeps the kernel free of extra H2D/cumsum launches.
+    start = tl.zeros((), dtype=tl.int64)
+    for base in range(0, req, BLOCK_SIZE):
+        offs = base + tl.arange(0, BLOCK_SIZE)
+        mask = offs < req
+        start += tl.sum(
+            tl.load(extend_lens_ptr + offs, mask=mask, other=0).to(tl.int64), axis=0
+        )
+    ext = tl.load(extend_lens_ptr + req).to(tl.int64)
+    if ext <= 0:
+        return
+    slot = tl.load(req_pool_indices_ptr + req).to(tl.int64)
+    prefix = tl.load(prefix_lens_ptr + req).to(tl.int64)
+    final_pos = prefix + ext - 1
+    cutoff = final_pos - sliding_window
+    slot_base = slot * ring_size
+    for off_base in range(0, ext, BLOCK_SIZE):
+        offs = off_base + tl.arange(0, BLOCK_SIZE)
+        mask = offs < ext
+        pos = tl.load(positions_ptr + start + offs, mask=mask, other=0).to(tl.int64)
+        loc = slot_base + pos % ring_size
+        out = tl.where(pos > cutoff, loc, -1).to(tl.int32)
+        tl.store(out_ptr + start + offs, out, mask=mask)
+
+
+def build_ring_prefill_swa_loc(
+    *,
+    req_pool_indices: torch.Tensor,
+    prefix_lens: torch.Tensor,
+    extend_lens: torch.Tensor,
+    positions: torch.Tensor,
+    num_tokens: int,
+    ring_size: int,
+    sliding_window: int,
+) -> torch.Tensor:
+    """Compute per-token SWA ring rows for prefill, skipping tokens outside the
+    trailing ``sliding_window`` (-1), without materializing repeated slot/final_pos."""
+    out = torch.empty(num_tokens, dtype=torch.int32, device=positions.device)
+    bs = extend_lens.shape[0]
+    if bs > 0 and num_tokens > 0:
+        _ring_prefill_swa_loc_kernel[(bs,)](
+            req_pool_indices,
+            prefix_lens,
+            extend_lens,
+            positions,
+            out,
+            bs,
+            ring_size,
+            sliding_window,
+            BLOCK_SIZE=256,
+        )
+    return out
+
+
 class BuildDsparkSwaRingIndices:
     """``BuildDsparkSwaPageIndices`` over a per-request SWA ring (`swa_ring_rows`),
     with each request's window starting no earlier than its ``valid_from``."""
