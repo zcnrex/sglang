@@ -401,10 +401,16 @@ def _fused_qk_rmsnorm_rope_gate_2d_kernel(
                         q_out_base + p2_offs[None, :], qxp2_out, mask=h_mask[:, None]
                     )
 
-            qxr1 = (qxr1 * q_inv_rms * wr1[None, :]).to(out_dtype).to(tl.float32)
-            qxr2 = (qxr2 * q_inv_rms * wr2[None, :]).to(out_dtype).to(tl.float32)
-            q_first = (qxr1 * q_cos[None, :] - qxr2 * q_sin[None, :]).to(out_dtype)
-            q_second = (qxr2 * q_cos[None, :] + qxr1 * q_sin[None, :]).to(out_dtype)
+            q_first, q_second = _norm_and_rotate_neox(
+                qxr1,
+                qxr2,
+                q_inv_rms,
+                wr1[None, :],
+                wr2[None, :],
+                q_cos[None, :],
+                q_sin[None, :],
+                out_dtype,
+            )
             if Q_DIVISIBLE and ROT_EXACT:
                 tl.store(q_out_base + rot_offs[None, :], q_first)
                 tl.store(q_out_base + HALF_ROTARY + rot_offs[None, :], q_second)
@@ -515,16 +521,20 @@ def _fused_qk_rmsnorm_rope_gate_2d_kernel(
                     k_out_base + p2_offs[None, :], kxp2_out, mask=row_mask[:, None]
                 )
 
-            kxr1 = (kxr1 * k_inv_rms * wr1[None, :]).to(out_dtype).to(tl.float32)
-            kxr2 = (kxr2 * k_inv_rms * wr2[None, :]).to(out_dtype).to(tl.float32)
-            tl.store(
-                k_out_base + rot_offs[None, :],
-                (kxr1 * k_cos - kxr2 * k_sin).to(out_dtype),
-                mask=k_rmask,
+            k_first, k_second = _norm_and_rotate_neox(
+                kxr1,
+                kxr2,
+                k_inv_rms,
+                wr1[None, :],
+                wr2[None, :],
+                k_cos,
+                k_sin,
+                out_dtype,
             )
+            tl.store(k_out_base + rot_offs[None, :], k_first, mask=k_rmask)
             tl.store(
                 k_out_base + HALF_ROTARY + rot_offs[None, :],
-                (kxr2 * k_cos + kxr1 * k_sin).to(out_dtype),
+                k_second,
                 mask=k_rmask,
             )
 
@@ -532,6 +542,22 @@ def _fused_qk_rmsnorm_rope_gate_2d_kernel(
     # Only available on NVIDIA Hopper+ (sm_90+); guarded for AMD/other backends.
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
+
+
+@triton.jit
+def _norm_and_rotate_neox(
+    xr1,
+    xr2,
+    inv_rms,
+    wr1,
+    wr2,
+    cos,
+    sin,
+    out_dtype: tl.constexpr,
+):
+    xr1 = (xr1 * inv_rms * wr1).to(out_dtype).to(tl.float32)
+    xr2 = (xr2 * inv_rms * wr2).to(out_dtype).to(tl.float32)
+    return xr1 * cos - xr2 * sin, xr2 * cos + xr1 * sin
 
 
 def fused_qk_gemma_rmsnorm_rope_gate(
