@@ -200,9 +200,9 @@ def _try_sm103_fast_mega_gate(
     m = hidden_states.shape[0]
     e = weight.shape[0]
     is_low_m = e == 384 and m <= _LOW_M_MAX_TOKENS
-    logits = _get_logits_workspace(dev, m, e, is_low_m)
-    score_barriers = None if is_low_m else _get_score_barriers(dev)
     with device_guard(hidden_states):
+        logits = _get_logits_workspace(dev, m, e, is_low_m)
+        score_barriers = None if is_low_m else _get_score_barriers(dev)
         return bool(
             _jit_sm103_fast_mega_gate().run(
                 hidden_states,

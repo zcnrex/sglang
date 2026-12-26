@@ -5,6 +5,7 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/activation.cuh>
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/warp.cuh>
@@ -89,12 +90,14 @@ SGL_DEVICE void red_release_gpu_add_u64(uint64_t* const ptr, uint64_t const val)
 }
 
 SGL_DEVICE float ds_sqrtsoftplus(float const x) {
-  float const sp = (x > 20.0f) ? x : log1pf(expf(x));
-  return sqrtf(sp);
+  return (x == x) ? activation::sqrt_softplus(x) : x;
 }
 
 SGL_DEVICE uint32_t float_to_key(float const v) {
-  uint32_t const bits = __float_as_uint(v);
+  if (!(v == v)) {
+    return 1u;
+  }
+  uint32_t const bits = __float_as_uint(v + 0.0f);
   uint32_t const k = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
   return k == 0u ? 1u : k;
 }
