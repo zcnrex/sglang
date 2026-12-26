@@ -187,6 +187,11 @@ class GraphExecGroup:
     current_raw_graph: int
     graphs: list[DedupedCudaGraph] = field(default_factory=list)
     uploaded: bool = False
+    # Lazily populated 2nd exec slot avoids cudaGraphExecUpdate when two buckets alternate.
+    alt_graph_exec: int | None = None
+    alt_raw_graph: int | None = None
+    alt_uploaded: bool = False
+    lru_slot: int = 1
 
 
 @dataclass(eq=False, slots=True)
@@ -216,7 +221,7 @@ class DedupedCudaGraphRegistry:
         )
         return graph_exec
 
-    def upload(self, group: GraphExecGroup, stream: int) -> None:
+    def _upload_exec(self, graph_exec: int, stream: int) -> None:
         assert cuda_rt is not None
         # A first launch would upload through `stream`, and that upload can
         # block the host behind the stream's running work. A private idle
@@ -228,9 +233,12 @@ class DedupedCudaGraphRegistry:
             self.upload_event = checkCudaErrors(
                 cuda_rt.cudaEventCreateWithFlags(cuda_rt.cudaEventDisableTiming)
             )
-        checkCudaErrors(cuda_rt.cudaGraphUpload(group.graph_exec, self.upload_stream))
+        checkCudaErrors(cuda_rt.cudaGraphUpload(graph_exec, self.upload_stream))
         checkCudaErrors(cuda_rt.cudaEventRecord(self.upload_event, self.upload_stream))
         checkCudaErrors(cuda_rt.cudaStreamWaitEvent(stream, self.upload_event, 0))
+
+    def upload(self, group: GraphExecGroup, stream: int) -> None:
+        self._upload_exec(group.graph_exec, stream)
         group.uploaded = True
 
     def destroy_exec(self, graph_exec: int) -> None:
@@ -278,24 +286,63 @@ class DedupedCudaGraphRegistry:
         )
 
         raw_graph = graph.raw_graph
-        graph_exec = group.graph_exec
-        if group.current_raw_graph != raw_graph:
-            ok, detail = dedup_update(graph_exec, raw_graph)
+        if group.current_raw_graph == raw_graph:
+            if not group.uploaded:
+                self.upload(group, stream)
+            group.lru_slot = 1
+            checkCudaErrors(cuda_rt.cudaGraphLaunch(group.graph_exec, stream))
+            return
+        if group.alt_raw_graph == raw_graph:
+            assert group.alt_graph_exec is not None
+            if not group.alt_uploaded:
+                self._upload_exec(group.alt_graph_exec, stream)
+                group.alt_uploaded = True
+            group.lru_slot = 0
+            checkCudaErrors(cuda_rt.cudaGraphLaunch(group.alt_graph_exec, stream))
+            return
+        if group.alt_graph_exec is None:
+            group.alt_graph_exec = self.instantiate(raw_graph)
+            group.alt_raw_graph = raw_graph
+            self._upload_exec(group.alt_graph_exec, stream)
+            group.alt_uploaded = True
+            group.lru_slot = 0
+            checkCudaErrors(cuda_rt.cudaGraphLaunch(group.alt_graph_exec, stream))
+            return
+
+        if group.lru_slot == 0:
+            ok, detail = dedup_update(group.graph_exec, raw_graph)
             assert ok, (
                 "CUDA graph dedup replay update failed "
                 f"({detail}); captured graph is not compatible with its dedup group"
             )
             group.current_raw_graph = raw_graph
-
-        if not group.uploaded:
-            self.upload(group, stream)
-        checkCudaErrors(cuda_rt.cudaGraphLaunch(graph_exec, stream))
+            if not group.uploaded:
+                self.upload(group, stream)
+            group.lru_slot = 1
+            checkCudaErrors(cuda_rt.cudaGraphLaunch(group.graph_exec, stream))
+        else:
+            ok, detail = dedup_update(group.alt_graph_exec, raw_graph)
+            assert ok, (
+                "CUDA graph dedup replay update failed "
+                f"({detail}); captured graph is not compatible with its dedup group"
+            )
+            group.alt_raw_graph = raw_graph
+            if not group.alt_uploaded:
+                self._upload_exec(group.alt_graph_exec, stream)
+                group.alt_uploaded = True
+            group.lru_slot = 0
+            checkCudaErrors(cuda_rt.cudaGraphLaunch(group.alt_graph_exec, stream))
 
     def close(self) -> None:
         self.sealed = True
 
         for group in self.groups.values():
             self.destroy_exec(group.graph_exec)
+            if group.alt_graph_exec is not None:
+                self.destroy_exec(group.alt_graph_exec)
+                group.alt_graph_exec = None
+                group.alt_raw_graph = None
+                group.alt_uploaded = False
             for graph in group.graphs:
                 if graph.original_graph is not None:
                     graph.original_graph.reset()
