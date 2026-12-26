@@ -253,7 +253,7 @@ def _ld_global_v4_u32(ptr, *, loc=None, ip=None):
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
         [ptr_i64],
-        "ld.global.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "ld.global.nc.v4.u32 {$0, $1, $2, $3}, [$4];",
         "=r,=r,=r,=r,l",
         has_side_effects=False,
         is_align_stack=False,
@@ -265,6 +265,80 @@ def _ld_global_v4_u32(ptr, *, loc=None, ip=None):
         llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip),
         llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip),
         llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip),
+    )
+
+
+@dsl_user_op
+def _conv_st_v4_bf16(
+    out_ptr,
+    x0_u4,
+    x1_u4,
+    b0_u4,
+    b1_u4,
+    d0_0,
+    d0_1,
+    has_prev,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Apply a 2-tap grouped BF16 conv from register-cached activations and store v4."""
+    o_i64 = llvm.ptrtoint(T.i64(), out_ptr.llvm_ptr, loc=loc, ip=ip)
+
+    def _pair_ptx(x0r: str, x1r: str, b0r: str, b1r: str, outr: str) -> str:
+        return (
+            f"  shl.b32 u0, {x0r}, 16; mov.b32 fl0, u0; and.b32 u1, {x0r}, 0xffff0000; mov.b32 fh0, u1;\n"
+            f"  shl.b32 u2, {b0r}, 16; mov.b32 fbl0, u2; and.b32 u3, {b0r}, 0xffff0000; mov.b32 fbh0, u3;\n"
+            "  add.f32 fbl0, fbl0, $17; add.f32 fbh0, fbh0, $17; mul.f32 ol, fbl0, fl0; mul.f32 oh, fbh0, fh0;\n"
+            f"  @p shl.b32 u0, {x1r}, 16; @p mov.b32 fl1, u0; @p and.b32 u1, {x1r}, 0xffff0000; @p mov.b32 fh1, u1;\n"
+            f"  @p shl.b32 u2, {b1r}, 16; @p mov.b32 fbl1, u2; @p and.b32 u3, {b1r}, 0xffff0000; @p mov.b32 fbh1, u3;\n"
+            "  @p add.f32 fbl1, fbl1, $18; @p add.f32 fbh1, fbh1, $18; @p fma.rn.f32 ol, fbl1, fl1, ol; @p fma.rn.f32 oh, fbh1, fh1, oh;\n"
+            f"  cvt.rn.bf16x2.f32 {outr}, oh, ol;\n"
+        )
+
+    ptx = (
+        "{\n"
+        "  .reg .b32 oa, ob, oc, od, u0, u1, u2, u3;\n"
+        "  .reg .f32 fl0, fh0, fl1, fh1, fbl0, fbh0, fbl1, fbh1, ol, oh;\n"
+        "  .reg .pred p;\n"
+        "  setp.ne.s32 p, $19, 0;\n"
+        + _pair_ptx("$1", "$5", "$9", "$13", "oa")
+        + _pair_ptx("$2", "$6", "$10", "$14", "ob")
+        + _pair_ptx("$3", "$7", "$11", "$15", "oc")
+        + _pair_ptx("$4", "$8", "$12", "$16", "od")
+        + "  st.global.v4.u32 [$0], {oa, ob, oc, od};\n"
+        "}"
+    )
+    llvm.inline_asm(
+        None,
+        [
+            o_i64,
+            x0_u4[0],
+            x0_u4[1],
+            x0_u4[2],
+            x0_u4[3],
+            x1_u4[0].ir_value(),
+            x1_u4[1].ir_value(),
+            x1_u4[2].ir_value(),
+            x1_u4[3].ir_value(),
+            b0_u4[0],
+            b0_u4[1],
+            b0_u4[2],
+            b0_u4[3],
+            b1_u4[0],
+            b1_u4[1],
+            b1_u4[2],
+            b1_u4[3],
+            d0_0.ir_value(),
+            d0_1.ir_value(),
+            has_prev.ir_value(),
+        ],
+        ptx,
+        "l,r,r,r,r,r,r,r,r,r,r,r,r,r,r,r,r,f,f,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
     )
 
 
@@ -1153,8 +1227,103 @@ class SplitKDenseGemmKernel:
                 b0_u4 = _ld_global_v4_u32(mBase_in.iterator + vec_ch)
                 b1_u4 = _ld_global_v4_u32(mBase_in.iterator + hs + vec_ch)
                 if cutlass.const_expr(use_cluster_bcast):
-                    mr = warp_in_epi
-                    while mr < rows_per_rank:
+                    # Contiguous row slices per warp: keep x_prev in registers and
+                    # software-pipeline 2 rows per iteration to hide L2 latency.
+                    r_per_warp = (rows_per_rank + 3) // 4
+                    mr_start = warp_in_epi * r_per_warp
+                    mr_end = mr_start + r_per_warp
+                    if mr_end > rows_per_rank:
+                        mr_end = rows_per_rank
+                    m_first = n_idx * self.cta_n + split_rank * rows_per_rank + mr_start
+                    xp0 = cutlass.Int32(0)
+                    xp1 = cutlass.Int32(0)
+                    xp2 = cutlass.Int32(0)
+                    xp3 = cutlass.Int32(0)
+                    if (
+                        mr_start < mr_end
+                        and m_first < rows
+                        and (m_first & bsz_mask) != 0
+                    ):
+                        xp_u4 = _ld_global_v4_u32(
+                            mX.iterator + (m_first - 1) * hs + vec_ch
+                        )
+                        xp0, xp1, xp2, xp3 = (
+                            Int32(xp_u4[0]),
+                            Int32(xp_u4[1]),
+                            Int32(xp_u4[2]),
+                            Int32(xp_u4[3]),
+                        )
+                    mr = mr_start
+                    while (
+                        mr + 1 < mr_end
+                        and n_idx * self.cta_n + split_rank * rows_per_rank + mr + 1
+                        < rows
+                    ):
+                        m0 = n_idx * self.cta_n + split_rank * rows_per_rank + mr
+                        m1 = m0 + 1
+                        x_a = _ld_global_v4_u32(mX.iterator + m0 * hs + vec_ch)
+                        x_b = _ld_global_v4_u32(mX.iterator + m1 * hs + vec_ch)
+                        ml0 = split_rank * rows_per_rank + mr
+                        ml1 = ml0 + 1
+                        d00 = cutlass.Float32(0.0)
+                        d01 = cutlass.Float32(0.0)
+                        d10 = cutlass.Float32(0.0)
+                        d11 = cutlass.Float32(0.0)
+                        if split_rank == OWNER_RANK:
+                            d00 = gate_tile[g_local_lane * 4 + 0, ml0]
+                            d01 = gate_tile[g_local_lane * 4 + 1, ml0]
+                            d10 = gate_tile[g_local_lane * 4 + 0, ml1]
+                            d11 = gate_tile[g_local_lane * 4 + 1, ml1]
+                        else:
+                            bi0 = (mr * g_per_tile + g_local_lane) * 2
+                            bi1 = ((mr + 1) * g_per_tile + g_local_lane) * 2
+                            d00 = mailbox[bi0]
+                            d01 = mailbox[bi0 + 1]
+                            d10 = mailbox[bi1]
+                            d11 = mailbox[bi1 + 1]
+                        hp0 = (
+                            cutlass.Int32(1)
+                            if (m0 & bsz_mask) != 0
+                            else cutlass.Int32(0)
+                        )
+                        hp1 = (
+                            cutlass.Int32(1)
+                            if (m1 & bsz_mask) != 0
+                            else cutlass.Int32(0)
+                        )
+                        _conv_st_v4_bf16(
+                            mOut.iterator + m0 * hs + vec_ch,
+                            x_a,
+                            (xp0, xp1, xp2, xp3),
+                            b0_u4,
+                            b1_u4,
+                            d00,
+                            d01,
+                            hp0,
+                        )
+                        _conv_st_v4_bf16(
+                            mOut.iterator + m1 * hs + vec_ch,
+                            x_b,
+                            (
+                                Int32(x_a[0]),
+                                Int32(x_a[1]),
+                                Int32(x_a[2]),
+                                Int32(x_a[3]),
+                            ),
+                            b0_u4,
+                            b1_u4,
+                            d10,
+                            d11,
+                            hp1,
+                        )
+                        xp0, xp1, xp2, xp3 = (
+                            Int32(x_b[0]),
+                            Int32(x_b[1]),
+                            Int32(x_b[2]),
+                            Int32(x_b[3]),
+                        )
+                        mr = mr + 2
+                    while mr < mr_end:
                         m_local = split_rank * rows_per_rank + mr
                         m_global = n_idx * self.cta_n + m_local
                         if m_global < rows:
@@ -1172,17 +1341,26 @@ class SplitKDenseGemmKernel:
                                 if (m_global & bsz_mask) != 0
                                 else cutlass.Int32(0)
                             )
-                            _ld_conv_st_v4_bf16(
-                                mX.iterator + m_global * hs + vec_ch,
-                                mX.iterator + (m_global - has_prev) * hs + vec_ch,
+                            x0_u4 = _ld_global_v4_u32(
+                                mX.iterator + m_global * hs + vec_ch
+                            )
+                            _conv_st_v4_bf16(
                                 mOut.iterator + m_global * hs + vec_ch,
+                                x0_u4,
+                                (xp0, xp1, xp2, xp3),
                                 b0_u4,
                                 b1_u4,
                                 d0_0,
                                 d0_1,
                                 has_prev,
                             )
-                        mr = mr + 4
+                            xp0, xp1, xp2, xp3 = (
+                                Int32(x0_u4[0]),
+                                Int32(x0_u4[1]),
+                                Int32(x0_u4[2]),
+                                Int32(x0_u4[3]),
+                            )
+                        mr = mr + 1
                 elif split_rank == OWNER_RANK:
                     for m_step in cutlass.range_constexpr(self.cta_n // 4):
                         m_local = m_step * 4 + warp_in_epi
@@ -1645,6 +1823,7 @@ def _bmm_dflash_conv_prepare(
 
 
 _DFLASH_CONV_MAX_M = 64
+# One-wave split-K tactics on SM103 (GB300/B300); M>64 falls back to cuBLAS.
 _DFLASH_CONV_TACTICS = (
     (8, SplitKTactic(mma_m=64, mma_n=8, split_k=4, ab_stages=8)),
     (16, SplitKTactic(mma_m=64, mma_n=16, split_k=4, ab_stages=8)),
