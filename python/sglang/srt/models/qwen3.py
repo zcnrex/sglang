@@ -932,6 +932,7 @@ class Qwen3Model(Qwen2Model):
             decoder_layer_type=Qwen3DecoderLayer,
             alt_stream=alt_stream,
         )
+        self.quant_config = quant_config
 
     def _maybe_build_prefix_mlp_plan(
         self,
@@ -941,6 +942,8 @@ class Qwen3Model(Qwen2Model):
         forward_batch: ForwardBatch,
         input_embeds: Optional[torch.Tensor],
     ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        if forward_batch.forward_mode != ForwardMode.EXTEND:
+            return None
         parallel = get_parallel()
         if (
             self.pp_group.world_size != 1
@@ -950,10 +953,6 @@ class Qwen3Model(Qwen2Model):
             or self.quant_config is not None
             or not hidden_states.is_cuda
             or hidden_states.dtype != torch.bfloat16
-            or not forward_batch.forward_mode.is_extend()
-            or forward_batch.forward_mode.is_target_verify()
-            or forward_batch.forward_mode.is_mixed()
-            or forward_batch.forward_mode.is_draft_extend()
             or forward_batch.attn_cp_metadata is not None
             or forward_batch.cross_attention_custom_mask is not None
             or forward_batch.extend_seq_lens_cpu is None
