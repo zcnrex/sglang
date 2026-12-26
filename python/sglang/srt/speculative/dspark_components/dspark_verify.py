@@ -568,7 +568,9 @@ class TargetVerifyExecutor:
         if placement is not None:
             cache_loc = placement.cache_loc
             swa_loc = placement.swa_loc
-            inject_iteration_ids = verify_window.iteration_ids
+            # Ring rows are addressed by position; the plan's window ids are pool slots.
+            if getattr(verify_window, "draft_ring_locs", None) is None:
+                inject_iteration_ids = verify_window.iteration_ids
         else:
             cache_loc = getattr(verify_window, "draft_ring_locs", None)
             # Ring rows are addressed by position; the plan's window ids are pool slots.

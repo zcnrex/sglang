@@ -4619,6 +4619,7 @@ class DeepseekV4AttnBackend(
         return (
             self.mega_attn
             or self.tail_forward_metadata is not None
+            or forward_batch.mixed_num_prefill_tokens is not None
             or not self._use_sparse_prefill(forward_batch, num_qo_tokens=0)
         )
 
@@ -4884,8 +4885,11 @@ class DeepseekV4AttnBackend(
                         core_attn_metadata=core_attn_metadata,
                         attn_sink=attn_sink,
                         cos_sin_cache=cos_sin_cache,
-                        use_cutedsl_h16=_use_dsv4_cutedsl_h16_forward(
-                            self.dsv4_prefill_backend, forward_batch
+                        use_cutedsl_h16=(
+                            not split
+                            and _use_dsv4_cutedsl_h16_forward(
+                                self.dsv4_prefill_backend, forward_batch
+                            )
                         ),
                     )
                 if not split:

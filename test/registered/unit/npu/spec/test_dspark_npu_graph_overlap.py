@@ -163,12 +163,15 @@ def test_future_map_resolves_cpu_seq_lens(
     backend, needs_confidence_relay, expected_d2h_syncs
 ):
     from sglang.srt.managers import overlap_utils
+    from sglang.srt.model_executor.forward_mode import ForwardMode
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
     pool = SimpleNamespace(req_to_token=torch.arange(128).reshape(4, 32))
     indices = torch.tensor([1])
     mixed_indices = torch.tensor([3])
     batch = SimpleNamespace(
+        forward_mode=ForwardMode.DECODE,
+        mixed_num_prefill_rows=None,
         spec_info=SimpleNamespace(future_indices=indices),
         req_pool_indices_cpu=indices,
         mix_running_indices=mixed_indices,

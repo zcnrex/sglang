@@ -6221,6 +6221,10 @@ class Scheduler(
     def _mix_prefill_with_running(
         self, *, new_batch: ScheduleBatch, running_batch: ScheduleBatch
     ) -> ScheduleBatch:
+        from sglang.srt.sampling.penalties import uses_penalty
+        from sglang.srt.sampling.watermarking.runtime import watermark_request_enabled
+
+        features = get_exec().features
         if (
             self.is_mixed_chunk
             and not running_batch.is_empty()
@@ -6232,29 +6236,40 @@ class Scheduler(
             # is_prefill_only batch; mixing would sample them.
             and not any(r.is_prefill_only for r in new_batch.reqs)
             # Logits-editing stages (grammar masks, custom logit processors,
-            # penalties, logit bias, watermarking, NaN sanitization),
-            # sampling-mask capture, and logprob requests are not applied inside
-            # a verify-merged mixed step. Check request fields directly because
-            # new_batch.sampling_info has not been constructed yet.
+            # penalties incl. min_new_tokens, logit bias, watermarking, NaN
+            # sanitization), sampling-mask capture, logprob requests, and
+            # Engram targets (whose extend commits the full W-token window
+            # before acceptance) are excluded from verify-merged mixed steps.
+            # Check request fields directly because new_batch.sampling_info
+            # has not been constructed yet.
             and not (
                 self.verify_merged_mixed
-                and any(
-                    b.has_grammar
-                    or (
-                        b.sampling_info is not None
-                        and b.sampling_info.facts.edits_logits
-                    )
+                and (
+                    self.ngram_embedding_manager.engram_hasher is not None
                     or any(
-                        r.return_sampling_mask
-                        or r.return_logprob
-                        or r.custom_logit_processor is not None
-                        or r.sampling_params.logit_bias is not None
-                        or r.sampling_params.frequency_penalty != 0.0
-                        or r.sampling_params.presence_penalty != 0.0
-                        or r.sampling_params.repetition_penalty != 1.0
-                        for r in b.reqs
+                        b.has_grammar
+                        or (
+                            b.sampling_info is not None
+                            and b.sampling_info.facts.edits_logits
+                        )
+                        or any(
+                            r.return_sampling_mask
+                            or r.return_logprob
+                            or r.custom_logit_processor is not None
+                            or r.sampling_params.logit_bias is not None
+                            or uses_penalty(r.sampling_params)
+                            or (
+                                features.enable_watermark
+                                and (
+                                    watermark_request_enabled(r.sampling_params)
+                                    or features.watermark_default_enabled
+                                    or features.watermark_enforce_all
+                                )
+                            )
+                            for r in b.reqs
+                        )
+                        for b in (new_batch, running_batch)
                     )
-                    for b in (new_batch, running_batch)
                 )
             )
         ):

@@ -182,7 +182,9 @@ class TargetHiddenKvInjector:
         """Where a verify window's target hidden goes in the draft pool. It reads
         scheduler-shared tables, so a step that publishes prefill read-done (the
         verify-merged mixed step) runs it before the target forward."""
-        cache_loc = self.ids_for(verify_window.iteration_ids)
+        cache_loc = getattr(verify_window, "draft_ring_locs", None)
+        if cache_loc is None:
+            cache_loc = self.ids_for(verify_window.iteration_ids)
         pool = self.draft_model_runner.token_to_kv_pool
         swa_loc = None
         # A per-request ring is addressed by req slot and position, not a mapping.

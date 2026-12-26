@@ -167,6 +167,8 @@ def _h200_cp_backend():
     batch = NS(
         forward_mode=ForwardMode.EXTEND,
         attn_cp_metadata=InterleaveContextParallelMetadata(),
+        mixed_num_prefill_rows=None,
+        mixed_num_prefill_tokens=None,
     )
     return obj, batch
 
@@ -268,6 +270,8 @@ def test_cp_cache_uses_local_queries_and_global_prefix_positions(cp, rank):
     batch = NS(
         forward_mode=ForwardMode.EXTEND,
         attn_cp_metadata=InterleaveContextParallelMetadata(),
+        mixed_num_prefill_rows=None,
+        mixed_num_prefill_tokens=None,
         seq_lens_cpu=torch.tensor(seq_lens),
         seq_lens=torch.tensor(seq_lens, dtype=torch.int32, device=device),
         extend_seq_lens_cpu=lengths,

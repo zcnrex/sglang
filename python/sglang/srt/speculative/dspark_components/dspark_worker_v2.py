@@ -1186,6 +1186,21 @@ class DSparkWorkerV2(BaseSpecWorker):
         sampling_info = batch.sampling_info
         si_pre = self._slice_sampling_info(sampling_info, 0, n_pre, batch.reqs[:n_pre])
         si_tail = self._slice_sampling_info(sampling_info, n_pre, bs, tail_reqs)
+        simulate_bonus_sampling_info = None
+        if (
+            self._simulated_num_correct_drafts is not None
+            and si_tail is not None
+            and not si_tail.facts.all_greedy
+        ):
+            simulate_bonus_sampling_info = si_tail
+            if (
+                self._simulate_acc_greedy
+                and not si_tail.facts.edits_logits
+                and not si_tail.facts.truncates
+            ):
+                si_tail = SamplingBatchInfo.greedy(
+                    n_tail, vocab_size=si_tail.vocab_size, device=self.device
+                )
 
         # Placing the draft KV reads scheduler-shared tables, which prefill
         # read-done releases once the target forward's own reads end.
@@ -1214,6 +1229,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             prefill_cache_loc=prefill_cache_loc,
         )
 
+        self.target_worker.set_hicache_consumer(batch.hicache_consumer_index)
         target_out = self.target_worker.forward_batch_generation(
             batch=None, forward_batch=fb, is_verify=True
         )
@@ -1247,6 +1263,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             draft_block=draft_block,
             verify_ids_2d=verify_ids_2d,
             placement=verify_placement,
+            simulate_bonus_sampling_info=simulate_bonus_sampling_info,
         )
         logits_output.hidden_states = None
         return self._build_mixed_result(
@@ -1340,6 +1357,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             block_pos_offsets=self._block_pos_offsets,
             model_runner=self.model_runner,
             seq_lens_cpu=tail.seq_lens_cpu,
+            draft_kv_ring=self.draft_kv_ring,
         )
         with self._draft_context():
             proposal = self._proposer.propose(
@@ -1522,6 +1540,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         draft_block,
         verify_ids_2d: torch.Tensor,
         placement: VerifyPlacement,
+        simulate_bonus_sampling_info=None,
     ):
         """Verify rows: accept / finalize / commit (eager, non-compact layout)."""
         W = int(self.verify_num_draft_tokens)
@@ -1530,6 +1549,11 @@ class DSparkWorkerV2(BaseSpecWorker):
             raise RuntimeError(
                 "verify-merged mixed step does not apply logits-editing stages"
             )
+        if self.model_runner.ngram_embedding_manager.engram_hasher is not None:
+            raise RuntimeError(
+                "verify-merged mixed step does not support Engram targets"
+            )
+        self._verify_executor.begin_simulated_step()
         accept = self._verify_executor.accept_and_finalize(
             folded_accept=False,
             bs=n_tail,
@@ -1541,6 +1565,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             layout=None,
             prefix_lens=prefix_lens,
             draft_tokens=draft_block.draft_tokens,
+            simulate_bonus_sampling_info=simulate_bonus_sampling_info,
         )
         self.model_runner.ngram_embedding_manager.update_after_verify(
             verify_ids_2d=verify_ids_2d,

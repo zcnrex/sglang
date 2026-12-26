@@ -1148,11 +1148,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             checkpoints, self.reqs, self.device, indices=indices
         )
 
-    def prepare_for_split_prefill(self):
-        self.prepare_for_extend()
-        # For split prefill, we need to set the forward mode to SPLIT_PREFILL
-        self.forward_mode = ForwardMode.SPLIT_PREFILL
-
     def mix_with_running(
         self, running_batch: ScheduleBatch, verify_merged: bool = False
     ):
