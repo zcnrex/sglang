@@ -256,7 +256,7 @@ class BeamGroup:
     def _commit_final(self, sel: FinalSelect) -> bool:
         new_len = self.num_committed + 1
         if self.device_history:
-            if self._device_tokens and sel.tokens.is_cuda:
+            if self._device_tokens and sel.tokens.is_cuda and torch.version.hip is None:
                 from sglang.kernels.ops.sampling.beam_search_triton import (
                     beam_traceback_triton,
                 )

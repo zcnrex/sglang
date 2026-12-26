@@ -101,7 +101,8 @@ def joint_select(
 
     if (
         tokens.is_cuda
-        and stop_token_ids.numel() > 0
+        and torch.version.hip is None
+        and 0 < stop_token_ids.numel() <= 256
         and num_candidates <= 1024
         and k <= num_candidates
         and tokens.is_contiguous()

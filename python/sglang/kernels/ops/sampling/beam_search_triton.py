@@ -140,20 +140,26 @@ def _beam_traceback_kernel(
     final_parents_ptr,
     out_ptr,
     num_hist_steps,
-    hist_tok_stride,
-    hist_par_stride,
+    hist_tok_row_stride,
+    hist_tok_col_stride,
+    hist_par_row_stride,
+    hist_par_col_stride,
+    final_tok_stride,
+    final_par_stride,
     out_stride,
 ):
     beam = tl.program_id(0).to(tl.int64)
-    last_tok = tl.load(final_tokens_ptr + beam)
-    parent = tl.load(final_parents_ptr + beam).to(tl.int64)
+    last_tok = tl.load(final_tokens_ptr + beam * final_tok_stride)
+    parent = tl.load(final_parents_ptr + beam * final_par_stride).to(tl.int64)
     tl.store(out_ptr + beam * out_stride + num_hist_steps, last_tok)
     for idx in range(num_hist_steps):
         step = num_hist_steps - 1 - idx
-        tok = tl.load(hist_tokens_ptr + step * hist_tok_stride + parent)
-        parent = tl.load(hist_parents_ptr + step * hist_par_stride + parent).to(
-            tl.int64
+        tok = tl.load(
+            hist_tokens_ptr + step * hist_tok_row_stride + parent * hist_tok_col_stride
         )
+        parent = tl.load(
+            hist_parents_ptr + step * hist_par_row_stride + parent * hist_par_col_stride
+        ).to(tl.int64)
         tl.store(out_ptr + beam * out_stride + step, tok)
 
 
@@ -179,7 +185,11 @@ def beam_traceback_triton(
         out,
         num_hist_steps,
         hist_tokens.stride(0),
+        hist_tokens.stride(1),
         hist_parents.stride(0),
+        hist_parents.stride(1),
+        final_tokens.stride(0),
+        final_parents.stride(0),
         out.stride(0),
         num_warps=1,
     )
