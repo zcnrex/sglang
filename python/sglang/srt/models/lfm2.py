@@ -382,19 +382,17 @@ class Lfm2ShortConv(nn.Module):
 class Lfm2BidirectionalShortConv(Lfm2ShortConv):
     """Same-padding non-causal short convolution for bidirectional LFM2 encoders."""
 
-    _cached_cu_seqlens: Optional[torch.Tensor] = None
-
     def forward(
         self,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        cu_seqlens: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if forward_batch.forward_mode.is_idle():
             return hidden_states
 
         proj, _ = self.in_proj(hidden_states)
         if proj.is_cuda and forward_batch.extend_seq_lens is not None:
-            cu_seqlens = self._cached_cu_seqlens
             if cu_seqlens is None:
                 cu_seqlens = torch.zeros(
                     forward_batch.extend_seq_lens.shape[0] + 1,
@@ -507,6 +505,7 @@ class Lfm2DecoderLayer(nn.Module):
         residual: Optional[torch.Tensor],
         forward_batch: ForwardBatch,
         captured_last_layer_outputs: Optional[List[torch.Tensor]] = None,
+        cu_seqlens: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if not forward_batch.forward_mode.is_idle():
@@ -518,6 +517,8 @@ class Lfm2DecoderLayer(nn.Module):
 
             if self.is_attention_layer:
                 hidden_states = self.self_attn(positions, normed, forward_batch)
+            elif isinstance(self.conv, Lfm2BidirectionalShortConv):
+                hidden_states = self.conv(normed, forward_batch, cu_seqlens=cu_seqlens)
             else:
                 hidden_states = self.conv(normed, forward_batch)
 
@@ -581,6 +582,7 @@ class Lfm2Model(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         input_embeds: Optional[torch.Tensor] = None,
+        cu_seqlens: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         hidden_states = (
             input_embeds if input_embeds is not None else self.embed_tokens(input_ids)
@@ -599,6 +601,7 @@ class Lfm2Model(nn.Module):
                 captured_last_layer_outputs=(
                     aux_hidden_states if layer._is_layer_to_capture else None
                 ),
+                cu_seqlens=cu_seqlens,
             )
 
         if (
@@ -631,14 +634,11 @@ class Lfm2BidirectionalModel(Lfm2Model):
             prefix=prefix,
         )
         self.pooler = Pooler(pooling_type=PoolingType.CLS, normalize=True)
-        self._bidir_conv_layers = [
-            layer.conv
-            for layer in self.layers
-            if not layer.is_attention_layer
+        self._has_bidir_conv = any(
+            not layer.is_attention_layer
             and isinstance(layer.conv, Lfm2BidirectionalShortConv)
-        ]
-        for conv in self._bidir_conv_layers:
-            conv._cached_cu_seqlens = None
+            for layer in self.layers
+        )
 
     def get_num_kv_cache_layers(self) -> int:
         return self.num_attention_layers
@@ -658,7 +658,7 @@ class Lfm2BidirectionalModel(Lfm2Model):
         assert get_embedding, f"{self.__class__.__name__} is only used for embedding"
         cu_seqlens = None
         if (
-            self._bidir_conv_layers
+            self._has_bidir_conv
             and input_ids.is_cuda
             and forward_batch.extend_seq_lens is not None
         ):
@@ -668,18 +668,13 @@ class Lfm2BidirectionalModel(Lfm2Model):
                 device=input_ids.device,
             )
             torch.cumsum(forward_batch.extend_seq_lens, dim=0, out=cu_seqlens[1:])
-        for conv in self._bidir_conv_layers:
-            conv._cached_cu_seqlens = cu_seqlens
-        try:
-            hidden_states = super().forward(
-                input_ids=input_ids,
-                positions=positions,
-                forward_batch=forward_batch,
-                input_embeds=input_embeds,
-            )
-        finally:
-            for conv in self._bidir_conv_layers:
-                conv._cached_cu_seqlens = None
+        hidden_states = super().forward(
+            input_ids=input_ids,
+            positions=positions,
+            forward_batch=forward_batch,
+            input_embeds=input_embeds,
+            cu_seqlens=cu_seqlens,
+        )
         return self.pooler(hidden_states, forward_batch)
 
     def load_weights(

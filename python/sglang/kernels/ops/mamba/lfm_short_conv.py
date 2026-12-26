@@ -413,33 +413,39 @@ def _lfm_bidir_ragged_conv_kernel(
         acc = acc + b[None, :]
 
     stride_p: tl.constexpr = 3 * D
+    t_offs64 = t_offs.to(tl.int64)
     for k in tl.static_range(K):
         src_t = t_offs + (k - pad)
         in_bounds = t_mask & (src_t >= seq_start) & (src_t < seq_end)
         m2d = in_bounds[:, None] & d_mask[None, :]
+        src_row_base = src_t.to(tl.int64)[:, None] * stride_p + d_offs[None, :]
         b_val = tl.load(
-            proj_ptr + src_t[:, None] * stride_p + d_offs[None, :],
+            proj_ptr + src_row_base,
             mask=m2d,
             other=0.0,
         ).to(tl.float32)
         x_val = tl.load(
-            proj_ptr + src_t[:, None] * stride_p + (2 * D) + d_offs[None, :],
+            proj_ptr + src_row_base + (2 * D),
             mask=m2d,
             other=0.0,
         ).to(tl.float32)
         w_val = tl.load(weight_ptr + d_offs * K + k, mask=d_mask, other=0.0).to(
             tl.float32
         )
-        acc += (b_val * x_val) * w_val[None, :]
+        # Preserve the reference dtype rounding at the pre-gate boundary.
+        bx = (b_val * x_val).to(proj_ptr.dtype.element_ty).to(tl.float32)
+        acc += bx * w_val[None, :]
 
     c_gate = tl.load(
-        proj_ptr + t_offs[:, None] * stride_p + D + d_offs[None, :],
+        proj_ptr + t_offs64[:, None] * stride_p + D + d_offs[None, :],
         mask=t_mask[:, None] & d_mask[None, :],
         other=0.0,
     ).to(tl.float32)
-    out = (c_gate * acc).to(out_ptr.dtype.element_ty)
+    # Preserve the reference dtype rounding at the conv output boundary.
+    conv_out = acc.to(out_ptr.dtype.element_ty).to(tl.float32)
+    out = (c_gate * conv_out).to(out_ptr.dtype.element_ty)
     tl.store(
-        out_ptr + t_offs[:, None] * D + d_offs[None, :],
+        out_ptr + t_offs64[:, None] * D + d_offs[None, :],
         out,
         mask=t_mask[:, None] & d_mask[None, :],
     )
