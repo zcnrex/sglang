@@ -201,7 +201,12 @@ def fit_verify_cost_model(samples: Sequence[VerifyCostSample]) -> VerifyCostMode
         raise ValueError("fit_verify_cost_model requires at least one sample")
     by_tokens: dict[int, list[VerifyCostSample]] = {}
     for sample in samples:
-        if sample.num_tokens <= 0 or sample.num_kv_tokens < 0 or sample.step_ms < 0.0:
+        if (
+            sample.num_tokens <= 0
+            or sample.num_kv_tokens < 0
+            or not math.isfinite(sample.step_ms)
+            or sample.step_ms < 0.0
+        ):
             raise ValueError(f"Invalid VerifyCostSample: {sample!r}")
         by_tokens.setdefault(sample.num_tokens, []).append(sample)
 
@@ -237,33 +242,46 @@ def select_optimal_verify_steps(
     total_kv_tokens: int,
     expected_accepted_by_step: Mapping[int, float],
     draft_step_ms: float = 0.0,
+    draft_extend_ms: float = 0.0,
 ) -> int:
     """Pick the candidate step count maximizing expected accepted tokens per ms.
 
     KV read cost is identical across every candidate step for the current batch
     and is therefore amortized across verified drafts instead of penalizing
-    longer draft counts.
+    longer draft counts. EAGLE draft workers execute ``max(0, steps - 1)`` inner
+    draft forwards (``steps == 1`` only samples) plus one draft extend even when
+    ``steps == 0``.
     """
-    if not candidate_steps:
-        raise ValueError("candidate_steps must be non-empty")
+    valid_candidates = sorted({s for s in candidate_steps if s >= 0})
+    if not valid_candidates:
+        raise ValueError("candidate_steps must contain at least one non-negative entry")
     if batch_size <= 0:
         raise ValueError(f"batch_size must be positive, got {batch_size}")
     kv_cost_ms = cost_model.kv_ms_per_token * max(0, total_kv_tokens)
-    best_steps = candidate_steps[0]
-    best_rate = -1.0
-    for steps in sorted(set(candidate_steps)):
-        if steps < 0:
-            continue
+    draft_fwd_ms = max(0.0, draft_step_ms)
+    extend_ms = max(0.0, draft_extend_ms)
+    best_steps = valid_candidates[0]
+    best_key: tuple[float, float] = (-1.0, -1.0)
+    for steps in valid_candidates:
         expected_acc = expected_accepted_by_step.get(steps, 1.0)
         verify_tokens = batch_size * (steps + 1)
+        inner_draft_forwards = max(0, steps - 1)
         step_ms = (
             cost_model.token_cost_ms(verify_tokens)
             + kv_cost_ms
-            + steps * max(0.0, draft_step_ms)
+            + inner_draft_forwards * draft_fwd_ms
+            + extend_ms
         )
-        rate = expected_acc / step_ms if step_ms > 0.0 else expected_acc
-        if rate > best_rate:
-            best_rate = rate
+        # Keep zero-cost candidates comparable in throughput units (infinite
+        # tokens/ms, tie-broken by expected accepted tokens) instead of mixing
+        # raw tokens with tokens/ms.
+        key = (
+            (expected_acc / step_ms, expected_acc)
+            if step_ms > 0.0
+            else (math.inf, expected_acc)
+        )
+        if key > best_key:
+            best_key = key
             best_steps = steps
     return best_steps
 
