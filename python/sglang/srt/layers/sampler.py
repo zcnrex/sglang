@@ -975,10 +975,10 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
     max_top_k, when given, must be >= every value in top_ks.
     """
     # The top-k mask below zeroes every column at rank >= top_k, so the max_top_k
-    # leading columns carry all the mass that survives and sorting only those is
-    # exact. The seeded path keeps the full sort because the order of tied
-    # probabilities may depend on k, which is a batch-wide value, and a seeded draw
-    # must not depend on the batch composition.
+    # leading columns carry all the mass that survives. Seeded draws and
+    # return_filtered_probs=True keep the full-width sort so tie ordering,
+    # top-p cumsum grouping, and filtered-probability widths stay independent
+    # of batch-wide max_top_k without host synchronization.
     if (
         max_top_k is not None
         and max_top_k < probs.shape[-1]
@@ -987,7 +987,9 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
     ):
         probs_sort, probs_idx = torch.topk(probs, k=max_top_k, dim=-1, sorted=True)
     else:
-        probs_sort, probs_idx = probs.sort(dim=-1, descending=True)
+        probs_sort, probs_idx = probs.sort(
+            dim=-1, descending=True, stable=sampling_seeds is not None
+        )
     top_k_top_p_min_p_filter_sorted_probs_torch(
         probs_sort, top_ks, top_ps, min_ps, need_min_p_sampling
     )
