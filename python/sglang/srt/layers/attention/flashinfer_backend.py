@@ -208,6 +208,32 @@ def _verify_plan_uniform_q_len(spec_info) -> Optional[int]:
     return int(spec_info.num_tokens_per_req)
 
 
+def _build_extend_indptr_host(
+    seq_lens_cpu: torch.Tensor,
+    extend_prefix_lens_cpu: List[int],
+    num_slots: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
+    """Build host query/KV indptrs and KV lengths for normal EXTEND full-CG
+    planning, padding empty trailing slots with zeros."""
+    n_live = min(len(seq_lens_cpu), len(extend_prefix_lens_cpu), num_slots)
+    kv_lens_host = torch.zeros(num_slots, dtype=torch.int32, device="cpu")
+    q_lens_host = torch.zeros(num_slots, dtype=torch.int32, device="cpu")
+    if n_live > 0:
+        live_kv = seq_lens_cpu[:n_live].to(dtype=torch.int32, device="cpu")
+        live_prefix = torch.as_tensor(
+            extend_prefix_lens_cpu[:n_live], dtype=torch.int32, device="cpu"
+        )
+        kv_lens_host[:n_live] = live_kv
+        q_lens_host[:n_live] = (live_kv - live_prefix).clamp_min(0)
+    qo_indptr_host = torch.zeros(num_slots + 1, dtype=torch.int32, device="cpu")
+    qo_indptr_host[1:] = torch.cumsum(q_lens_host, dim=0)
+    kv_indptr_host = torch.zeros(num_slots + 1, dtype=torch.int32, device="cpu")
+    kv_indptr_host[1:] = torch.cumsum(kv_lens_host, dim=0)
+    max_q_len = int(q_lens_host.max()) if num_slots > 0 else 0
+    max_kv_len = int(kv_lens_host.max()) if num_slots > 0 else 0
+    return qo_indptr_host, kv_indptr_host, kv_lens_host, max_q_len, max_kv_len
+
+
 def fast_prefill_plan(
     self,
     qo_indptr: torch.Tensor,
@@ -1008,6 +1034,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 use_ragged=False,
                 encoder_lens=encoder_lens[:bs] if encoder_lens is not None else None,
                 spec_info=None,
+                extend_prefix_lens_cpu=forward_batch.extend_prefix_lens_cpu,
                 plan=forward_batch.iteration_ids,
             )
         else:
@@ -2264,6 +2291,7 @@ class FlashInferIndicesUpdaterPrefill:
             fixed_split_size=fixed_split_size,
             multi_item_params=multi_item_params,
             seq_lens_cpu=seq_lens_cpu,
+            extend_prefix_lens_cpu=extend_prefix_lens_cpu,
             custom_kv_indices=custom_kv_indices,
             plan=plan,
         )
@@ -2498,6 +2526,7 @@ class FlashInferIndicesUpdaterPrefill:
         multi_item_params: Optional[MultiItemScoringParams] = None,
         cross_attention_custom_mask: Optional[torch.Tensor] = None,
         seq_lens_cpu: Optional[torch.Tensor] = None,
+        extend_prefix_lens_cpu: Optional[List[int]] = None,
         custom_kv_indices: Optional[torch.Tensor] = None,
         window: Optional[WindowRead] = None,
         *,
@@ -2510,13 +2539,35 @@ class FlashInferIndicesUpdaterPrefill:
         runner_ids = self.attn_backend.runner_ids
         use_swa_source = use_sliding_window_kv_pool and runner_ids.reads_are_translated
         read_kind = IdSpaceKind.SLIDING_WINDOW if use_swa_source else IdSpaceKind.FULL
+        extend_host_plan = None
         if spec_info is None:
             assert prefix_lens is not None
             assert len(seq_lens) == len(req_pool_indices)
             # Normal extend
+            # Reuse host lengths for full-CG FA2 fast_prefill_plan when available.
+            if (
+                not use_ragged
+                and wrapper_paged.is_cuda_graph_enabled
+                and self.attn_backend.prefill_backend == "fa2"
+                and self.attn_backend.dispatch_reason is None
+                and custom_kv_indices is None
+                and cross_attention_custom_mask is None
+                and not (
+                    multi_item_params is not None and multi_item_params.is_enabled()
+                )
+                and seq_lens_cpu is not None
+                and extend_prefix_lens_cpu is not None
+                and wrapper_paged._cached_module is not None
+                and wrapper_paged._qo_indptr_buf.shape[0] == bs + 1
+            ):
+                extend_host_plan = _build_extend_indptr_host(
+                    seq_lens_cpu, extend_prefix_lens_cpu, bs
+                )
+                kv_indptr[: bs + 1].copy_(extend_host_plan[1], non_blocking=True)
+                qo_indptr[: bs + 1].copy_(extend_host_plan[0], non_blocking=True)
             # custom_kv_indices uses exact dq_paged_kernel_lens so FlashInfer causal
             # offsets are based on real token counts, not page-aligned padding.
-            if (
+            elif (
                 custom_kv_indices is not None
                 and self.attn_backend.dq_paged_kernel_lens is not None
             ):
@@ -2544,7 +2595,8 @@ class FlashInferIndicesUpdaterPrefill:
                     kv_start_idx=kv_start_idx,
                     kind=read_kind,
                 )
-            qo_indptr[1 : bs + 1] = torch.cumsum(seq_lens - prefix_lens, dim=0)
+            if extend_host_plan is None:
+                qo_indptr[1 : bs + 1] = torch.cumsum(seq_lens - prefix_lens, dim=0)
             qo_indptr = qo_indptr[: bs + 1]
 
             custom_mask = cross_attention_custom_mask
@@ -2661,6 +2713,21 @@ class FlashInferIndicesUpdaterPrefill:
             )
             if eagle_verify:
                 paged_plan_kwargs["uniform_verify_width"] = num_tokens_per_req
+        elif extend_host_plan is not None:
+            (
+                qo_indptr_host,
+                kv_indptr_host,
+                kv_lens_host,
+                max_q_len,
+                max_kv_len,
+            ) = extend_host_plan
+            paged_plan_kwargs = dict(
+                qo_indptr_host=qo_indptr_host,
+                kv_indptr_host=kv_indptr_host,
+                kv_lens_host=kv_lens_host,
+                max_q_len=max_q_len,
+                max_kv_len=max_kv_len,
+            )
 
         # The kernel masks the window itself unless a mask carries it: the
         # window selects the module with the per-element window mask compiled
@@ -2679,7 +2746,12 @@ class FlashInferIndicesUpdaterPrefill:
         if uniform_q_len is not None:
             paged_plan_kwargs["uniform_q_len"] = uniform_q_len
 
-        wrapper_paged.begin_forward(
+        plan_fn = (
+            partial(fast_prefill_plan, wrapper_paged)
+            if extend_host_plan is not None
+            else wrapper_paged.begin_forward
+        )
+        plan_fn(
             qo_indptr,
             kv_indptr,
             kv_indices,
