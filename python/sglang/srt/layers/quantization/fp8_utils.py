@@ -2706,20 +2706,32 @@ def flashinfer_mxfp8_blockscaled_linear(
 
     batch_invariant = _mxfp8_linear_batch_invariant(output_dtype, backend, device_ok)
 
-    device_sm = get_platform().device_sm
+    nk = (weight.shape[0], k)
     if (
         backend == "cute-dsl"
         and not batch_invariant
         and (
             (
-                device_sm == 107
+                nk in _SM107_CUDNN_MXFP8_NK
                 and input_2d.shape[0] >= _SM107_CUDNN_MXFP8_MIN_M
-                and (weight.shape[0], k) in _SM107_CUDNN_MXFP8_NK
+            )
+            or (
+                nk in _SM103_CUDNN_MXFP8_NK
+                and input_2d.shape[0] >= _SM103_CUDNN_MXFP8_MIN_M
+                and not get_fp8_gemm_runner_backend().is_flashinfer_cutedsl()
+            )
+        )
+        and (
+            (
+                (device_sm := get_platform().device_sm) == 107
+                and input_2d.shape[0] >= _SM107_CUDNN_MXFP8_MIN_M
+                and nk in _SM107_CUDNN_MXFP8_NK
             )
             or (
                 device_sm == 103
                 and input_2d.shape[0] >= _SM103_CUDNN_MXFP8_MIN_M
-                and (weight.shape[0], k) in _SM103_CUDNN_MXFP8_NK
+                and nk in _SM103_CUDNN_MXFP8_NK
+                and not get_fp8_gemm_runner_backend().is_flashinfer_cutedsl()
             )
         )
         and _cudnn_mxfp8_reuses_graphs()
