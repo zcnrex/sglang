@@ -5,6 +5,7 @@ Both SM90 and SM100 use the same pool layout: [pool, HV, V, K] (K-last).
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 from typing import TYPE_CHECKING, Optional, Tuple
@@ -275,6 +276,18 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         # extend() runs prefill on a gathered copy of each state: float32 on SM90
         # and SM120 (the SM120 kernel only accepts float32), the pool dtype on SM100.
         self._prefill_needs_fp32_state = sm_major < 10 or sm_major >= 12
+        prefill_params = (
+            inspect.signature(self._prefill_fn).parameters
+            if self._prefill_fn is not None
+            else {}
+        )
+        self._prefill_supports_inplace_state_indices = (
+            "state_indices" in prefill_params
+            and "output_state_indices" in prefill_params
+            and not self._prefill_needs_fp32_state
+        )
+        self._prefill_supports_log_gate = "gate_domain" in prefill_params
+        self._cp_seq_counts_cache: dict[tuple[int, int], frozenset[int]] = {}
         # The SM100 verify kernel indexes its intermediate-state workspace by
         # batch position, so it needs one with exactly B rows.
         self._verify_needs_exact_batch_workspace = sm_major >= 10
@@ -580,9 +593,55 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             if not output_fi.is_contiguous():
                 raise ValueError("FlashInfer GDN prefill output must be contiguous")
 
-        # g (alpha) and beta: [1, seq, HV] -> [seq, HV], float32 for FlashInfer
-        alpha_fi = torch.exp(g[0].to(torch.float32))
+        # g (alpha) and beta: [1, seq, HV] -> [seq, HV], float32 for FlashInfer.
+        # Pass log-domain g directly when supported to skip the exp() launch.
+        g_fi = g[0].to(torch.float32)
+        if not self._prefill_supports_log_gate:
+            g_fi = torch.exp(g_fi)
         beta_fi = beta[0].to(torch.float32)
+
+        cu_seqlens = query_start_loc.to(torch.int64)
+        num_seqs = int(cu_seqlens.shape[0]) - 1
+        num_heads_for_cp = max(q_fi.shape[1], num_v_heads)
+        # In-place slot-indexed prefill forces FlashInfer's non-CP kernel, which
+        # avoids gather/empty/scatter (1.19x-1.53x faster on non-CP batches and
+        # short prefills) while keeping CP for long few-sequence prefills.
+        can_use_inplace = (
+            self._prefill_supports_inplace_state_indices
+            and num_state_checkpoints == 0
+            and ssm_states.data_ptr() % _FLASHINFER_GDN_ALIGNMENT == 0
+            and (
+                not self._uses_cp_for_extend(num_seqs, num_heads_for_cp, q_fi.device)
+                or total_seq_len <= 2048
+            )
+        )
+        if can_use_inplace:
+            # Slot 0 is the padding sink; map <= 0 to -1 so FlashInfer skips it.
+            slot_idx = torch.where(cache_indices > 0, cache_indices, -1)
+            gate_kwargs = (
+                {"gate_domain": "log"} if self._prefill_supports_log_gate else {}
+            )
+            result = self._prefill_fn(
+                q=q_fi,
+                k=k_fi,
+                v=v_fi,
+                g=g_fi,
+                beta=beta_fi,
+                scale=None,
+                initial_state=ssm_states,
+                state_indices=slot_idx,
+                output_state=ssm_states,
+                output_state_indices=slot_idx,
+                output_final_state=True,
+                cu_seqlens=cu_seqlens,
+                use_qk_l2norm_in_kernel=False,
+                output=output_fi,
+                use_cp=False,
+                **gate_kwargs,
+            )
+            output_fi = result[0] if isinstance(result, tuple) else result
+            core_attn_out = output_fi.view(1, total_seq_len, num_v_heads, head_v_dim)
+            return core_attn_out, None, None
 
         ssm_cache_indices, live_rows, initial_state_fi = gather_pool_states(
             ssm_states, cache_indices
@@ -590,7 +649,6 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         initial_state_fi = initial_state_fi.to(
             self._prefill_state_dtype(initial_state_fi.dtype)
         )
-        cu_seqlens = query_start_loc.to(torch.int64)
 
         # Keep final state and checkpoints in the same kernel state dtype.
         state_checkpoints = (
@@ -604,7 +662,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             q=q_fi,
             k=k_fi,
             v=v_fi,
-            alpha=alpha_fi,
+            alpha=g_fi,
             beta=beta_fi,
             initial_state=initial_state_fi,
             cu_seqlens=cu_seqlens,
@@ -623,6 +681,19 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         # Match Triton's [1, checkpoints, H, V, K] intermediate-state layout.
         h = state_checkpoints.unsqueeze(0) if state_checkpoints is not None else None
         return core_attn_out, None, h
+
+    def _uses_cp_for_extend(
+        self, num_seqs: int, num_heads: int, device: torch.device
+    ) -> bool:
+        dev_idx = (
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
+        key = (num_heads, dev_idx)
+        cp_counts = self._cp_seq_counts_cache.get(key)
+        if cp_counts is None:
+            cp_counts = frozenset(_context_parallel_sequence_counts(num_heads, device))
+            self._cp_seq_counts_cache[key] = cp_counts
+        return num_seqs in cp_counts
 
     def _prefill_state_dtype(self, pool_state_dtype: torch.dtype) -> torch.dtype:
         if self._prefill_needs_fp32_state:
@@ -645,6 +716,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         checkpoint_every_n_tokens: int,
         use_cp: str | bool = "auto",
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        gate_kwargs = {"gate_domain": "log"} if self._prefill_supports_log_gate else {}
         return self._prefill_fn(
             q=q,
             k=k,
@@ -662,6 +734,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             checkpoint_cu_starts=checkpoint_cu_starts,
             checkpoint_every_n_tokens=checkpoint_every_n_tokens,
             use_cp=use_cp,
+            **gate_kwargs,
         )
 
     def prewarm_extend(
@@ -700,7 +773,9 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             v = torch.zeros(
                 (total, num_v_heads, head_v_dim), dtype=io_dtype, device=device
             )
-            alpha = torch.ones((total, num_v_heads), dtype=torch.float32, device=device)
+            alpha = (torch.zeros if self._prefill_supports_log_gate else torch.ones)(
+                (total, num_v_heads), dtype=torch.float32, device=device
+            )
             # extend() hands the kernel a gathered, contiguous state per sequence.
             initial_state = torch.zeros(
                 (num_seqs, num_v_heads, head_v_dim, head_k_dim),
