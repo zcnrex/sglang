@@ -9,9 +9,9 @@ Persistent Fused K1+K2+K3 Kernel for KDA.
 Fuses gate activation + cumsum + scaling (K1), intra sub-chunk Aqk/Akk (K2),
 and inter sub-chunk solve + merged inverse (K3) into a single persistent kernel.
 
-Grid: (NUM_SMS, 1, 1) — 148 persistent blocks, each loops over work units
+Grid: (min(num_sm, total_cgs), 1, 1) — persistent blocks, each loops over work units
   Total work units = (NT/4) * H * B, distributed round-robin across SMs
-  Block i processes work units i, i+NUM_SMS, i+2*NUM_SMS, ...
+  Block i processes work units i, i+gridDim.x, i+2*gridDim.x, ...
 Block: 1024 threads (32 warps), warp-specialized with setmaxnreg (all groups 4-aligned):
   Warps 0-15:  TMA+K1 fused (8×2, vec2, prefetch pipeline) – 4 WGs, 56 regs
   Warps 16-27: K2 MMA compute (10 active + 2 idle for WG alignment) – 3 WGs, 72 regs
@@ -70,7 +70,6 @@ K_DIM = 128
 K_PAD = 8
 K_STRIDE = K_DIM + K_PAD  # 136, padded row stride to avoid bank conflicts
 CHUNKS_PER_BLOCK = 4
-NUM_SMS = 148  # Persistent kernel: one resident block per SM
 
 NUM_K1_TMA_WARPS = 16  # Warps 0-15:  K1 compute (4 warpgroups, 8×2) -- TMA offloaded
 NUM_MMA_WARPS = (
@@ -406,7 +405,8 @@ def fused_kernel123(
     # Opaque asm barrier on work_id prevents MLIR LICM from hoisting
     # get_slice() and scalar layout invariants to the kernel prologue,
     # keeping register pressure < 64 and eliminating prologue spill.
-    for work_id in for_generate(block_id, total_cgs, NUM_SMS):
+    num_sms = cute.arch.grid_dim()[0]
+    for work_id in for_generate(block_id, total_cgs, num_sms):
         i_cg = cutlass.Int32(0)
         i_h = cutlass.Int32(0)
         i_b = cutlass.Int32(0)
@@ -1478,6 +1478,7 @@ def make_host_function(
     has_bias=False,
     use_safe_gate=False,
     varlen_pure=False,
+    num_sm=None,
 ):
     """
     `varlen_pure=True` asserts that all seq lengths in the batch are multiples
@@ -1486,6 +1487,13 @@ def make_host_function(
     Store row mask) are guaranteed to never fire and are dead-code eliminated
     at compile time. Caller's data layout is unchanged — this is a hint only.
     """
+    if num_sm is None:
+        import torch
+
+        num_sm = torch.cuda.get_device_properties(
+            torch.cuda.current_device()
+        ).multi_processor_count
+    _num_sms = num_sm
     _B, _NT, _H = B, NT, H
     _IS_VARLEN = 1 if is_varlen else 0
     _HAS_BIAS = 1 if has_bias else 0
@@ -1654,7 +1662,7 @@ def make_host_function(
             + 512
         )
 
-        _grid_x = min(NUM_SMS, _total_cgs_val)
+        _grid_x = min(_num_sms, _total_cgs_val)
 
         fused_kernel123(
             tma_atom_Q,

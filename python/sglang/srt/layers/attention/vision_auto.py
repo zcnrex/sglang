@@ -155,7 +155,11 @@ def candidate_backends(*, incumbent: str, head_dim: int) -> list[str]:
             names.append("fa3")
         if major in (9, 10, 12) and _fa4_available():
             names.append("fa4")
-        if (major, minor) in ((10, 0), (12, 0)) and _flashinfer_cudnn_available():
+        if (major, minor) in (
+            (10, 0),
+            (10, 3),
+            (12, 0),
+        ) and _flashinfer_cudnn_available():
             names.append("flashinfer_cudnn")
     return [name for name in names if name != incumbent]
 

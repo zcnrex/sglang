@@ -1039,7 +1039,13 @@ def k4_persistent_kernel(
         o_store_prod.tail()
 
 
-def make_host_fn(num_sm=148):
+def make_host_fn(num_sm=None):
+    if num_sm is None:
+        import torch
+
+        num_sm = torch.cuda.get_device_properties(
+            torch.cuda.current_device()
+        ).multi_processor_count
     _num_sm = num_sm
 
     @cute.jit
