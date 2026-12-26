@@ -322,11 +322,23 @@ class MegaMoeTunedForward:
             for key, value in knobs.items()
         }
 
+    def _all_ranks_ok(self, local_ok: bool) -> bool:
+        if self.bootstrap.world_size == 1:
+            return local_ok
+        import torch.distributed as dist
+
+        if not dist.is_initialized():
+            return local_ok
+        states = [None] * self.bootstrap.world_size
+        dist.all_gather_object(states, local_ok, group=self.bootstrap.process_group)
+        return all(states)
+
     def _prepare_profiles(self, mega, tensors, capacities: list[int]) -> None:
         num_experts = self.fleet_params.num_experts
         workspaces = {}
         profiles = []
         share = self._share_scratch and len(capacities) > 1
+        pending_err: Exception | None = None
         try:
             for capacity in capacities:
                 inputs = None
@@ -345,16 +357,36 @@ class MegaMoeTunedForward:
                 else:
                     workspace = mega.create_workspace(capacity, knobs=knobs)
                     workspaces[capacity] = workspace
-                    mega.warmup(_make_inputs(), workspace=workspace)
+                    try:
+                        ws_inputs = _make_inputs()
+                    except Exception as exc:
+                        pending_err = exc
+                        ws_inputs = None
+                    if not self._all_ranks_ok(pending_err is None):
+                        raise pending_err or RuntimeError(
+                            "MegaMoE profile input allocation failed on another EP rank"
+                        )
+                    mega.warmup(ws_inputs, workspace=workspace)
+                    del ws_inputs
                     inputs = None
             if share:
                 handles = _create_workspace_group(mega, profiles)
                 workspaces.update(zip(capacities, handles, strict=True))
                 for capacity, workspace in workspaces.items():
-                    inputs = _profile_inputs(tensors, capacity, num_experts)
-                    mega.warmup(inputs, workspace=workspace)
-                    del inputs
+                    try:
+                        ws_inputs = _profile_inputs(tensors, capacity, num_experts)
+                    except Exception as exc:
+                        pending_err = exc
+                        ws_inputs = None
+                    if not self._all_ranks_ok(pending_err is None):
+                        raise pending_err or RuntimeError(
+                            "MegaMoE profile input allocation failed on another EP rank"
+                        )
+                    mega.warmup(ws_inputs, workspace=workspace)
+                    del ws_inputs
         except Exception:
+            # Workspace destruction is an EP collective; all ranks enter here
+            # together once _all_ranks_ok reports a rank-local allocation error.
             for workspace in reversed(workspaces.values()):
                 workspace.destroy()
             raise
