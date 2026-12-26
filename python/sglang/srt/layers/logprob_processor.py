@@ -158,15 +158,26 @@ def get_top_logprobs(
 _TOKEN_ID_CACHE_MAX_ENTRIES = 1024
 _TOKEN_ID_CACHE_MAX_LEN = 256
 _DEVICE_TOKEN_ID_CACHE: OrderedDict[
-    Tuple[torch.device, Tuple[int, ...]], torch.Tensor
+    Tuple[torch.device, int, Tuple[int, ...]], torch.Tensor
 ] = OrderedDict()
 
 
-def _get_device_token_ids(token_ids: List[int], device: torch.device) -> torch.Tensor:
-    """Return a cached device int64 tensor for repeated small token-id lists."""
-    if device.type != "cuda" or len(token_ids) > _TOKEN_ID_CACHE_MAX_LEN:
+def _get_device_token_ids(
+    token_ids: List[int],
+    device: torch.device,
+    *,
+    allow_cache: bool = True,
+) -> torch.Tensor:
+    """Return a stream-scoped cached device int64 tensor for small token-id lists."""
+    if (
+        not allow_cache
+        or device.type != "cuda"
+        or len(token_ids) > _TOKEN_ID_CACHE_MAX_LEN
+        or torch.cuda.is_current_stream_capturing()
+    ):
         return async_h2d(token_ids, dtype=torch.long, device=device)
-    key = (device, tuple(token_ids))
+    stream_id = torch.cuda.current_stream(device).cuda_stream
+    key = (device, stream_id, tuple(token_ids))
     cached = _DEVICE_TOKEN_ID_CACHE.get(key)
     if cached is not None:
         _DEVICE_TOKEN_ID_CACHE.move_to_end(key)
@@ -184,9 +195,11 @@ def gather_token_id_logprobs(
     start: int,
     end: int,
     log_normalizer: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    *,
+    allow_cache: bool = True,
 ) -> torch.Tensor:
     """Gather one request's columns, normalizing only those if given raw logits."""
-    index = _get_device_token_ids(token_ids, logprobs.device)
+    index = _get_device_token_ids(token_ids, logprobs.device, allow_cache=allow_cache)
     rows = logprobs[start:end, index]
     if log_normalizer is not None:
         row_max, row_log_sum = log_normalizer
@@ -488,7 +501,14 @@ def get_token_ids_logprobs_chunk(
                 idx.extend(wanted)
         elif token_ids is not None and available_len > 0:
             rows = gather_token_id_logprobs(
-                logprobs, token_ids, pt, pt + available_len, log_normalizer
+                logprobs,
+                token_ids,
+                pt,
+                pt + available_len,
+                log_normalizer,
+                # Do not cache tensors allocated inside borrow_graph_pool: they
+                # must be released before the next graph replay.
+                allow_cache=not copy_to_pinned_cpu,
             )
             if copy_to_pinned_cpu:
                 val.append(async_d2h(rows))
@@ -1127,7 +1147,7 @@ class OutputLogprobProcessor:
         result = LogprobResult()
         if any(x > 0 for x in top_logprobs_nums):
             active_rows = [i for i, k in enumerate(top_logprobs_nums) if k > 0]
-            if len(active_rows) < len(top_logprobs_nums):
+            if len(active_rows) * 2 <= len(top_logprobs_nums):
                 active_idx = _get_device_token_ids(active_rows, logprobs.device)
                 active_ks = [top_logprobs_nums[i] for i in active_rows]
                 active_vals, active_idxs = get_top_logprobs(

@@ -33,6 +33,11 @@ def _mask_support_stats_kernel(
 
 def mask_support_stats(weights: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute per-row (support_mass float32, realized_lengths int32) in one read."""
+    if not weights.is_cuda or weights.ndim != 2 or weights.stride(1) != 1:
+        raise ValueError(
+            "weights must be a 2D CUDA tensor with contiguous last dim, "
+            f"got shape={tuple(weights.shape)} stride={weights.stride()}"
+        )
     rows, vocab_size = weights.shape
     device = weights.device
     support_mass = torch.empty((rows,), dtype=torch.float32, device=device)

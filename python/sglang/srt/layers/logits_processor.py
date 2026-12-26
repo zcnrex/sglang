@@ -2233,11 +2233,13 @@ class LogitsProcessor(nn.Module):
         multi_item_indices = torch.cat(all_tensors).to(device, non_blocking=True)
 
         # Extract hidden states at delimiter positions for multi-item scoring.
-        # Chunk large scoring batches so logits + log_softmax peak VRAM stays bounded.
+        # Honor SGLANG_LOGPROB_CHUNK_SIZE (0 = unchunked) and disable chunking
+        # across DP-attention / spanning VP replicas to match forward().
         num_items = multi_item_indices.shape[0]
-        chunk_size = envs.SGLANG_LOGPROB_CHUNK_SIZE.get()
-        if chunk_size <= 0:
-            chunk_size = 512
+        chunk_size = self.input_logprob_processor.logprobs_chunk_size
+        skip_chunking = self.do_tensor_parallel_all_gather_dp_attn or (
+            self._is_lm_head_vp(lm_head) and self._lm_head_vp_spans_replicas
+        )
 
         # Recalculate extend_logprob_pruned_lens_cpu to match delimiter counts per request
         pruned_lens = [len(t) for t in multi_item_delimiter_indices]
@@ -2253,7 +2255,12 @@ class LogitsProcessor(nn.Module):
         input_top_logprobs_val = None
         input_top_logprobs_idx = None
 
-        if num_items <= chunk_size or not hidden_states.is_cuda:
+        if (
+            skip_chunking
+            or chunk_size <= 0
+            or num_items <= chunk_size
+            or not hidden_states.is_cuda
+        ):
             sliced_hidden = hidden_states[multi_item_indices]
             sliced_logits = self._get_logits(sliced_hidden, lm_head, logits_metadata)
             sliced_logprobs = torch.nn.functional.log_softmax(sliced_logits, dim=-1)
@@ -2294,10 +2301,20 @@ class LogitsProcessor(nn.Module):
             for pl in pruned_lens:
                 req_starts.append(req_starts[-1] + pl)
 
-            for c_start in range(0, num_items, chunk_size):
+            # LoRA prepares separate routing metadata for each LM head pass.
+            use_lora_pass = hasattr(lm_head, "set_lm_head_pass")
+            for pass_idx, c_start in enumerate(range(0, num_items, chunk_size)):
                 c_end = min(c_start + chunk_size, num_items)
                 c_hidden = hidden_states[multi_item_indices[c_start:c_end]]
-                c_logits = self._get_logits(c_hidden, lm_head, logits_metadata)
+                if use_lora_pass:
+                    lm_head.set_lm_head_pass(pass_idx)
+                try:
+                    c_logits = self._get_logits(
+                        c_hidden, lm_head, logits_metadata, use_logits_buffer=False
+                    )
+                finally:
+                    if use_lora_pass:
+                        lm_head.reset_lm_head_pass()
                 c_logprobs = torch.nn.functional.log_softmax(c_logits, dim=-1)
                 del c_logits
 
