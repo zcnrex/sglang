@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import logging
 import math
-import weakref
 from copy import copy
 from functools import lru_cache
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
@@ -2242,7 +2241,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         """Hoist per-step FlashInfer QSA prefill metadata once across all QSA layers."""
         key = (device, num_valid_rows, page_size)
         cached = self._flashinfer_prefill_step_cache
-        if cached is not None and cached[0]() is forward_batch and cached[1] == key:
+        if cached is not None and cached[0] is metadata and cached[1] == key:
             return cached[2]
 
         extend_lens, sequence_lens = self._resolve_extend_seq_lens_cpu(
@@ -2315,14 +2314,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             qo_indptr,
             skip_zero_partial_tail,
         )
-        try:
-            self._flashinfer_prefill_step_cache = (
-                weakref.ref(forward_batch),
-                key,
-                state,
-            )
-        except TypeError:
-            self._flashinfer_prefill_step_cache = None
+        # Key by metadata (shared across breakable-graph static_forward_batch
+        # views) instead of forward_batch identity; cleared on every init_*.
+        self._flashinfer_prefill_step_cache = (metadata, key, state)
         return state
 
     @staticmethod
@@ -3863,7 +3857,7 @@ def prewarm_qsa_prefill_kernels(
     runs = 0
     for (nq, nkv, hd), _ in attn_geoms.items():
         scale = hd**-0.5
-        cu_1 = torch.tensor([0, 1], dtype=torch.int32, device=device)
+        cu_1 = torch.tensor([0, 1], dtype=torch.int64, device=device)
         for tq in _unique_qs(False):
             q, idx = _q_and_idx(tq, nq, hd)
             kf = torch.zeros((tq, nkv, hd), dtype=q_dtype, device=device)
@@ -3878,7 +3872,7 @@ def prewarm_qsa_prefill_kernels(
         vs = torch.zeros_like(ks)
         st = torch.zeros((2, slot_width), dtype=slot_dtype, device=device)
         sl = torch.ones((2,), dtype=torch.int32, device=device)
-        cu_2 = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+        cu_2 = torch.tensor([0, 1, 2], dtype=torch.int64, device=device)
         is_fp4_kv = getattr(
             getattr(pool, "full_kv_pool", pool), "quant_method", None
         ) is not None and isinstance(
@@ -3888,8 +3882,8 @@ def prewarm_qsa_prefill_kernels(
             q, idx = _q_and_idx(tq, nq, hd)
             if is_fp4_kv:
                 pk = torch.zeros((tq, nkv, hd), dtype=kv_dtype, device=device)
-                cu_k = torch.tensor([0, tq], dtype=torch.int32, device=device)
-                cu_q = torch.tensor([0, tq], dtype=torch.int32, device=device)
+                cu_k = torch.tensor([0, tq], dtype=torch.int64, device=device)
+                cu_q = torch.tensor([0, tq], dtype=torch.int64, device=device)
                 sl_q = torch.tensor([tq], dtype=torch.int32, device=device)
                 sparse_gqa_fwd_interface_triton_ck(
                     q, pk, torch.zeros_like(pk), idx, cu_q, cu_k, sl_q, scale, max_q=tq
