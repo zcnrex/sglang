@@ -948,7 +948,6 @@ def qsa_mqa_decode(
             min_scored_len=min_scored_len,
             rows_per_request=rows_per_request,
             num_query_heads=num_query_heads,
-            align_logits=_align_logits,
         )
     return torch_qsa_mqa_decode(
         q, k_cache, page_table, context_lens, max_model_len, score_scale

@@ -2145,9 +2145,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                     can_use_sparse_gqa_prefill_sm120,
                     sparse_gqa_prefill_sm120,
                 )
-                from sglang.srt.batch_invariant_ops import (
-                    is_batch_invariant_mode_enabled,
-                )
 
                 if (
                     not is_batch_invariant_mode_enabled()

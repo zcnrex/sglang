@@ -56,7 +56,7 @@ def is_qsa_fp8_decode_supported(
 ) -> bool:
     """Return whether Blackwell (SM100/SM103) FP8-KV sparse decode supports this batch."""
     cuda_arch = current_arch().cuda
-    if cuda_arch is None or cuda_arch.sm not in _SM100_103_CAPABILITIES:
+    if cuda_arch is None or cuda_arch.capability not in _SM100_103_CAPABILITIES:
         return False
     if not (q.is_cuda and k_buffer.is_cuda and v_buffer.is_cuda):
         return False
@@ -559,6 +559,11 @@ def qsa_sparse_fp8_decode_sm100(
     )
     if num_rows == 0 or selection_width <= 0:
         return torch.zeros(q.shape, dtype=q.dtype, device=q.device)
+    if not is_qsa_fp8_decode_supported(q, k_buffer, v_buffer):
+        raise ValueError(
+            "qsa_sparse_fp8_decode_sm100 requires SM100/SM103 CUDA tensors, "
+            "BF16 query [M >= 96, Hq, D], and 16-byte-aligned FP8 E4M3 K/V caches"
+        )
 
     out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
 
