@@ -98,14 +98,47 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         maybe_detect_nan(logits_output.next_token_logits, "sampler: model logits")
         if observer is not None and not observer.is_active(sampling_info):
             observer = None
-        observer_state = _adjust_before_watermark(
-            logits_output.next_token_logits, sampling_info, observer=observer
-        )
-
         watermark = (
             self.watermark.bind_sample(forward_batch)
             if self.watermark is not None
             else None
+        )
+        # Check before _adjust_before_watermark so full-vocab grammar mask
+        # allocation/H2D/apply are skipped when every row admits one token.
+        if (
+            watermark is None
+            and observer is None
+            and graph_token_ids is None
+            and not forward_batch.return_logprob
+            and not sampling_info.facts.custom_logit_processor
+            and not sampling_info.facts.sanitize
+            and sampling_info.sampling_mask_batch_indices is None
+            and sampling_info.grammars
+            and not (
+                sampling_info.penalties is not None
+                and sampling_info.penalties.has_min_new_tokens
+            )
+        ):
+            from sglang.srt.layers.sampler import Sampler
+
+            if type(self.sampler) is Sampler:
+                unique_ids = _try_unique_grammar_tokens(
+                    sampling_info, logits_output.next_token_logits
+                )
+                if unique_ids is not None:
+                    # Read score of forced token so non-finite rows remain detectable
+                    # while skipping full-vocab bitmask alloc/H2D/apply and softmax.
+                    forced_scores = logits_output.next_token_logits.gather(
+                        1, unique_ids.long().unsqueeze(1)
+                    )
+                    maybe_detect_inf(forced_scores, "sampler: unique grammar token")
+                    self.sampler._sync_token_ids_across_tp(unique_ids, sampling_info)
+                    if sampling_info.penalties is not None:
+                        sampling_info.penalties.commit(unique_ids)
+                    return unique_ids
+
+        observer_state = _adjust_before_watermark(
+            logits_output.next_token_logits, sampling_info, observer=observer
         )
         sampler_info = sampling_info
         logprob_logits = None
@@ -308,6 +341,43 @@ class VerifyStep(msgspec.Struct, frozen=True):
             uncommitted_output_ids=uncommitted_output_ids,
         )
         return verify_logits, sampling_info
+
+
+def _try_unique_grammar_tokens(
+    sampling_info: SamplingBatchInfo,
+    logits: torch.Tensor,
+) -> Optional[torch.Tensor]:
+    """Shortcut greedy decoding when every row's grammar allows exactly one token."""
+    grammars = sampling_info.grammars
+    if not grammars or not logits.is_cuda or logits.ndim != 2:
+        return None
+    forced_ids: List[int] = []
+    for g in grammars:
+        if g is None or g.finished or g.is_terminated():
+            return None
+        tid = None
+        if (
+            type(g).__name__ == "ReasonerGrammarObject"
+            and g.grammar is None
+            and not g._awaits_opener
+            and g._is_thinking()
+            and g.enable_token_filter
+            and not g._can_think_more()
+            and not g._can_complete_rejected_tool_start()
+        ):
+            tid = int(g.think_end_ids[g._matched_think_end_tokens])
+        elif type(g).__name__ == "OutlinesGrammar":
+            instr = g.guide.get_next_instruction(g.state)
+            if len(instr.tokens) == 1:
+                tid = int(instr.tokens[0])
+        if tid is None or not (0 <= tid < logits.shape[1]):
+            return None
+        forced_ids.append(tid)
+    if len(forced_ids) != logits.shape[0]:
+        return None
+    device = logits.device
+    ids_t = torch.tensor(forced_ids, dtype=torch.int32).to(device, non_blocking=True)
+    return ids_t
 
 
 def _adjust_before_watermark(

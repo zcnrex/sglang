@@ -397,6 +397,10 @@ class PenaltyRows:
         from the counts at its launch."""
         return dataclasses.replace(self)
 
+    @property
+    def has_min_new_tokens(self) -> bool:
+        return bool(self.kinds & _MIN_NEW_TOKENS)
+
     def _params(self, tables: PenaltyTables) -> _PenaltyParams:
         uses_min_new_tokens = bool(self.kinds & _MIN_NEW_TOKENS)
         return _PenaltyParams(

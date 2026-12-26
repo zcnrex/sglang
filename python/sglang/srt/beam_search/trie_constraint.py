@@ -304,6 +304,38 @@ class BeamTrieConstraint:
         mask[output_rows, child_codes] = True
         return mask
 
+    def _topk_sparse_level2(
+        self,
+        codebook_logits: torch.Tensor,
+        prefix_codes: torch.Tensor,
+        k: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Gather & deduplicate sorted legal child codes via fused Triton kernel."""
+        from sglang.kernels.ops.grammar.trie_mask import gather_sparse_prefix_logits
+
+        sparse = self.level2_sparse
+        assert sparse is not None
+        scores, codes, fallback = gather_sparse_prefix_logits(
+            codebook_logits,
+            prefix_codes,
+            sparse.keys,
+            sparse.offsets,
+            sparse.values,
+            sparse.max_children,
+            self.config.codebook_size,
+        )
+        width = scores.shape[1]
+        if width >= k:
+            v, rel_idx = torch.topk(scores, k, dim=-1, sorted=True)
+            t = codes.gather(1, rel_idx)
+        else:
+            v, rel_idx = torch.topk(scores, width, dim=-1, sorted=True)
+            t = codes.gather(1, rel_idx)
+            pad = k - width
+            v = torch.nn.functional.pad(v, (0, pad), value=-torch.inf)
+            t = torch.cat([t, fallback.expand(codebook_logits.shape[0], pad)], dim=1)
+        return v, t, fallback
+
     def _mask_sparse_level2_logits(
         self,
         logits: torch.Tensor,
@@ -403,22 +435,29 @@ class BeamTrieConstraint:
                         f"SID token range [{token_start}, {token_end})"
                     )
                 codebook_logits = x[:, token_start:token_end]
-            if sparse_cuda:
-                candidates, fallback = self._mask_sparse_level2_logits(
+            k = min(num_candidates, size)
+            if sparse_cuda and self.level2_sparse.max_children <= size // 4:
+                v, t, fallback = self._topk_sparse_level2(
                     codebook_logits,
                     prefix_codes[row_start - rows : row_start],
+                    k,
                 )
             else:
-                candidates = codebook_logits.masked_fill(
-                    ~row_masks,
-                    -torch.inf,
-                )
-                fallback = row_masks.to(torch.int64).argmax(
-                    dim=-1,
-                    keepdim=True,
-                )
-            k = min(num_candidates, size)
-            v, t = torch.topk(candidates, k, dim=-1)
+                if sparse_cuda:
+                    candidates, fallback = self._mask_sparse_level2_logits(
+                        codebook_logits,
+                        prefix_codes[row_start - rows : row_start],
+                    )
+                else:
+                    candidates = codebook_logits.masked_fill(
+                        ~row_masks,
+                        -torch.inf,
+                    )
+                    fallback = row_masks.to(torch.int64).argmax(
+                        dim=-1,
+                        keepdim=True,
+                    )
+                v, t = torch.topk(candidates, k, dim=-1)
             # Wide beams can retain score-dead (-inf) candidates. Keep their
             # token IDs on-trie so a later decode never indexes an empty prefix.
             t = torch.where(torch.isneginf(v), fallback, t)

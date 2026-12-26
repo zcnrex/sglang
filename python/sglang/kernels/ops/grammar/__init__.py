@@ -14,6 +14,7 @@ _TRITON_KERNELS = [
     ("token_filter_ops", "set_token_filter_triton"),
     ("trie_mask", "materialize_sparse_mask"),
     ("trie_mask", "mask_sparse_prefix_logits"),
+    ("trie_mask", "gather_sparse_prefix_logits"),
 ]
 for _mod, _fn in _TRITON_KERNELS:
     register_op(f"grammar.{_fn}", KernelBackend.TRITON, module=_mod)
