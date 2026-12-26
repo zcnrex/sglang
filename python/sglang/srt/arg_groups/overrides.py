@@ -1882,6 +1882,7 @@ def _mla_kv_cache_dtype_checks(view: Any) -> dict:
                 "bf16",
                 "bfloat16",
                 "fp8_e4m3",
+                "fp8_e5m2",
                 "nvfp4",
                 "fp4_mx_block16",
             ]

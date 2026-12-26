@@ -244,6 +244,33 @@ def varlen_absorbed_extend_may_run(
 # FlashInfer's non-persistent CuTeDSL MLA (mla_decode.py) rejects grid.y > 65535; drop once it no longer does.
 _VARLEN_MLA_GRID_Y_MAX = 65535
 _VARLEN_MLA_Q_TILE_ROWS = 128
+# Bounded upper-bound ladder for CuTeDSL variable-Q seq_len_q specializations so
+# varying prompt lengths inside one graph bucket do not trigger per-length JITs.
+_VARLEN_MLA_CUTE_DSL_Q_BUCKETS = (
+    1,
+    2,
+    4,
+    8,
+    16,
+    32,
+    64,
+    128,
+    256,
+    512,
+    1024,
+    2048,
+    4096,
+    8192,
+    16384,
+    32768,
+)
+
+
+def _bucket_varlen_max_q_len(max_q_len: int) -> Optional[int]:
+    for bucket in _VARLEN_MLA_CUTE_DSL_Q_BUCKETS:
+        if max_q_len <= bucket:
+            return bucket
+    return None
 
 
 def varlen_absorbed_launch_fits(
@@ -251,6 +278,42 @@ def varlen_absorbed_launch_fits(
 ) -> bool:
     q_tiles = triton.cdiv(max_q_len * num_heads, _VARLEN_MLA_Q_TILE_ROWS)
     return batch_size * q_tiles <= _VARLEN_MLA_GRID_Y_MAX
+
+
+def varlen_absorbed_workspace_fits(
+    batch_size: int,
+    max_q_len: int,
+    num_heads: int,
+    kv_lora_rank: int,
+    workspace_size_bytes: int,
+    num_sms: int,
+    total_q_tokens: Optional[int] = None,
+) -> bool:
+    """Whether CuTeDSL split-KV partials fit inside ``workspace_size_bytes``.
+
+    FlashInfer may pick ``split_kv`` using either rectangular ``max_q_len`` or
+    compact token density, while allocating scratch for the rectangular
+    ``[B, max(H, 128), max_q_len, split_kv, D + 1]`` FP32 partial tensor.
+    """
+    if batch_size <= 0 or max_q_len <= 0 or num_sms <= 0:
+        return False
+    eff_q_for_splits = (
+        max(1, total_q_tokens // batch_size) if total_q_tokens is not None else 1
+    )
+    compact_split_kv = min(
+        max(1, num_sms // batch_size // (eff_q_for_splits * 2)),
+        32,
+    )
+    rect_split_kv = min(
+        max(1, num_sms // batch_size // (max_q_len * 2)),
+        32,
+    )
+    split_kv = max(compact_split_kv, rect_split_kv)
+    if split_kv <= 1:
+        return True
+    workspace_rows = max(num_heads, 128)
+    needed = batch_size * workspace_rows * max_q_len * split_kv * (kv_lora_rank + 1) * 4
+    return needed <= workspace_size_bytes
 
 
 @dataclass
@@ -264,6 +327,7 @@ class TRTLLMMLAPrefillMetadata:
     block_kv_indices: Optional[torch.Tensor] = None
     seq_lens_k: Optional[torch.Tensor] = None
     max_seq_len_k: Optional[int] = None
+    varlen_max_q_len: Optional[int] = None
 
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
@@ -349,12 +413,16 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             backend = "cute-dsl"
         self.backend = backend
         self.data_type = model_runner.kv_cache_dtype
-        # Require both the pre-load config decision and the resolved runtime
-        # dtype to be supported.
-        self._varlen_absorbed_arch_dtype_ok = configured_varlen_absorbed_mla_supported(
-            get_model().kv_cache_dtype, config.dtype
-        ) and varlen_absorbed_mla_supported(self.data_type)
         self.q_data_type = model_runner.dtype
+        # Require BF16 compute dtype (ConcatMlaAbsorbQKernel requires BF16 for
+        # standard 512+64 MLA dims) plus supported arch and KV cache dtypes.
+        self._varlen_absorbed_arch_dtype_ok = (
+            self.q_data_type == torch.bfloat16
+            and configured_varlen_absorbed_mla_supported(
+                get_model().kv_cache_dtype, config.dtype
+            )
+            and varlen_absorbed_mla_supported(self.data_type)
+        )
         # Prebuild: the first zero-KV prefix chunk otherwise JITs ~6s mid-serving.
         _jit_fixup_module(self.q_data_type)
         self.page_size = model_runner.page_size
@@ -377,16 +445,27 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
                     device=model_runner.device,
                 ),
             )
-        self._varlen_absorbed_workspace_buffer = (
-            _get_varlen_absorbed_workspace_buffer(
-                self.workspace_size, model_runner.device
-            )
-            if self.owns_varlen_absorbed_extend
+        prefill_backend_str = model_runner.prefill_attention_backend_str
+        serves_prefill = (
+            not self.skip_prefill
+            and self.owns_varlen_absorbed_extend
+            and prefill_backend_str in (None, "trtllm_mla")
+        )
+        self._serves_varlen_absorbed_extend = (
+            serves_prefill
             and self._varlen_absorbed_arch_dtype_ok
             and varlen_absorbed_extend_may_run(
                 get_exec().graph.cuda_graph_config, get_parallel().dcp_enabled
             )
-            else None
+        )
+        # Defer allocation until the first eligible breakable prefill is prepared
+        # so decode-only or non-varlen runs avoid the persistent workspace cost.
+        self._varlen_absorbed_workspace_buffer: Optional[torch.Tensor] = None
+        self._num_sms = (
+            torch.cuda.get_device_properties(model_runner.device).multi_processor_count
+            if torch.cuda.is_available()
+            and torch.device(model_runner.device).type == "cuda"
+            else 0
         )
 
         self._multi_ctas_kv_counter_buffer = (
@@ -944,16 +1023,38 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
 
             # A captured graph forces MLA on a genuine extend; absorbed MLA over a
             # ragged q avoids the FlashInfer fallback's whole-KV-pool conversion.
+            max_seq_len = max(forward_batch.extend_seq_lens_cpu)
+            total_q_tokens = sum(forward_batch.extend_seq_lens_cpu)
+            uses_cutedsl_varlen = self.backend != "trtllm-gen" or (
+                64 < self.num_q_heads < 128
+            )
+            dispatch_max_q_len = (
+                _bucket_varlen_max_q_len(max_seq_len)
+                if uses_cutedsl_varlen
+                else max_seq_len
+            )
             use_varlen_absorbed = (
                 is_in_breakable_cuda_graph()
-                and self._varlen_absorbed_workspace_buffer is not None
+                and self._serves_varlen_absorbed_extend
                 and forward_batch.spec_info is None
+                and dispatch_max_q_len is not None
                 and (
-                    self.backend == "trtllm-gen"
-                    or varlen_absorbed_launch_fits(
-                        batch_size=forward_batch.batch_size,
-                        max_q_len=max(forward_batch.extend_seq_lens_cpu),
-                        num_heads=self.num_q_heads,
+                    not uses_cutedsl_varlen
+                    or (
+                        varlen_absorbed_launch_fits(
+                            batch_size=forward_batch.batch_size,
+                            max_q_len=dispatch_max_q_len,
+                            num_heads=self.num_q_heads,
+                        )
+                        and varlen_absorbed_workspace_fits(
+                            batch_size=forward_batch.batch_size,
+                            max_q_len=dispatch_max_q_len,
+                            num_heads=self.num_q_heads,
+                            kv_lora_rank=self.kv_lora_rank,
+                            workspace_size_bytes=self.workspace_size,
+                            num_sms=self._num_sms,
+                            total_q_tokens=total_q_tokens,
+                        )
                     )
                 )
             )
@@ -976,7 +1077,6 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
                     torch.cumsum(seq_lens, dim=0),
                 )
             ).int()
-            max_seq_len = max(forward_batch.extend_seq_lens_cpu)
             self.forward_prefill_metadata = TRTLLMMLAPrefillMetadata(
                 max_seq_len,
                 cum_seq_lens_q,
@@ -985,6 +1085,12 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             )
 
             if use_varlen_absorbed:
+                if self._varlen_absorbed_workspace_buffer is None:
+                    self._varlen_absorbed_workspace_buffer = (
+                        _get_varlen_absorbed_workspace_buffer(
+                            self.workspace_size, forward_batch.seq_lens.device
+                        )
+                    )
                 # Paged KV spans prefix + extend. seq_lens_cpu is a host tensor, so
                 # .max() is not a device sync.
                 bs = forward_batch.batch_size
@@ -1006,6 +1112,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
                 )
                 self.forward_prefill_metadata.seq_lens_k = seq_lens_k.to(torch.int32)
                 self.forward_prefill_metadata.max_seq_len_k = max_seq_k
+                self.forward_prefill_metadata.varlen_max_q_len = dispatch_max_q_len
         elif (
             forward_batch.forward_mode.is_decode_or_idle()
             or forward_batch.forward_mode.is_target_verify()
@@ -1285,7 +1392,14 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         #   stores FP8-quantized values, to compensate for the quantization scaling.
         #   For BF16/FP16 KV cache, k_scale must be 1.0 since values are unscaled.
         # - softmax_scale: Attention softmax scaling = 1/sqrt(head_dim), pre-computed as layer.scaling
-        bmm1_scale = self._compute_decode_bmm1_scale(layer)
+        # store_mla() / _write_mla_kv_buffer() cast latent KV rows directly to
+        # FP8 without dividing by checkpoint k_scale_float, so the variable-Q
+        # absorbed prefill path must apply only layer.scaling.
+        bmm1_scale = (
+            layer.scaling
+            if cum_seq_lens_q is not None
+            else self._compute_decode_bmm1_scale(layer)
+        )
         seq_lens_i32 = (
             seq_lens if seq_lens.dtype == torch.int32 else seq_lens.to(torch.int32)
         )
@@ -1938,7 +2052,11 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
                 max_seq_len=_pm.max_seq_len_k,
                 layer=layer,
                 cum_seq_lens_q=_pm.cum_seq_lens,
-                max_q_len=_pm.max_seq_len,
+                max_q_len=(
+                    _pm.varlen_max_q_len
+                    if _pm.varlen_max_q_len is not None
+                    else _pm.max_seq_len
+                ),
             )
             return raw_out.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
