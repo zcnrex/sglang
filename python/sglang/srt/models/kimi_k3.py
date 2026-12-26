@@ -218,7 +218,7 @@ _K3_TGV_M_RANGES = {
 
 # Fixed TGV tactics measured on GB300 at TP8 verify rows.
 _K3_GB300_TGV_M_RANGES = {
-    (6144, 7168): ((72, 96, 24),),  # KDA fused qkvg
+    (6144, 7168): ((65, 96, 24),),  # KDA fused qkvg
     (2112, 7168): ((72, 120, 21), (132, 132, 23), (156, 240, 23), (264, 288, 24)),
     (1536, 7168): ((72, 192, 21), (240, 288, 23)),  # MLA output gate
     (7168, 1536): ((72, 84, 24),),  # KDA / MLA o_proj

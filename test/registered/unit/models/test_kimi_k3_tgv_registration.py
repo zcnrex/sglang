@@ -30,6 +30,28 @@ class TestKimiK3TgvRegistration(CustomTestCase):
         ):
             self.assertIsNone(kimi_k3._register_k3_tgv_m_ranges())
 
+    def test_kda_projection_tactics_at_the_small_batch_boundary(self):
+        shape = (6144, 7168)
+        ranges = (
+            *kimi_k3._K3_TGV_M_RANGES[shape],
+            *kimi_k3._K3_GB300_TGV_M_RANGES[shape],
+        )
+        # A matching None entry keeps the default ladder. No match lets
+        # the normal GEMM heuristic decide.
+        for rows, expected in (
+            (64, [None]),
+            (65, [24]),
+            (70, [24]),
+            (71, [24]),
+            (72, [24]),
+            (96, [24]),
+            (97, []),
+        ):
+            with self.subTest(rows=rows):
+                self.assertEqual(
+                    [t for lo, hi, t in ranges if lo <= rows <= hi], expected
+                )
+
     def test_cuda_registers_the_measured_ranges(self):
         for device_sm, expected in (
             (100, [kimi_k3._K3_TGV_M_RANGES]),
