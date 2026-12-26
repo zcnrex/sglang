@@ -20,6 +20,9 @@ def _args(**kw):
         speculative_algorithm="DSPARK",
         enable_mixed_chunk=True,
         attn_dp_size=1,
+        attn_cp_size=1,
+        enable_lora=False,
+        device="cuda",
         ep_join_mode=None,
         pp_size=1,
         enable_decoder_swa_bounded_replay=False,
@@ -42,6 +45,9 @@ def _args(**kw):
         (_args(enable_mixed_chunk=False), "mixed chunk disabled"),
         (_args(attn_dp_size=2), "DP attention"),
         (_args(pp_size=2), "pipeline parallelism"),
+        (_args(attn_cp_size=2), "context parallelism"),
+        (_args(enable_lora=True), "LoRA"),
+        (_args(device="npu"), "Ascend NPU"),
         (_args(enable_decoder_swa_bounded_replay=True), "decoder SWA bounded replay"),
         (_args(enable_two_batch_overlap=True), "two-batch overlap"),
         (_args(dsv4_attn_backend="trtllm"), "--dsv4-attn-backend"),
@@ -76,6 +82,15 @@ def test_hybrid_linear_attn_target():
     ):
         assert not verify_merged_mixed_enabled(_args(), hybrid_linear_attn=True)
     assert "hybrid linear-attention" in warn.call_args.args[0]
+
+
+def test_mrope_model():
+    with (
+        envs.SGLANG_ENABLE_MIXED_PREFILL_SPEC_COORDINATION.override(True),
+        mock.patch("sglang.srt.arg_groups.validation_hook.print_warning_once") as warn,
+    ):
+        assert not verify_merged_mixed_enabled(_args(), model_is_mrope=True)
+    assert "mRoPE" in warn.call_args.args[0]
 
 
 def test_flag_off_is_upstream():

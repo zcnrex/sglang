@@ -1461,6 +1461,11 @@ class SchedulerBatchResultProcessor:
         r_pre.next_token_ids = result.next_token_ids[:n]
         r_pre.accept_lens = r_pre.block_accept_lens = r_pre.cap_lens = None
         self.process_batch_result_prefill(pre, r_pre)
+        # Ensure deferred capture objects finalized on prefill are not finalized again.
+        if r_pre.routed_experts_output is None:
+            result.routed_experts_output = None
+        if r_pre.indexer_topk_output is None:
+            result.indexer_topk_output = None
 
         dec = copy.copy(batch)
         dec.reqs = batch.reqs[n:]

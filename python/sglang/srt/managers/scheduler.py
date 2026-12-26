@@ -1753,6 +1753,7 @@ class Scheduler(
             verify_merged_mixed_enabled(
                 self.server_args,
                 hybrid_linear_attn=mambaish_config(self.model_config) is not None,
+                model_is_mrope=self.model_config.model_is_mrope,
             )
             and self.is_mixed_chunk
         )
@@ -5841,6 +5842,14 @@ class Scheduler(
         num_mixed_decode_tokens = (
             len(running_batch.reqs) * self.mixed_tokens_per_running_row
             if self.is_mixed_chunk
+            and (
+                not self.verify_merged_mixed
+                or (
+                    not running_batch.is_empty()
+                    and all(r.beam_group is None for r in running_batch.reqs)
+                    and self._verify_merged_batches_eligible(running_batch)
+                )
+            )
             else 0
         )
 
@@ -6218,13 +6227,42 @@ class Scheduler(
 
         return new_batch
 
-    def _mix_prefill_with_running(
-        self, *, new_batch: ScheduleBatch, running_batch: ScheduleBatch
-    ) -> ScheduleBatch:
+    def _verify_merged_batches_eligible(self, *batches: ScheduleBatch) -> bool:
         from sglang.srt.sampling.penalties import uses_penalty
         from sglang.srt.sampling.watermarking.runtime import watermark_request_enabled
 
+        if (
+            self.ngram_embedding_manager.engram_hasher is not None
+            or self.model_config.model_is_mrope
+        ):
+            return False
         features = get_exec().features
+        return not any(
+            b.has_grammar
+            or (b.sampling_info is not None and b.sampling_info.facts.edits_logits)
+            or any(
+                r.return_sampling_mask
+                or r.return_logprob
+                or r.custom_logit_processor is not None
+                or r.sampling_params.logit_bias is not None
+                or uses_penalty(r.sampling_params)
+                or r.multimodal_inputs is not None
+                or (
+                    features.enable_watermark
+                    and (
+                        watermark_request_enabled(r.sampling_params)
+                        or features.watermark_default_enabled
+                        or features.watermark_enforce_all
+                    )
+                )
+                for r in b.reqs
+            )
+            for b in batches
+        )
+
+    def _mix_prefill_with_running(
+        self, *, new_batch: ScheduleBatch, running_batch: ScheduleBatch
+    ) -> ScheduleBatch:
         if (
             self.is_mixed_chunk
             and not running_batch.is_empty()
@@ -6235,42 +6273,13 @@ class Scheduler(
             # Prefill-only (scoring, max_new_tokens=0) rows must stay in an
             # is_prefill_only batch; mixing would sample them.
             and not any(r.is_prefill_only for r in new_batch.reqs)
-            # Logits-editing stages (grammar masks, custom logit processors,
-            # penalties incl. min_new_tokens, logit bias, watermarking, NaN
-            # sanitization), sampling-mask capture, logprob requests, and
-            # Engram targets (whose extend commits the full W-token window
-            # before acceptance) are excluded from verify-merged mixed steps.
-            # Check request fields directly because new_batch.sampling_info
-            # has not been constructed yet.
+            # Logits-editing stages, sampling-mask capture, logprob requests,
+            # multimodal inputs, mRoPE models, and Engram targets are excluded
+            # from verify-merged mixed steps. Check request fields directly
+            # because new_batch.sampling_info has not been constructed yet.
             and not (
                 self.verify_merged_mixed
-                and (
-                    self.ngram_embedding_manager.engram_hasher is not None
-                    or any(
-                        b.has_grammar
-                        or (
-                            b.sampling_info is not None
-                            and b.sampling_info.facts.edits_logits
-                        )
-                        or any(
-                            r.return_sampling_mask
-                            or r.return_logprob
-                            or r.custom_logit_processor is not None
-                            or r.sampling_params.logit_bias is not None
-                            or uses_penalty(r.sampling_params)
-                            or (
-                                features.enable_watermark
-                                and (
-                                    watermark_request_enabled(r.sampling_params)
-                                    or features.watermark_default_enabled
-                                    or features.watermark_enforce_all
-                                )
-                            )
-                            for r in b.reqs
-                        )
-                        for b in (new_batch, running_batch)
-                    )
-                )
+                and not self._verify_merged_batches_eligible(new_batch, running_batch)
             )
         ):
             finishing_reqs = self._reqs_finishing_inflight(running_batch)

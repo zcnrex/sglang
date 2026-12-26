@@ -1318,6 +1318,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             speculative_num_draft_tokens=int(self.verify_num_draft_tokens),
             new_seq_lens=new_seq_lens,
             extend_input_len_per_req=extend_lens_list[:n_pre],
+            routed_experts_output=target_out.routed_experts_output,
+            indexer_topk_output=target_out.indexer_topk_output,
         )
 
     def _prepare_mixed_tail(

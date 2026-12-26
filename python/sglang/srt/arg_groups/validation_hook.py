@@ -395,7 +395,10 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
 
 
 def verify_merged_mixed_enabled(
-    server_args: Any, *, hybrid_linear_attn: bool = False
+    server_args: Any,
+    *,
+    hybrid_linear_attn: bool = False,
+    model_is_mrope: bool = False,
 ) -> bool:
     """Whether mixed steps run DSPARK's verify-merged path.
 
@@ -416,9 +419,14 @@ def verify_merged_mixed_enabled(
             ("mixed chunk disabled", not cfg.enable_mixed_chunk),
             ("DP attention", attn_dp_enabled_of(cfg)),
             ("pipeline parallelism", cfg.pp_size > 1),
+            ("context parallelism", cfg.attn_cp_size > 1),
+            ("LoRA", cfg.enable_lora),
+            ("Ascend NPU", cfg.device == "npu"),
             # The mixed forward is a plain extend: it fills no per-draft
             # linear-attention states for the verify commit to read.
             ("a hybrid linear-attention target", hybrid_linear_attn),
+            # Mixed forwards clear spec_info and unsliced multimodal_inputs.
+            ("an mRoPE model", model_is_mrope),
             ("decoder SWA bounded replay", cfg.enable_decoder_swa_bounded_replay),
             ("two-batch overlap", cfg.enable_two_batch_overlap),
             # Chunked-prefix replay indexes by the tails' upper-bound prefix lengths.
