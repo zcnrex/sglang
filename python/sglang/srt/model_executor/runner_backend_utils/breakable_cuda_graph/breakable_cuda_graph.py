@@ -80,6 +80,8 @@ def _upload_cuda_graph_segment(graph: Any, stream: Any) -> bool:
             return False
         checkCudaErrors(rt.cudaGraphUpload(graph_exec, stream.cuda_stream))
     except RuntimeError as exc:
+        # Clear sticky recoverable CUDA error before falling back to lazy upload.
+        rt.cudaGetLastError()
         logger.warning("Skipping breakable CUDA graph segment pre-upload: %s", exc)
         return False
     return True
@@ -657,6 +659,7 @@ class BreakableCUDAGraphCapture:
             exc_info is None
             and _is_cuda
             and rt is not None
+            and isinstance(graph, torch.cuda.CUDAGraph)
             and self.cuda_graph._deduped_cuda_graph is None
             and self.cuda_graph._hicache_graph_events is None
         ):
