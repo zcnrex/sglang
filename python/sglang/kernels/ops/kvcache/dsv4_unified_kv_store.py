@@ -31,7 +31,7 @@ def _swa_scatter_kernel(
     HAS_FINAL: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     if row >= n_rows:
         return
     pos = tl.load(positions_ptr + row)
@@ -39,7 +39,8 @@ def _swa_scatter_kernel(
         fp = tl.load(final_pos_ptr + row)
         if pos <= fp - win:
             return
-    s = tl.load(state_slot_ptr + row)
+    # int64: slot * ring_stride * D can exceed int32 range on >2 GiB pools.
+    s = tl.load(state_slot_ptr + row).to(tl.int64)
     loc = s * ring_stride + (pos % ring_stride)
     offs = tl.arange(0, BLOCK_D)
     mask = offs < D
@@ -140,7 +141,7 @@ def _scatter_loc_kernel(
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     if row >= n_rows:
         return
     loc = tl.load(loc_ptr + row).to(tl.int64)

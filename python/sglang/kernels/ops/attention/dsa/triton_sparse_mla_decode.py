@@ -264,7 +264,7 @@ def triton_sparse_mla_decode_splitk(
                     optimize_gfx950_fp8
                     and fused_num_warps == 2
                     and topk >= 2048
-                    and _page_offsets_fit_i32(kv.shape[0], kv_dim)
+                    and _page_offsets_fit_i32(kv.shape[0], kv_row_stride)
                 ),
                 lse_out_ptr=lse,
                 STORE_LSE=return_lse,

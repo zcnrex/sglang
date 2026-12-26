@@ -53,7 +53,7 @@ def _store_nvfp4_kv_kernel(
     STORE_LINEAR: tl.constexpr,
     STORE_NATIVE: tl.constexpr,
 ):
-    token_idx = tl.program_id(0)
+    token_idx = tl.program_id(0).to(tl.int64)
     head_idx = tl.program_id(1)
     slot = tl.load(loc + token_idx * loc_stride).to(tl.int64)
 
@@ -196,7 +196,7 @@ def _move_nvfp4_native_scales_kernel(
     page_size: tl.constexpr,
     BLOCK_SCALE: tl.constexpr,
 ):
-    move_idx = tl.program_id(0)
+    move_idx = tl.program_id(0).to(tl.int64)
     head_idx = tl.program_id(1)
     target = tl.load(tgt_loc + move_idx).to(tl.int64)
     source = tl.load(src_loc + move_idx).to(tl.int64)

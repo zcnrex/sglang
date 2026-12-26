@@ -1798,7 +1798,7 @@ def _triton_sparse_mla_fwd_splitk(
             fused_num_warps = _gfx950_sparse_mla_num_warps(base_ctas, 1, num_cu)
         # i32 page offsets are correct whenever they fit; the rest is a tuning
         # gate, since narrowing only paid off in this configuration.
-        i32_page_safe = _page_offsets_fit_i32(kv.shape[0], kv_dim)
+        i32_page_safe = _page_offsets_fit_i32(kv.shape[0], kv_row_stride)
         i32_page_tuned = optimize_gfx950_fp8 and fused_num_warps == 2 and topk >= 2048
         fused_pipe_stages = 1 if use_topk_length else 3
         # Direct-to-LDS staging of the gathered KV operand is a loss for the
@@ -1859,7 +1859,7 @@ def _triton_sparse_mla_fwd_splitk(
 
     # Partial-loop shape specialisations. Only the measured decode plan opts in,
     # so every legacy caller keeps its current lowering (and compile-cache key).
-    split_i32_page = decode_tuned and _page_offsets_fit_i32(kv.shape[0], kv_dim)
+    split_i32_page = decode_tuned and _page_offsets_fit_i32(kv.shape[0], kv_row_stride)
     split_dense_tiles = decode_tuned and topk % BLOCK_K == 0
     # 256-wide value groups: fewer loads per gathered row; measured a win only
     # at a two-deep pipeline.

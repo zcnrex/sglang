@@ -17,7 +17,7 @@ def transform_index_page_table_dcp_kernel(
     TOPK: tl.constexpr,
     BLOCK_TOPK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, BLOCK_TOPK)
     slots = tl.load(
         page_table_ptr + row * row_stride + offsets, mask=offsets < TOPK, other=-1
@@ -63,7 +63,7 @@ def prepare_trtllm_nope_sparse_metadata_kernel(
     TOPK: tl.constexpr,
     BLOCK_TOPK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, BLOCK_TOPK)
     valid = offsets < TOPK
     indices = tl.load(
@@ -144,7 +144,7 @@ def transform_index_page_table_decode_kernel(
     page_table_row_stride: tl.constexpr,
 ):
     TOPK: tl.constexpr = 2048
-    req_id = tl.program_id(0)
+    req_id = tl.program_id(0).to(tl.int64)
     page_table_ptr = page_table_ptr + req_id * page_table_row_stride
     topk_indices_ptr = topk_indices_ptr + req_id * TOPK
     result_ptr = result_ptr + req_id * TOPK
@@ -177,7 +177,7 @@ def transform_index_page_table_decode_tiled_kernel(
     two. k-pool widths are not: `index_topk + index_kpool - 1` is 2051 for
     GLM-5.3-Flash. Tile the row instead and carry the strides explicitly.
     """
-    req_id = tl.program_id(0)
+    req_id = tl.program_id(0).to(tl.int64)
     topk_offsets = tl.program_id(1) * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
     in_row = topk_offsets < TOPK
 
@@ -230,7 +230,7 @@ def transform_index_page_table_prefill_kernel(
     # Grid axis 1 spans the batch-max extend len; fully-masked blocks store nothing.
     if query_start + tl.program_id(1) * BLOCK_Q >= query_end:
         return
-    token_indices = query_start + query_offsets
+    token_indices = (query_start + query_offsets).to(tl.int64)
     mask = (token_indices[:, None] < query_end) & (topk_offsets[None, :] < TOPK)
 
     loaded_topk_indices = tl.load(
