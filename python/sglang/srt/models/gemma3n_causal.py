@@ -87,11 +87,17 @@ class Gemma3nTextMLP(nn.Module):
         # Use proper GELU with tanh approximation as specified
         self.act_fn = GeluAndMul()
         self.activation_sparsity = activation_sparsity
-        self.register_buffer(
-            "target_sparsity_tensor",
-            torch.tensor(self.activation_sparsity, dtype=torch.float32),
-            persistent=False,
-        )  # moved from _gaussian_topk for cuda graph
+        if self.activation_sparsity > 0.0:
+            # Precompute the Gaussian quantile once instead of constructing a
+            # Normal distribution and evaluating icdf on every forward pass.
+            std_multiplier = torch.distributions.normal.Normal(0, 1).icdf(
+                torch.tensor(self.activation_sparsity, dtype=torch.float32)
+            )
+            self.register_buffer(
+                "std_multiplier",
+                std_multiplier,
+                persistent=False,
+            )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
@@ -111,9 +117,7 @@ class Gemma3nTextMLP(nn.Module):
         return x
 
     def _gaussian_topk(self, inputs: torch.Tensor) -> torch.Tensor:
-        normal_dist = torch.distributions.normal.Normal(0, 1)
-        std_multiplier = normal_dist.icdf(self.target_sparsity_tensor)
-        std_multiplier = std_multiplier.type(inputs.dtype)
+        std_multiplier = self.std_multiplier.type(inputs.dtype)
         inputs_mean = torch.mean(inputs, dim=-1, keepdim=True)
         inputs_std = torch.std(inputs, dim=-1, keepdim=True, unbiased=False)
         cutoff_x = inputs_mean + inputs_std * std_multiplier

@@ -497,9 +497,14 @@ class Gemma4VisionPooler(nn.Module):
         kernel_idxs = torch.div(clamped_positions, k, rounding_mode="floor")
         kernel_idxs = kernel_idxs[..., 0] + (max_x // k) * kernel_idxs[..., 1]
 
-        weights = F.one_hot(kernel_idxs.long(), length).float() / k_squared
-        output = weights.transpose(1, 2).to(x.dtype) @ x
-        mask = torch.logical_not((weights == 0).all(dim=1))
+        idx = kernel_idxs.long()
+        # Accumulate directly by bin instead of materializing a [B, N, length]
+        # one-hot weight matrix for a dense matmul.
+        output = x.new_zeros((x.shape[0], length, x.shape[-1]), dtype=torch.float32)
+        output.scatter_add_(1, idx.unsqueeze(-1).expand(-1, -1, x.shape[-1]), x.float())
+        output = (output * (1.0 / k_squared)).to(x.dtype)
+        mask = torch.zeros((x.shape[0], length), dtype=torch.bool, device=x.device)
+        mask.scatter_(1, idx, True)
         return output, mask
 
     def forward(

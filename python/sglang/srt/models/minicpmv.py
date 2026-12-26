@@ -332,20 +332,14 @@ class Resampler2_5(BaseResampler):
         max_patch_len = patch_len.max().item()
         assert isinstance(max_patch_len, int)
 
-        key_padding_mask = torch.zeros(
-            (bs, max_patch_len), dtype=torch.bool, device=device
-        )
-
-        pos_embed = []
-        for i in range(bs):
-            tgt_h, tgt_w = tgt_sizes[i].tolist()
-            pos_embed.append(
-                self.pos_embed[:tgt_h, :tgt_w, :].reshape((tgt_h * tgt_w, -1)).to(dtype)
-            )  # patches * D
-            key_padding_mask[i, patch_len[i] :] = True
-        pos_embed = torch.nn.utils.rnn.pad_sequence(
-            pos_embed, batch_first=True, padding_value=0.0
-        ).permute(1, 0, 2)  # BLD => L * B * D
+        flat_idx = torch.arange(max_patch_len, device=device).unsqueeze(0)
+        key_padding_mask = flat_idx >= patch_len.unsqueeze(1)
+        tgt_w = tgt_sizes[:, 1:2].clamp(min=1)
+        rows = (flat_idx // tgt_w).clamp(max=self.pos_embed.shape[0] - 1)
+        cols = (flat_idx % tgt_w).clamp(max=self.pos_embed.shape[1] - 1)
+        pos_embed = self.pos_embed[rows, cols].to(dtype)
+        pos_embed.masked_fill_(key_padding_mask.unsqueeze(-1), 0.0)
+        pos_embed = pos_embed.transpose(0, 1)  # BLD => L * B * D
         x, _ = self.kv_proj(x)  # B * L * D
         x = self.ln_kv(x).permute(1, 0, 2)  # L * B * D
 
@@ -489,42 +483,28 @@ class Resampler4_5(BaseResampler):
         max_patch_len = patch_len.max().item()
         assert isinstance(max_patch_len, int)
 
-        key_padding_mask = torch.zeros(
-            (bs, max_patch_len), dtype=torch.bool, device=device
-        )
-
         x, _ = self.kv_proj(x)  # B * L * D
         x = self.ln_kv(x).permute(1, 0, 2)  # L * B * D
         q = self.ln_q(self.query)  # Q * D
 
-        pos_embed_2d = []
-        pos_embed_temporal = []
-        for i in range(bs):
-            tgt_h, tgt_w = tgt_sizes[i]
-            if temporal_pos_emb:
-                if temporal_ids_flatten[i] == -1:
-                    pos_embed_temporal.append(
-                        torch.zeros(self.embed_dim, dtype=dtype, device=device)
-                    )
-                else:
-                    pos_embed_temporal.append(
-                        self.temporal_pos_embed[temporal_ids_flatten[i]].to(dtype)
-                    )  # D
-
-            pos_embed_2d.append(
-                self.pos_embed[:tgt_h, :tgt_w, :].reshape((tgt_h * tgt_w, -1)).to(dtype)
-            )  # patches * D
-            key_padding_mask[i, patch_len[i] :] = True
-
-        pos_embed_2d = torch.nn.utils.rnn.pad_sequence(
-            pos_embed_2d, batch_first=True, padding_value=0.0
-        ).permute(1, 0, 2)  # BLD => L * B * D
+        flat_idx = torch.arange(max_patch_len, device=device).unsqueeze(0)
+        key_padding_mask = flat_idx >= patch_len.unsqueeze(1)
+        tgt_w = tgt_sizes[:, 1:2].clamp(min=1)
+        rows = (flat_idx // tgt_w).clamp(max=self.pos_embed.shape[0] - 1)
+        cols = (flat_idx % tgt_w).clamp(max=self.pos_embed.shape[1] - 1)
+        pos_embed_2d = self.pos_embed[rows, cols].to(dtype)
+        pos_embed_2d.masked_fill_(key_padding_mask.unsqueeze(-1), 0.0)
+        pos_embed_2d = pos_embed_2d.transpose(0, 1)  # BLD => L * B * D
 
         k = x + pos_embed_2d
         v = x
 
-        if pos_embed_temporal:
-            k += torch.stack(pos_embed_temporal, dim=0)
+        if temporal_pos_emb and bs > 0:
+            t_ids = torch.tensor(temporal_ids_flatten, dtype=torch.long, device=device)
+            valid_t = t_ids >= 0
+            pos_embed_temporal = self.temporal_pos_embed[t_ids.clamp(min=0)].to(dtype)
+            pos_embed_temporal.masked_fill_(~valid_t.unsqueeze(-1), 0.0)
+            k += pos_embed_temporal
             bs = len(temporal_ids)
             merge_k = []
             merge_v = []

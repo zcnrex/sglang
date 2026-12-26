@@ -172,7 +172,8 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
             config=config.vision_config,
             quant_config=quant_config,
             prefix=add_prefix("vision_tower", prefix),
-            one_image_per_call=True,
+            flatten_batch=False,
+            one_image_per_call=False,
         )
 
         self.multi_modal_projector = Gemma3MultiModalProjector(config)
@@ -319,7 +320,6 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
         Returns:
             image_features (`torch.Tensor`): Image feature tensor of shape `(num_images, image_length, embed_dim)`).
         """
-        # Process images one by one to handle flatten_batch=True constraint in vision_tower
         all_pixel_values = flatten_nested_list([item.feature for item in items])
 
         final_features_list = []
@@ -344,21 +344,11 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
                     f"Unexpected pixel_values shape: {pixel_values_batch.shape}"
                 )
 
-            # Process each image in the batch through Vision Tower
-            batch_vision_outputs = []
-            batch_size = pixel_values_batch.shape[0]
-
-            for i in range(batch_size):
-                pixel_value = pixel_values_batch[i : i + 1]  # Keep batch dimension as 1
-                pixel_value = pixel_value.to(
+            if pixel_values_batch.shape[0] > 0:
+                pixel_values_batch = pixel_values_batch.to(
                     device=self.vision_tower.device, dtype=self.language_model.dtype()
                 )
-                vision_output = self.vision_tower(pixel_values=pixel_value)
-                batch_vision_outputs.append(vision_output)
-
-            if batch_vision_outputs:
-                vision_outputs_cat = torch.cat(batch_vision_outputs, dim=0)
-
+                vision_outputs_cat = self.vision_tower(pixel_values=pixel_values_batch)
                 projected_features = self.multi_modal_projector(vision_outputs_cat)
                 final_features_list.append(projected_features)
 

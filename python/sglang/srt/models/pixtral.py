@@ -486,7 +486,25 @@ class VisionTransformer(nn.Module):
             image_features: tensor of token features for
                 all tokens of all images of shape (N_toks, D)
         """
-        patch_embeds_list = [self.patch_conv(img.to(self.dtype)) for img in images]
+        # Batch same-shape images through patch_conv while preserving image order.
+        size_groups: dict[tuple[int, int, int], list[int]] = {}
+        for idx, img in enumerate(images):
+            key = (img.shape[1], img.shape[2], img.shape[3])
+            size_groups.setdefault(key, []).append(idx)
+
+        patch_embeds_list: list[Optional[torch.Tensor]] = [None] * len(images)
+        for indices in size_groups.values():
+            if len(indices) == 1:
+                idx = indices[0]
+                patch_embeds_list[idx] = self.patch_conv(images[idx].to(self.dtype))
+            else:
+                batch_sizes = [images[idx].shape[0] for idx in indices]
+                grouped = torch.cat([images[idx] for idx in indices], dim=0).to(
+                    self.dtype
+                )
+                conv_out = self.patch_conv(grouped)
+                for idx, chunk in zip(indices, conv_out.split(batch_sizes, dim=0)):
+                    patch_embeds_list[idx] = chunk
 
         patch_embeds = [p.flatten(2).permute(0, 2, 1) for p in patch_embeds_list]
 
@@ -497,7 +515,7 @@ class VisionTransformer(nn.Module):
         patch_embeds = patch_embeds.view(patch_embeds_shape)
 
         # positional embeddings
-        positions = position_meshgrid(patch_embeds_list).to(self.device)
+        positions = position_meshgrid(patch_embeds_list, device=self.device)
         freqs_cis = self.freqs_cis[positions[:, 0], positions[:, 1]]
 
         # pass through Transformer with a block diagonal mask delimiting images
@@ -509,13 +527,19 @@ class VisionTransformer(nn.Module):
 
 def position_meshgrid(
     patch_embeds_list: list[torch.Tensor],
+    device: Optional[torch.device] = None,
 ) -> torch.Tensor:
+    target_device = (
+        device
+        if device is not None
+        else (patch_embeds_list[0].device if patch_embeds_list else None)
+    )
     positions = torch.cat(
         [
             torch.stack(
                 torch.meshgrid(
-                    torch.arange(p.shape[-2]),
-                    torch.arange(p.shape[-1]),
+                    torch.arange(p.shape[-2], device=target_device),
+                    torch.arange(p.shape[-1], device=target_device),
                     indexing="ij",
                 ),
                 dim=-1,
