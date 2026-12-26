@@ -148,12 +148,20 @@ class GrammarMask(NamedTuple):
     """A filled vocab_mask plus the backend that applies it.
 
     The grammar is any one of the batch's -- a handle, not per-request state.
+    When ``indices`` is set, row ``i`` of ``vocab_mask`` applies to row
+    ``indices[i]`` of ``logits`` (compacted active-row upload).
     """
 
     grammar: BaseGrammarObject
     vocab_mask: torch.Tensor
+    indices: Optional[torch.Tensor] = None
 
     def apply(self, logits: torch.Tensor) -> None:
+        if self.indices is not None:
+            self.grammar.apply_vocab_mask(
+                logits=logits, vocab_mask=self.vocab_mask, indices=self.indices
+            )
+            return
         self.grammar.apply_vocab_mask(logits=logits, vocab_mask=self.vocab_mask)
 
 

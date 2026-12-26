@@ -28,6 +28,7 @@ from sglang.srt.constrained.base_grammar_backend import (
     GrammarMask,
     GrammarRow,
 )
+from sglang.srt.utils.device import is_hip, is_pin_memory_available
 
 if TYPE_CHECKING:
     from sglang.srt.sampling.host_verify_tree import HostVerifyTree
@@ -50,19 +51,40 @@ def build_grammar_mask(
 
     first_grammar = next(grammar for grammar in grammars if grammar)
 
-    vocab_mask = first_grammar.allocate_vocab_mask(
-        vocab_size=vocab_size,
-        batch_size=len(grammars),
-        device=device,
-    )
-
     # Rows omitted here (finished / terminated / non-grammar requests) retain
-    # the freshly allocated buffer's unconstrained value.
+    # unconstrained logits.
     entries = [
         GrammarRow(row=row, grammar=grammar)
         for row, grammar in enumerate(grammars)
         if grammar and not grammar.finished and not grammar.is_terminated()
     ]
+    if not entries:
+        return None
+
+    device_type = torch.device(device).type
+    compact_indices: Optional[torch.Tensor] = None
+    if len(entries) < len(grammars) and device_type == "cuda" and not is_hip():
+        from sglang.srt.constrained.xgrammar_backend import XGrammarGrammar
+
+        if all(type(entry.grammar) is XGrammarGrammar for entry in entries):
+            compact_rows = [entry.row for entry in entries]
+            compact_indices = torch.tensor(
+                compact_rows,
+                dtype=torch.int32,
+                pin_memory=is_pin_memory_available(),
+            ).to(device, non_blocking=True)
+            entries = [
+                GrammarRow(row=i, grammar=entry.grammar)
+                for i, entry in enumerate(entries)
+            ]
+
+    mask_grammar = entries[0].grammar if compact_indices is not None else first_grammar
+    mask_batch_size = len(entries) if compact_indices is not None else len(grammars)
+    vocab_mask = mask_grammar.allocate_vocab_mask(
+        vocab_size=vocab_size,
+        batch_size=mask_batch_size,
+        device=device,
+    )
     dispatcher = next(
         (
             entry.grammar
@@ -74,12 +96,12 @@ def build_grammar_mask(
             )
             is not BaseGrammarObject.fill_vocab_mask_batched
         ),
-        first_grammar,
+        mask_grammar,
     )
     dispatcher.fill_vocab_mask_batched(entries, vocab_mask)
 
-    vocab_mask = first_grammar.move_vocab_mask(vocab_mask, device)
-    return GrammarMask(first_grammar, vocab_mask)
+    vocab_mask = mask_grammar.move_vocab_mask(vocab_mask, device)
+    return GrammarMask(mask_grammar, vocab_mask, indices=compact_indices)
 
 
 def apply_grammar_mask(logits: torch.Tensor, sampling_info: SamplingBatchInfo) -> None:
