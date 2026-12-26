@@ -881,6 +881,7 @@ def eagle_sample(
     simulated_acc_len_rng: Optional[torch.Generator] = None,
     sparse_bonus_argmax: bool = False,
     local_keys: Optional[LocalKeysFn] = None,
+    out_target_predict: Optional[list[torch.Tensor]] = None,
 ):
     """
     Verify and find accepted tokens: the tree accept over `logits` and
@@ -930,6 +931,7 @@ def eagle_sample(
         simulated_acc_len_rng=simulated_acc_len_rng,
         sparse_bonus_argmax=sparse_bonus_argmax,
         local_keys=local_keys,
+        out_target_predict=out_target_predict,
     )
 
 
@@ -948,6 +950,7 @@ def _tree_accept(
     simulated_acc_len_rng: Optional[torch.Generator],
     sparse_bonus_argmax: bool,
     local_keys: Optional[LocalKeysFn],
+    out_target_predict: Optional[list[torch.Tensor]] = None,
 ):
     """A gather it still needs is published to ``logits_output``."""
     from sglang.srt.layers.dp_attention import (
@@ -1347,6 +1350,8 @@ def _tree_accept(
     # name no longer flips semantics mid-function (naming doc C2).
     if accept_lens is None:
         accept_lens = num_correct_drafts + 1
+    if out_target_predict is not None and target_predict is not None:
+        out_target_predict.append(target_predict)
     return predict, accept_lens, accept_index
 
 

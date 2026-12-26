@@ -37,6 +37,7 @@ class NgramCorpus:
         self._next_state_id: int = 0
         self._corpus_token_counts: Dict[str, int] = {}
         self._total_loaded_tokens: int = 0
+        self.last_real_node_counts: np.ndarray = np.empty((0,), dtype=np.int64)
 
     def _get_state_id(self, req_id: str) -> int:
         sid = self._req_id_to_state_id.get(req_id)
@@ -101,7 +102,11 @@ class NgramCorpus:
         total_lens: List[int],
     ) -> Tuple[np.ndarray, np.ndarray]:
         state_ids = [self._get_state_id(rid) for rid in req_ids]
-        return self._obj.match_stateful(state_ids, batch_tokens, total_lens)
+        tokens, mask, real_counts = self._obj.match_stateful_with_counts(
+            state_ids, batch_tokens, total_lens
+        )
+        self.last_real_node_counts = real_counts
+        return tokens, mask
 
     def erase_match_state(self, req_ids: List[str]):
         state_ids = []

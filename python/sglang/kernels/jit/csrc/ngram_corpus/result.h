@@ -12,6 +12,8 @@ namespace ngram {
 struct Result {
   std::vector<int32_t> token;
   std::vector<uint8_t> mask;
+  // Per-request count of real tree nodes emitted before zero padding.
+  std::vector<int32_t> real_node_counts;
 };
 
 struct Node {

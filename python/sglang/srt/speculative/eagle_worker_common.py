@@ -619,6 +619,7 @@ def accept_draft_tree(
     uno_target_max_top_k: Optional[int] = None,
     simulated_acc_len_rng: Optional[torch.Generator] = None,
     sparse_bonus_argmax: bool = False,
+    out_target_predict: Optional[list[torch.Tensor]] = None,
 ) -> TreeAccept:
     """eagle_sample, with the runtime hooks' local keys under the NV mega runtime."""
     local_keys = None
@@ -648,6 +649,7 @@ def accept_draft_tree(
         simulated_acc_len_rng=simulated_acc_len_rng,
         sparse_bonus_argmax=sparse_bonus_argmax,
         local_keys=local_keys,
+        out_target_predict=out_target_predict,
     )
     return TreeAccept(
         tokens=predict, accept_lens=accept_lens, accept_index=accept_index

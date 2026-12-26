@@ -30,6 +30,10 @@ class TestNgramWorkerPrompt(CustomTestCase):
                     worker = object.__new__(NGRAMWorker)
                     worker.max_trie_depth = 12
                     worker.draft_token_num = 4
+                    worker.max_bfs_breadth = 1
+                    worker._guess_pools = {}
+                    worker._guess_pool_max_size = 32
+                    worker._pending_verify_capture = None
                     worker.ngram_corpus = NgramCorpus(
                         max_trie_depth=12,
                         min_bfs_breadth=1,

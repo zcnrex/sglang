@@ -49,26 +49,6 @@ logger = logging.getLogger(__name__)
 NGRAM_EXTEND_PROMPT_WINDOW = 1024
 
 
-def _non_pad_slot_mask(
-    req_drafts: np.ndarray, mask: np.ndarray, bs: int, draft_token_num: int
-) -> np.ndarray:
-    """Return bool array ``[bs, D]`` marking non-pad nodes in BFS ngram trees.
-
-    Slot 0 is always the root (last accepted token). Trailing filler slots
-    emitted by ``fillResult`` have token id 0, immediate parent 0, and no
-    children.
-    """
-    drafts = req_drafts.reshape(bs, draft_token_num)
-    tree = mask.reshape(bs, draft_token_num, draft_token_num).astype(bool, copy=False)
-    node_order = np.arange(draft_token_num)
-    ancestors = tree & (node_order < node_order[:, None])
-    parents = np.where(ancestors.any(-1), (ancestors * node_order).argmax(-1), -1)
-    has_descendant = ancestors.any(axis=1)
-    is_pad = (drafts == 0) & (parents == 0) & (~has_descendant)
-    is_pad[:, 0] = False
-    return ~is_pad
-
-
 def _derive_tree_links(
     mask: np.ndarray, bs: int, draft_token_num: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -123,6 +103,7 @@ class NGRAMWorker(BaseSpecWorker):
         self.page_size = get_schedule().page_size
         self.draft_token_num: int = get_spec().speculative_num_draft_tokens
         self.max_trie_depth: int = get_spec().speculative_ngram_max_trie_depth
+        self.max_bfs_breadth: int = get_spec().speculative_ngram_max_bfs_breadth
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
         self.topk = get_spec().speculative_eagle_topk
         self.speculative_num_steps = get_spec().speculative_num_steps
@@ -277,20 +258,19 @@ class NGRAMWorker(BaseSpecWorker):
         self._pending_verify_capture = None
         if capture is None:
             return
-        prev_rids, prev_drafts, prev_mask, prev_predict, prev_accept_index = capture
+        prev_rids, prev_real_counts, preds_host, acc_idx_host, copy_event = capture
+        if copy_event is not None and not copy_event.query():
+            # Avoid blocking the host/stream when the async D2H copy is still in flight.
+            return
         prev_bs = len(prev_rids)
         if prev_bs == 0:
             return
-        predict_cpu = prev_predict if prev_predict.is_cpu else prev_predict.cpu()
-        accept_idx_cpu = (
-            prev_accept_index if prev_accept_index.is_cpu else prev_accept_index.cpu()
-        )
-        is_global_idx = prev_predict.ndim == 1
-        predict_flat = predict_cpu.reshape(-1).tolist()
-        predict_len = len(predict_flat)
-        accept_idx_2d = accept_idx_cpu.reshape(prev_bs, -1).tolist()
+        preds_2d = preds_host.reshape(prev_bs, -1).tolist()
+        accept_idx_2d = acc_idx_host.reshape(prev_bs, -1).tolist()
         stride = self.draft_token_num
-        prev_non_pad = _non_pad_slot_mask(prev_drafts, prev_mask, prev_bs, stride)
+        is_global_idx = (
+            acc_idx_host.numel() > 0 and int(acc_idx_host.max().item()) >= stride
+        )
 
         for i, rid in enumerate(prev_rids):
             if rid not in active_rids:
@@ -301,36 +281,32 @@ class NGRAMWorker(BaseSpecWorker):
                 idx = int(raw_idx)
                 if idx < 0:
                     continue
-                if is_global_idx:
-                    if idx < predict_len:
-                        self._push_guess_pool(rid, int(predict_flat[idx]))
-                    local_slot = idx - i * stride
-                else:
-                    flat_idx = i * stride + idx
-                    if 0 <= flat_idx < predict_len:
-                        self._push_guess_pool(rid, int(predict_flat[flat_idx]))
-                    local_slot = idx
+                local_slot = idx - i * stride if is_global_idx else idx
                 if 0 <= local_slot < stride:
                     selected_slots.add(local_slot)
-            # Harvest target predictions on unselected non-pad branch slots.
-            for s in range(1, stride):
-                if prev_non_pad[i, s] and s not in selected_slots:
-                    flat_idx = i * stride + s
-                    if flat_idx < predict_len:
-                        self._push_guess_pool(rid, int(predict_flat[flat_idx]))
+            # Harvest target predictions on unselected genuine tree nodes using
+            # explicit real node counts from fillResult (handles token 0 leaves).
+            real_count = min(int(prev_real_counts[i]), stride)
+            row_preds = preds_2d[i]
+            for s in range(1, real_count):
+                if s not in selected_slots and s < len(row_preds):
+                    self._push_guess_pool(rid, int(row_preds[s]))
 
     def _refill_short_trees_from_guess_pool(
         self,
         req_ids: list,
         req_drafts: np.ndarray,
         mask: np.ndarray,
+        real_counts: np.ndarray,
         bs: int,
     ) -> np.ndarray:
-        stride = self.draft_token_num
-        if stride <= 1 or bs == 0:
+        # Preserve linear-chain verify when max_bfs_breadth == 1 (FA/TRT-LLM MHA).
+        if self.max_bfs_breadth <= 1:
             return req_drafts
-        non_pad = _non_pad_slot_mask(req_drafts, mask, bs, stride)
-        if non_pad.all():
+        stride = self.draft_token_num
+        if stride <= 1 or bs == 0 or real_counts.size != bs:
+            return req_drafts
+        if (real_counts >= stride).all():
             return req_drafts
         drafts_2d = req_drafts.reshape(bs, stride)
         tree_3d = mask.reshape(bs, stride, stride).astype(bool, copy=False)
@@ -338,27 +314,25 @@ class NGRAMWorker(BaseSpecWorker):
         ancestors = tree_3d & (node_order < node_order[:, None])
         parents = np.where(ancestors.any(-1), (ancestors * node_order).argmax(-1), -1)
         for i, rid in enumerate(req_ids):
+            real_count = int(real_counts[i])
+            if real_count >= stride:
+                continue
             pool = self._guess_pools.get(rid)
             if not pool:
                 continue
-            pad_slots = np.flatnonzero(~non_pad[i])
-            if pad_slots.size == 0:
-                continue
             # Avoid duplicating existing depth-1 children under root slot 0.
             existing_root_children = {
-                int(drafts_2d[i, s])
-                for s in range(1, stride)
-                if non_pad[i, s] and parents[i, s] == 0
+                int(drafts_2d[i, s]) for s in range(1, real_count) if parents[i, s] == 0
             }
-            slot_pos = 0
+            slot = real_count
             for cand_tok in reversed(pool):
-                if slot_pos >= pad_slots.size:
+                if slot >= stride:
                     break
                 if cand_tok in existing_root_children:
                     continue
-                drafts_2d[i, pad_slots[slot_pos]] = cand_tok
+                drafts_2d[i, slot] = cand_tok
                 existing_root_children.add(cand_tok)
-                slot_pos += 1
+                slot += 1
         return req_drafts
 
     def _prepare_draft_tokens(
@@ -410,10 +384,15 @@ class NGRAMWorker(BaseSpecWorker):
 
         self.ngram_corpus.synchronize()
         active_rids = set(req_ids)
-        self._update_guess_pools(active_rids)
-        for i, rid in enumerate(req_ids):
-            for tok in output_tails[i]:
-                self._push_guess_pool(rid, int(tok))
+        if self.max_bfs_breadth > 1:
+            self._update_guess_pools(active_rids)
+            for i, rid in enumerate(req_ids):
+                for tok in output_tails[i]:
+                    self._push_guess_pool(rid, int(tok))
+                prev_n = self.prev_accept_lens[i]
+                if prev_n > 0:
+                    for tok in self.prev_token_ids[i * stride : i * stride + prev_n]:
+                        self._push_guess_pool(rid, int(tok))
         batch_tokens = []
         total_lens = []
         for i in range(bs):
@@ -431,7 +410,7 @@ class NGRAMWorker(BaseSpecWorker):
             req_ids, batch_tokens, total_lens
         )
         req_drafts = self._refill_short_trees_from_guess_pool(
-            req_ids, req_drafts, mask, bs
+            req_ids, req_drafts, mask, self.ngram_corpus.last_real_node_counts, bs
         )
         total_draft_token_num = len(req_drafts)
 
@@ -615,6 +594,7 @@ class NGRAMWorker(BaseSpecWorker):
                 # Host corpus lookup, so NGRAM stays synchronous: nothing pending.
                 barrier=None,
             )
+            target_pred_sink: list[torch.Tensor] = []
             accept = accept_draft_tree(
                 batch,
                 logits,
@@ -623,6 +603,9 @@ class NGRAMWorker(BaseSpecWorker):
                 verify_input=verify_input,
                 logits_output=logits_output,
                 speculative_runtime_hooks=self._speculative_runtime_hooks,
+                out_target_predict=(
+                    target_pred_sink if self.max_bfs_breadth > 1 else None
+                ),
             )
             accept = verify.commit(accept, logits_output=logits_output)
             predict, accept_lens, accept_index = (
@@ -654,21 +637,11 @@ class NGRAMWorker(BaseSpecWorker):
                 on_publish(new_seq_lens)
 
             self._update_ngram_corpus(batch)
-            # Stage verify tensors so guess pools update alongside the next
-            # step's accept D2H copy with zero extra sync here.
-            cur_rid_list = [req.rid for req in batch.reqs]
-            staged_mask, staged_drafts = self.staged_tree_parts
-            self._pending_verify_capture = (
-                cur_rid_list,
-                staged_drafts,
-                staged_mask,
-                predict,
-                accept_index,
-            )
             # Erase match state and guess pools of requests that left the decode batch.
             # req.finished() is unusable here: under overlap it flips at result
             # processing, one iteration after the request left the batch.
             # The last batch's entries persist while idle (bounded, small).
+            cur_rid_list = [req.rid for req in batch.reqs]
             cur_rids = set(cur_rid_list)
             departed_rids = self._prev_decode_rids - cur_rids
             if departed_rids:
@@ -676,6 +649,36 @@ class NGRAMWorker(BaseSpecWorker):
                 for rid in departed_rids:
                     self._guess_pools.pop(rid, None)
             self._prev_decode_rids = cur_rids
+            # Schedule non-blocking pinned D2H of actual per-node target predictions
+            # so unselected genuine branch guesses update without a blocking sync.
+            if self.max_bfs_breadth > 1 and target_pred_sink:
+                node_preds = target_pred_sink[0].detach()
+                real_counts = self.ngram_corpus.last_real_node_counts
+                if real_counts.size == len(cur_rid_list):
+                    if node_preds.is_cuda:
+                        preds_host = torch.empty(
+                            node_preds.shape, dtype=node_preds.dtype, pin_memory=True
+                        )
+                        preds_host.copy_(node_preds, non_blocking=True)
+                        acc_idx_host = torch.empty(
+                            accept_index.shape,
+                            dtype=accept_index.dtype,
+                            pin_memory=True,
+                        )
+                        acc_idx_host.copy_(accept_index, non_blocking=True)
+                        copy_event = torch.cuda.Event()
+                        copy_event.record()
+                    else:
+                        preds_host = node_preds
+                        acc_idx_host = accept_index
+                        copy_event = None
+                    self._pending_verify_capture = (
+                        cur_rid_list,
+                        real_counts.copy(),
+                        preds_host,
+                        acc_idx_host,
+                        copy_event,
+                    )
             batch.forward_mode = ForwardMode.DECODE
 
         else:
