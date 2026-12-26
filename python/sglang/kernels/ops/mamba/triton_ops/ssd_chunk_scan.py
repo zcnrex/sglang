@@ -42,9 +42,11 @@ def _estimate_chunk_scan_smem(
     bm = config.kwargs["BLOCK_SIZE_M"]
     bn = config.kwargs["BLOCK_SIZE_N"]
     bk = config.kwargs["BLOCK_SIZE_K"]
+    # The kernel tiles state loads by BLOCK_SIZE_K whenever BLOCK_SIZE_DSTATE > 128.
+    dstate_tile = dstate if dstate <= 128 else bk
     return (
         config.num_stages * (bm * bk + bk * bn) * elem_bytes
-        + (bm * dstate + bn * dstate) * state_bytes
+        + (bm * dstate_tile + bn * dstate_tile) * state_bytes
     )
 
 
@@ -52,7 +54,7 @@ def _prune_ssd_chunk_scan_configs(configs, named_args, **kwargs):
     kept = _BASE_CHUNK_SCAN_PRUNE(configs, named_args, **kwargs)
     args = {**kwargs, **named_args}
     x_ptr = args.get("x_ptr")
-    if x_ptr is None or not x_ptr.is_cuda:
+    if x_ptr is None or not x_ptr.is_cuda or torch.version.hip is not None:
         return kept
     max_smem = _max_smem_optin(
         torch.cuda.current_device()
