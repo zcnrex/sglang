@@ -94,9 +94,15 @@ def _resolve_flashinfer_allreduce_token_budgets(
     attn_dp_size = max(int(parallel.attn_dp_size or 1), 1)
     draft_tokens = max(max_speculative_num_draft_tokens() or 1, 1)
     max_reqs = schedule.max_running_requests
-    local_reqs = (
-        max(1, max_reqs // attn_dp_size) if max_reqs is not None and max_reqs > 0 else 0
-    )
+    cg_config = get_exec().graph.cuda_graph_config
+    decode_max_bs = (cg_config.decode.max_bs if cg_config is not None else None) or 0
+    if max_reqs is not None and max_reqs > 0:
+        local_reqs = max(1, max_reqs // attn_dp_size)
+    elif decode_max_bs > 0:
+        local_reqs = decode_max_bs
+    else:
+        # Match KVCacheConfigurator.resolve_max_num_reqs()'s auto-sized cap.
+        local_reqs = max(1, 4096 // attn_dp_size)
     decode_headroom = local_reqs * draft_tokens
 
     if disagg_mode == "decode":

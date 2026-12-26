@@ -783,7 +783,22 @@ class FlashInferWorkspaceManager:
             )
             return
 
-        self.cleanup()
+        can_reuse_fallback = (
+            fallback_max_token_num is not None
+            and fallback_max_token_num > 0
+            and self.initialized
+            and self.world_size == world_size
+            and self.rank == rank
+            and self.group == group_key
+            and self.is_buffer_size_sufficient(
+                token_num=fallback_max_token_num,
+                hidden_dim=hidden_dim,
+                dtype=effective_dtype,
+                use_oneshot=use_oneshot,
+            )
+        )
+        if not can_reuse_fallback:
+            self.cleanup()
 
         # Determine GPUs per node for MNNVL topology detection
         gpus_per_node = None
@@ -792,6 +807,13 @@ class FlashInferWorkspaceManager:
             try:
                 gpus_per_node = sum(in_the_same_node_as(node_pg, source_rank=0))
             except SameNodeProbeError as e:
+                if can_reuse_fallback:
+                    logger.warning(
+                        "FlashInfer workspace enlargement skipped (node topology probe "
+                        "failed: %s); keeping existing fallback workspace.",
+                        e,
+                    )
+                    return
                 _flashinfer_allreduce_unavailable = True
                 logger.warning(
                     "FlashInfer AllReduce fusion disabled: node topology probe "
@@ -815,6 +837,8 @@ class FlashInferWorkspaceManager:
                 device=torch.device("cuda", torch.cuda.current_device()),
             )
         ):
+            if can_reuse_fallback:
+                return
             _flashinfer_allreduce_unavailable = True
             logger.warning(
                 "FlashInfer AllReduce fusion disabled: the %d ranks of this group are "
@@ -846,6 +870,15 @@ class FlashInferWorkspaceManager:
             backend=backend,
             use_oneshot=use_oneshot,
         )
+        if not preflight_ok and can_reuse_fallback:
+            logger.warning(
+                "FlashInfer workspace preflight failed for enlarged "
+                "max_token_num=%d; reusing existing workspace covering "
+                "fallback_max_token_num=%d.",
+                alloc_token_num,
+                fallback_max_token_num,
+            )
+            return
         if (
             not preflight_ok
             and fallback_max_token_num is not None
@@ -875,9 +908,12 @@ class FlashInferWorkspaceManager:
                 )
         if not preflight_ok:
             _flashinfer_allreduce_unavailable = True
+            self.cleanup()
             self.workspace = None
             self.initialized = False
             return
+        if can_reuse_fallback:
+            self.cleanup()
 
         comm_backend = None
         if (
@@ -1815,22 +1851,18 @@ def pre_initialize_workspaces(
         )
         return
 
-    from sglang.srt.layers.dp_attention import is_dp_attention_enabled
-
-    moe_hint_reachable = (
-        getattr(moe_coord, "_fi_workspace_hint", None) == "moe"
-        if moe_coord is not None
-        else False
+    moe_hint_allreduce_only = (
+        moe_coord._fi_workspace_hint == "moe" if moe_coord is not None else False
     )
-    # Residual AR fusion is disabled under DP attention, so only enlarge the
-    # MoE workspace when it is tagged for allreduce-only or fusion can reach it.
+    # Only enlarge the MoE workspace past the residual-fusion limit when the
+    # group is explicitly tagged for allreduce-only fusion.
     effective_moe_budget = (
         (
             moe_prefill_token_budget
             if moe_prefill_token_budget is not None
             else prefill_token_budget
         )
-        if (moe_hint_reachable or not is_dp_attention_enabled())
+        if moe_hint_allreduce_only
         else max_token_num
     )
     moe_target, moe_backend = (
