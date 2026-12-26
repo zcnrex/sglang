@@ -514,6 +514,7 @@ class Sampler(nn.Module):
                     positions,
                     return_filtered_probs=return_sampling_mask,
                     max_top_k=sampling_info.facts.max_top_k,
+                    capture_rows=capture_rows if return_sampling_mask else None,
                 )
                 if return_sampling_mask:
                     (
@@ -523,9 +524,9 @@ class Sampler(nn.Module):
                         selected_weight,
                     ) = sample_result
                     sampling_mask_capture = _SamplingMaskCapture(
-                        weights=select_capture_rows(filtered_probs),
-                        token_ids=select_capture_rows(token_ids),
-                        selected_weight=select_capture_rows(selected_weight),
+                        weights=filtered_probs,
+                        token_ids=token_ids,
+                        selected_weight=selected_weight,
                         batch_rows=capture_rows,
                     )
                 else:
@@ -597,10 +598,21 @@ class Sampler(nn.Module):
         if selected_weight is None:
             selected_weight = selected_from_weights
 
-        support = weights > 0
-        support_mass = torch.where(support, weights, torch.zeros_like(weights)).sum(
-            dim=-1, dtype=torch.float32
-        )
+        if (
+            is_cuda()
+            and weights.is_cuda
+            and weights.ndim == 2
+            and weights.stride(1) == 1
+        ):
+            from sglang.kernels.ops.sampling.mask_stats import mask_support_stats
+
+            support_mass, realized_lengths = mask_support_stats(weights)
+        else:
+            support = weights > 0
+            support_mass = torch.where(support, weights, torch.zeros_like(weights)).sum(
+                dim=-1, dtype=torch.float32
+            )
+            realized_lengths = support.sum(dim=-1, dtype=torch.int32)
         selected_weight = selected_weight.float()
         selected_logprobs = torch.log(selected_weight / support_mass)
         invalid = ~(
@@ -609,7 +621,6 @@ class Sampler(nn.Module):
             & (support_mass > 0)
             & torch.isfinite(selected_logprobs)
         )
-        realized_lengths = support.sum(dim=-1, dtype=torch.int32)
         overflow = realized_lengths > self.sampling_mask_max_tokens
         statuses = torch.where(
             invalid,
@@ -963,6 +974,7 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
     *,
     return_filtered_probs: bool = False,
     max_top_k: Optional[int] = None,
+    capture_rows: Optional[torch.Tensor] = None,
 ):
     """
     A top-k, top-p and min-p sampling implementation with native pytorch operations.
@@ -1007,13 +1019,24 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
 
     if return_filtered_probs:
         selected_weight = torch.gather(probs_sort, 1, sampled_index).view(-1)
-
-    if return_filtered_probs:
+        # Gather sampled tokens before casting so full [B, V] stays int64 only
+        # until we narrow to capture_rows and max_top_k columns.
+        batch_next_token_ids = (
+            torch.gather(probs_idx, dim=1, index=sampled_index).view(-1).to(torch.int32)
+        )
+        if capture_rows is not None and capture_rows.numel() != probs_sort.shape[0]:
+            probs_sort = probs_sort.index_select(0, capture_rows)
+            probs_idx = probs_idx.index_select(0, capture_rows)
+            selected_weight = selected_weight.index_select(0, capture_rows)
+        if (
+            max_top_k is not None
+            and max_top_k < probs_sort.shape[-1]
+            and sampling_seeds is None
+        ):
+            probs_sort = probs_sort[:, :max_top_k]
+            probs_idx = probs_idx[:, :max_top_k]
         # int32 range is enough to represent the token ids
         probs_idx = probs_idx.to(torch.int32)
-        batch_next_token_ids = torch.gather(probs_idx, dim=1, index=sampled_index).view(
-            -1
-        )
         return batch_next_token_ids, probs_sort, probs_idx, selected_weight
     # Gather first: converting the whole [B, V] permutation to int32 only to read
     # one column per row would allocate a full vocabulary for nothing.
