@@ -7,12 +7,14 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.utils.device import (
     is_cuda,
     is_gfx95_supported,
     is_hip,
     is_npu,
     is_sail,
+    is_sm100_supported,
 )
 
 _is_npu = is_npu()
@@ -888,6 +890,13 @@ def qsa_mqa_prefill_relative(
     )
 
 
+from sglang.kernels.ops.attention.qsa_mqa_decode_uniform import (
+    triton_qsa_mqa_decode_uniform,
+)
+
+_SM100_103_CAPABILITIES = ((10, 0), (10, 3))
+
+
 def qsa_mqa_decode(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -906,6 +915,28 @@ def qsa_mqa_decode(
         from sgl_kernel_npu.operators.indexer import qsa_mqa_paged
 
         return qsa_mqa_paged(q, k_cache, page_table, context_lens, max_model_len)
+    if (
+        q.is_cuda
+        and not is_hip()
+        and is_sm100_supported()
+        and not is_batch_invariant_mode_enabled()
+        and rows_per_request > 1
+        and q.shape[0] >= 96
+        and q.shape[0] % rows_per_request == 0
+        and torch.cuda.get_device_capability(q.device) in _SM100_103_CAPABILITIES
+    ):
+        return triton_qsa_mqa_decode_uniform(
+            q,
+            k_cache,
+            page_table,
+            context_lens,
+            max_model_len,
+            score_scale,
+            min_scored_len=min_scored_len,
+            rows_per_request=rows_per_request,
+            num_query_heads=num_query_heads,
+            align_logits=_align_logits,
+        )
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_decode(
             q,

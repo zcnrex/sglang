@@ -78,6 +78,18 @@ del _mod, _fn
 
 register_op("attention.qk_norm_rope", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("attention.dcp_push_combine", KernelBackend.JIT, spec.CUDA_ONLY)
+register_op(
+    "attention.qsa_sparse_fp8_decode_sm100",
+    KernelBackend.TRITON,
+    spec.CUDA_SM100_OR_SM103,
+    module="qsa_fp8_decode_sm100",
+)
+register_op(
+    "attention.triton_qsa_mqa_decode_uniform",
+    KernelBackend.TRITON,
+    spec.CUDA_SM100_OR_SM103,
+    module="qsa_mqa_decode_uniform",
+)
 
 register_op(
     "attention.kda_qwen38_qsa_sm121",
