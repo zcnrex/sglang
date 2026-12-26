@@ -1172,8 +1172,20 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             return self.out_proj(fp8)[0]
 
-        fp8_scale = _static_fp8_input_scale(
-            self.out_proj, core_attn_out, core_attn_out.shape[0] // z_shape_og[-2]
+        from sglang.kernels.fused_op import get_fused_op_backend
+
+        norm_has_hooks = bool(
+            self.norm._forward_hooks
+            or self.norm._forward_pre_hooks
+            or nn.modules.module._global_forward_hooks
+            or nn.modules.module._global_forward_pre_hooks
+        )
+        fp8_scale = (
+            None
+            if norm_has_hooks or get_fused_op_backend() is not None
+            else _static_fp8_input_scale(
+                self.out_proj, core_attn_out, core_attn_out.shape[0] // z_shape_og[-2]
+            )
         )
         if fp8_scale is not None:
             core_attn_out = rms_norm_gated(

@@ -305,7 +305,11 @@ def _rms_norm_gated_static_fp8_3d_kernel(
     if Z_HEAD_CONTIG:
         z_off = tok * stride_z_token + (hs[:, None] * N + cols[None, :])
     else:
-        z_off = tok * stride_z_token + hs[:, None] * stride_z_head + cols[None, :]
+        z_off = (
+            tok * stride_z_token
+            + hs[:, None].to(tl.int64) * stride_z_head
+            + cols[None, :]
+        )
 
     if not NORM_BEFORE_GATE:
         z = tl.load(Z + z_off, mask=mask, other=0.0).to(tl.float32)
