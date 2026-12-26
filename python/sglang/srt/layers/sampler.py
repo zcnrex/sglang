@@ -442,24 +442,47 @@ class Sampler(nn.Module):
                     logprobs = logprobs_via_logsoftmax_kernel
                 batch_next_token_ids = fi_tokens
             else:
-                # If a batchmate forced the standard path via min_p or
-                # return_sampling_mask, keep eligible seeded rows on the exact
-                # FlashInfer batch-invariant draw so batch composition never
-                # changes their sampling algorithm.
+                # Keep eligible seeded rows on FlashInfer's batch-invariant draw
+                # even when batchmates force the standard path via min_p,
+                # return_sampling_mask, or a filtered-kernel vocab limit.
                 fi_override_tokens = None
-                if (
-                    return_sampling_mask or sampling_info.facts.need_min_p
-                ) and _fi_batch_invariant_logits_supported(
-                    logits,
-                    sampling_info,
-                    simple_sampling_case,
-                ):
-                    fi_override_tokens = _run_fi_batch_invariant_logits(
+                fi_override_unrestricted_only = False
+                if not sampling_info.facts.all_min_p_positive:
+                    if (
+                        return_sampling_mask or sampling_info.facts.need_min_p
+                    ) and _fi_batch_invariant_logits_supported(
                         logits,
                         sampling_info,
-                        positions,
                         simple_sampling_case,
-                    )
+                    ):
+                        fi_override_tokens = _run_fi_batch_invariant_logits(
+                            logits,
+                            sampling_info,
+                            positions,
+                            simple_sampling_case,
+                        )
+                    # If the filtered kernel rejects a wide vocab (e.g. V=600K)
+                    # while the unfiltered kernel accepts it, keep unrestricted
+                    # rows on the unfiltered FlashInfer draw so batching with a
+                    # top-k/top-p request cannot flip their algorithm.
+                    if (
+                        fi_override_tokens is None
+                        and not simple_sampling_case
+                        and sampling_info.top_ks is not None
+                        and sampling_info.top_ps is not None
+                        and _fi_batch_invariant_logits_supported(
+                            logits,
+                            sampling_info,
+                            True,
+                        )
+                    ):
+                        fi_override_tokens = _run_fi_batch_invariant_logits(
+                            logits,
+                            sampling_info,
+                            positions,
+                            True,
+                        )
+                        fi_override_unrestricted_only = fi_override_tokens is not None
                 # Standard path: do softmax and sample from probs.
                 need_log_softmax = (
                     return_logprob
@@ -504,18 +527,29 @@ class Sampler(nn.Module):
                     override_mask = (
                         sampling_info.min_ps.view(-1) == 0
                         if sampling_info.facts.need_min_p
-                        else torch.ones(
-                            batch_next_token_ids.shape[0],
-                            dtype=torch.bool,
-                            device=batch_next_token_ids.device,
+                        else None
+                    )
+                    if fi_override_unrestricted_only:
+                        unrestricted = (
+                            sampling_info.top_ks.view(-1) >= logits.shape[1]
+                        ) & (sampling_info.top_ps.view(-1) >= 1.0)
+                        override_mask = (
+                            unrestricted
+                            if override_mask is None
+                            else (override_mask & unrestricted)
                         )
-                    )
-                    if sampling_mask_batch_indices is not None:
-                        override_mask = override_mask.clone()
-                        override_mask[sampling_mask_batch_indices] = False
-                    batch_next_token_ids = torch.where(
-                        override_mask, fi_override_tokens, batch_next_token_ids
-                    )
+                    if override_mask is None:
+                        batch_next_token_ids = fi_override_tokens
+                    else:
+                        batch_next_token_ids = torch.where(
+                            override_mask, fi_override_tokens, batch_next_token_ids
+                        )
+                    if sampling_mask_capture is not None:
+                        # Re-derive selected_weight from the overridden token IDs
+                        # so return_sampling_mask matches the actual draw.
+                        sampling_mask_capture = sampling_mask_capture._replace(
+                            selected_weight=None
+                        )
                 if (
                     return_logprob
                     and not SGLANG_RETURN_ORIGINAL_LOGPROB
