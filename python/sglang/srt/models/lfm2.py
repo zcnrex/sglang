@@ -21,6 +21,10 @@ from torch import nn
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_update as causal_conv1d_update_triton,
 )
+from sglang.kernels.ops.mamba.lfm_short_conv import (
+    can_use_fused_lfm_bidir_ragged_conv,
+    fused_lfm_bidir_ragged_conv,
+)
 from sglang.srt.configs.lfm2 import Lfm2Config
 from sglang.srt.layers.attention.mamba.causal_conv1d import (
     causal_conv1d_fn,
@@ -378,6 +382,8 @@ class Lfm2ShortConv(nn.Module):
 class Lfm2BidirectionalShortConv(Lfm2ShortConv):
     """Same-padding non-causal short convolution for bidirectional LFM2 encoders."""
 
+    _cached_cu_seqlens: Optional[torch.Tensor] = None
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -387,6 +393,24 @@ class Lfm2BidirectionalShortConv(Lfm2ShortConv):
             return hidden_states
 
         proj, _ = self.in_proj(hidden_states)
+        if proj.is_cuda and forward_batch.extend_seq_lens is not None:
+            cu_seqlens = self._cached_cu_seqlens
+            if cu_seqlens is None:
+                cu_seqlens = torch.zeros(
+                    forward_batch.extend_seq_lens.shape[0] + 1,
+                    dtype=torch.int32,
+                    device=proj.device,
+                )
+                torch.cumsum(forward_batch.extend_seq_lens, dim=0, out=cu_seqlens[1:])
+            if can_use_fused_lfm_bidir_ragged_conv(
+                proj, self.conv_weight, self.conv_bias, cu_seqlens
+            ):
+                gated = fused_lfm_bidir_ragged_conv(
+                    proj, self.conv_weight, self.conv_bias, cu_seqlens
+                )
+                output, _ = self.out_proj(gated)
+                return output
+
         B_gate, C_gate, x = proj.chunk(3, dim=-1)
         Bx = B_gate * x
 
@@ -607,6 +631,14 @@ class Lfm2BidirectionalModel(Lfm2Model):
             prefix=prefix,
         )
         self.pooler = Pooler(pooling_type=PoolingType.CLS, normalize=True)
+        self._bidir_conv_layers = [
+            layer.conv
+            for layer in self.layers
+            if not layer.is_attention_layer
+            and isinstance(layer.conv, Lfm2BidirectionalShortConv)
+        ]
+        for conv in self._bidir_conv_layers:
+            conv._cached_cu_seqlens = None
 
     def get_num_kv_cache_layers(self) -> int:
         return self.num_attention_layers
@@ -624,12 +656,30 @@ class Lfm2BidirectionalModel(Lfm2Model):
         get_embedding: bool = True,
     ) -> EmbeddingPoolerOutput:
         assert get_embedding, f"{self.__class__.__name__} is only used for embedding"
-        hidden_states = super().forward(
-            input_ids=input_ids,
-            positions=positions,
-            forward_batch=forward_batch,
-            input_embeds=input_embeds,
-        )
+        cu_seqlens = None
+        if (
+            self._bidir_conv_layers
+            and input_ids.is_cuda
+            and forward_batch.extend_seq_lens is not None
+        ):
+            cu_seqlens = torch.zeros(
+                forward_batch.extend_seq_lens.shape[0] + 1,
+                dtype=torch.int32,
+                device=input_ids.device,
+            )
+            torch.cumsum(forward_batch.extend_seq_lens, dim=0, out=cu_seqlens[1:])
+        for conv in self._bidir_conv_layers:
+            conv._cached_cu_seqlens = cu_seqlens
+        try:
+            hidden_states = super().forward(
+                input_ids=input_ids,
+                positions=positions,
+                forward_batch=forward_batch,
+                input_embeds=input_embeds,
+            )
+        finally:
+            for conv in self._bidir_conv_layers:
+                conv._cached_cu_seqlens = None
         return self.pooler(hidden_states, forward_batch)
 
     def load_weights(
