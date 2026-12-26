@@ -5,7 +5,7 @@ their token ids."""
 from __future__ import annotations
 
 from array import array
-from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional
+from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional, Union
 
 import numpy as np
 import torch
@@ -21,6 +21,7 @@ if _use_triton:
     from sglang.kernels.ops.sampling.logit_bias import (
         add_logit_bias,
         apply_logit_bias_from_store,
+        gather_logit_bias,
     )
 
 
@@ -76,6 +77,12 @@ class LogitBiasStoreRows(NamedTuple):
         apply_logit_bias_from_store(
             logits, self.buffer, self.offsets, self.counts, rows_per_request
         )
+
+
+LogitBiasStage = Union[LogitBiasRows, LogitBiasStoreRows]
+# Above this host-known per-row entry count, the tiled gather+add path spreads
+# skewed single-row bias maps across many CTAs instead of serializing on one CTA.
+_DIRECT_MAX_ROW_ENTRIES = 1024
 
 
 class LogitBiasStore:
@@ -146,16 +153,26 @@ class LogitBiasStore:
 
     def gather(
         self, slots: np.ndarray, offsets: torch.Tensor, counts: torch.Tensor
-    ) -> Optional[LogitBiasRows]:
+    ) -> Optional[LogitBiasStage]:
         """The entries of the batch rows in `slots`, from their `offsets` and
         `counts` gathered from the table ([bs] int32), with no host-to-device copy;
         None when no row has a logit_bias."""
         if not self.has_logit_bias_host[slots].any():
             return None
-        num_entries = int(self.counts_host[slots].sum())
+        row_counts = self.counts_host[slots]
+        num_entries = int(row_counts.sum())
         if _use_triton and offsets.is_cuda:
             if num_entries == 0:
-                return None
+                device = offsets.device
+                return LogitBiasRows(
+                    rows=torch.empty(0, dtype=torch.int64, device=device),
+                    token_ids=torch.empty(0, dtype=torch.int64, device=device),
+                    values=torch.empty(0, dtype=torch.float32, device=device),
+                )
+            if int(row_counts.max()) > _DIRECT_MAX_ROW_ENTRIES:
+                return LogitBiasRows(
+                    *gather_logit_bias(self.buffer, offsets, counts, num_entries)
+                )
             return LogitBiasStoreRows(self.buffer, offsets, counts)
         device = offsets.device
         counts = counts.long()

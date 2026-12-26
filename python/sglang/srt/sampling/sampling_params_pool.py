@@ -22,7 +22,7 @@ import numpy as np
 import torch
 
 from sglang.srt.runtime_context import get_exec, get_spec
-from sglang.srt.sampling.logit_bias import LogitBiasRows, LogitBiasStore
+from sglang.srt.sampling.logit_bias import LogitBiasStage, LogitBiasStore
 from sglang.srt.sampling.penalties import PenaltyRows, PenaltyStatePool
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
@@ -57,7 +57,7 @@ class SamplingRows(NamedTuple):
     # The watermark policy, None unless some row is a candidate.
     watermark: Optional[WatermarkRows]
     # The rows' logit_bias entries, None unless some row has a logit_bias.
-    logit_bias: Optional[LogitBiasRows]
+    logit_bias: Optional[LogitBiasStage]
 
     @classmethod
     def empty(cls, device) -> SamplingRows:
