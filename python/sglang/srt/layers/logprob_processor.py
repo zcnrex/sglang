@@ -4,6 +4,7 @@ import bisect
 import dataclasses
 import itertools
 import logging
+from collections import OrderedDict
 from contextlib import nullcontext
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, Callable, Iterator, List, Optional, Tuple, Union
@@ -154,6 +155,29 @@ def get_top_logprobs(
     )
 
 
+_TOKEN_ID_CACHE_MAX_ENTRIES = 1024
+_TOKEN_ID_CACHE_MAX_LEN = 256
+_DEVICE_TOKEN_ID_CACHE: OrderedDict[
+    Tuple[torch.device, Tuple[int, ...]], torch.Tensor
+] = OrderedDict()
+
+
+def _get_device_token_ids(token_ids: List[int], device: torch.device) -> torch.Tensor:
+    """Return a cached device int64 tensor for repeated small token-id lists."""
+    if device.type != "cuda" or len(token_ids) > _TOKEN_ID_CACHE_MAX_LEN:
+        return async_h2d(token_ids, dtype=torch.long, device=device)
+    key = (device, tuple(token_ids))
+    cached = _DEVICE_TOKEN_ID_CACHE.get(key)
+    if cached is not None:
+        _DEVICE_TOKEN_ID_CACHE.move_to_end(key)
+        return cached
+    tensor = async_h2d(token_ids, dtype=torch.long, device=device)
+    if len(_DEVICE_TOKEN_ID_CACHE) >= _TOKEN_ID_CACHE_MAX_ENTRIES:
+        _DEVICE_TOKEN_ID_CACHE.popitem(last=False)
+    _DEVICE_TOKEN_ID_CACHE[key] = tensor
+    return tensor
+
+
 def gather_token_id_logprobs(
     logprobs: torch.Tensor,
     token_ids: List[int],
@@ -162,7 +186,7 @@ def gather_token_id_logprobs(
     log_normalizer: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor:
     """Gather one request's columns, normalizing only those if given raw logits."""
-    index = async_h2d(token_ids, dtype=torch.long, device=logprobs.device)
+    index = _get_device_token_ids(token_ids, logprobs.device)
     rows = logprobs[start:end, index]
     if log_normalizer is not None:
         row_max, row_log_sum = log_normalizer
@@ -186,9 +210,7 @@ def get_token_ids_logprobs_raw(
                 row = logprobs.new_empty((0,))
                 token_ids = []
             else:
-                token_ids_tensor = async_h2d(
-                    token_ids, dtype=torch.long, device=logprobs.device
-                )
+                token_ids_tensor = _get_device_token_ids(token_ids, logprobs.device)
                 row = logprobs[i, token_ids_tensor]
             vals.append(row if no_copy_to_cpu else row.tolist())
             idxs.append(token_ids)
@@ -1104,10 +1126,29 @@ class OutputLogprobProcessor:
 
         result = LogprobResult()
         if any(x > 0 for x in top_logprobs_nums):
-            (
-                result.top_logprobs_val,
-                result.top_logprobs_idx,
-            ) = get_top_logprobs(logprobs, top_logprobs_nums, no_copy_to_cpu=True)
+            active_rows = [i for i, k in enumerate(top_logprobs_nums) if k > 0]
+            if len(active_rows) < len(top_logprobs_nums):
+                active_idx = _get_device_token_ids(active_rows, logprobs.device)
+                active_ks = [top_logprobs_nums[i] for i in active_rows]
+                active_vals, active_idxs = get_top_logprobs(
+                    logprobs.index_select(0, active_idx),
+                    active_ks,
+                    no_copy_to_cpu=True,
+                )
+                empty_val = logprobs.new_empty((0,))
+                empty_idx = active_idxs[0].new_empty((0,))
+                top_vals = [empty_val] * len(top_logprobs_nums)
+                top_idxs = [empty_idx] * len(top_logprobs_nums)
+                for pos, row_i in enumerate(active_rows):
+                    top_vals[row_i] = active_vals[pos]
+                    top_idxs[row_i] = active_idxs[pos]
+                result.top_logprobs_val = top_vals
+                result.top_logprobs_idx = top_idxs
+            else:
+                (
+                    result.top_logprobs_val,
+                    result.top_logprobs_idx,
+                ) = get_top_logprobs(logprobs, top_logprobs_nums, no_copy_to_cpu=True)
 
         if any(x is not None for x in token_ids_logprobs):
             (

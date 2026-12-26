@@ -207,6 +207,12 @@ for _op in (
         spec.CUDA_ONLY,
         target=f"sglang.kernels.ops.sampling.synthid_triton:{_op}_triton",
     )
+register_op(
+    "sampling.mask_support_stats",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="mask_stats",
+)
 for _op in ("sampling.gather_logit_bias", "sampling.add_logit_bias"):
     register_op(_op, KernelBackend.TRITON, spec.CUDA_OR_HIP, module="logit_bias")
 del _op
