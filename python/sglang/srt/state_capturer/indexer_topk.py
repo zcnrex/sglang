@@ -95,7 +95,10 @@ def create_indexer_capturer(
     num_tokens: int,
     max_running_requests: int,
     device: str,
+    is_draft_worker: bool = False,
 ) -> Optional[IndexerTopkCapturer]:
+    if is_draft_worker:
+        return None
 
     enable = get_exec().features.enable_return_indexer_topk
     # Producer wiring is CUDA/NPU-only; other backends
