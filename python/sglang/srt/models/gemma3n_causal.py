@@ -877,6 +877,7 @@ class Gemma3nForCausalLM(PreTrainedModel):
     # LoRA specific attributes
     supported_lora_modules = [
         ".qkv_proj",
+        ".q_proj",
         ".o_proj",
         ".gate_up_proj",
         ".down_proj",
@@ -963,6 +964,17 @@ class Gemma3nForCausalLM(PreTrainedModel):
                 weight_loader(param, loaded_weight)
                 loaded_params.add(name)
                 continue
+            if ".qkv_proj." in name and name not in params_dict:
+                q_name = name.replace(".qkv_proj.", ".q_proj.")
+                if q_name in params_dict:
+                    q_size = self.config.num_attention_heads * self.config.head_dim
+                    param = params_dict[q_name]
+                    weight_loader = getattr(
+                        param, "weight_loader", default_weight_loader
+                    )
+                    weight_loader(param, loaded_weight[:q_size])
+                    loaded_params.add(q_name)
+                    continue
             for param_name, shard_name, shard_id in stacked_params_mapping:
                 if shard_name not in name:
                     continue
