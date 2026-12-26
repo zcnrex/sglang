@@ -176,6 +176,18 @@ register_op("sampling.clover_penalty", KernelBackend.TRITON, spec.CUDA_ONLY)
 
 # Migrated from srt/layers/utils/hash.py (RFC #29630, Phase 2.5).
 register_op("sampling.murmur_hash32", KernelBackend.TRITON, module="murmur_hash")
+register_op(
+    "sampling.apply_fused_penalties",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="fused_penalties",
+)
+register_op(
+    "sampling.apply_min_new_tokens_penalty",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="fused_penalties",
+)
 
 
 register_op(

@@ -415,6 +415,44 @@ class PenaltyRows:
         return self._logit_penalties
 
     def apply(self, logits: torch.Tensor) -> None:
+        if (
+            _is_cuda
+            and logits.is_cuda
+            and logits.ndim == 2
+            and logits.stride(1) == 1
+            and self._logit_penalties is None
+        ):
+            tables = self.pool.live_tables()
+            if tables is None:
+                return
+            params = self._params(tables)
+            if self.kinds == _MIN_NEW_TOKENS:
+                from sglang.kernels.ops.sampling.fused_penalties import (
+                    apply_min_new_tokens_penalty,
+                )
+
+                apply_min_new_tokens_penalty(
+                    logits,
+                    self.rows,
+                    self.penalty_indices,
+                    tables.lens,
+                    params.min_new_tokens,
+                    params.stop_token_ids,
+                )
+                return
+            from sglang.kernels.ops.sampling.fused_penalties import (
+                apply_fused_penalties,
+            )
+
+            apply_fused_penalties(
+                logits,
+                self.rows,
+                self.penalty_indices,
+                tables.counts,
+                tables.lens if params.min_new_tokens is not None else None,
+                *params,
+            )
+            return
         additive, scaling = self.logit_penalties()
         if additive is not None:
             logits.add_(additive)
