@@ -1840,7 +1840,7 @@ class Scheduler(
                         ),
                         chunked_prefill_size=self.chunked_prefill_size,
                         waiting_queue_len=len(self.waiting_queue),
-                        require_mlp_sync=self.require_mlp_sync,
+                        attn_dp_enabled=self.attn_dp_enabled,
                     )
                 )
             else:

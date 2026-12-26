@@ -6,7 +6,7 @@ from typing import Optional
 def remaining_chunked_prefill_tokens(chunked_req) -> int:
     if chunked_req is None:
         return 0
-    return max(len(chunked_req.origin_input_ids) - chunked_req.extend_end, 0)
+    return max(len(chunked_req.full_untruncated_fill_ids) - chunked_req.extend_end, 0)
 
 
 def compute_prefill_decode_interval(
@@ -15,15 +15,15 @@ def compute_prefill_decode_interval(
     remaining_prefill_tokens: int,
     chunked_prefill_size: Optional[int],
     waiting_queue_len: int,
-    require_mlp_sync: bool,
+    attn_dp_enabled: bool,
     min_interval: int = 8,
 ) -> int:
     """Scale down ``base_interval`` by remaining chunks and waiting queue depth.
 
-    Under DP attention (``require_mlp_sync``), peer ranks can hold different
+    Under DP attention (``attn_dp_enabled``), peer ranks can hold different
     local queues and chunk state, so return ``base_interval`` unchanged.
     """
-    if base_interval <= 0 or require_mlp_sync:
+    if base_interval <= 0 or attn_dp_enabled:
         return base_interval
 
     remaining_chunks = (
