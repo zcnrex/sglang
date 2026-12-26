@@ -530,6 +530,9 @@ class WeightUpdater:
             custom_loader = dynamic_import(load_format)
             with _partial_weight_update_scope():
                 custom_loader(self.get_model(), named_tensors)
+            from sglang.srt.layers.hyperconnection import prepare_hc_weights
+
+            prepare_hc_weights(self.get_model(), refresh_only=True)
         elif load_format is None:
             with _partial_weight_update_scope():
                 self.get_model().load_weights(named_tensors)

@@ -540,9 +540,24 @@ class GatedResidual(nn.Module):
                     "Disabling SM100 tcgen05 hc_mix on CPU-offloaded "
                     "HyperConnection layers."
                 )
+        if not refresh_only or (
+            self._sm100_w_down_packed is not None
+            or self._sm100_w_up_interleaved is not None
+        ):
+            self.prepare_sm100_hc_weights(force=True)
         if getattr(self, "_jit_mix_ok", False) and hasattr(self, "input_mix_weight_up"):
+            from sglang.kernels.ops.gemm.hc_mix_splitk import pad_lowrank
+
             w_up = self.input_mix_weight_up.weight
+            # Share the unpadded interleaved up-weight buffer when split-K and
+            # SM100 tcgen05 layouts coincide (e.g. lowrank=256).
             if (
+                self._sm100_w_up_interleaved is not None
+                and pad_lowrank(w_up.shape[1]) == w_up.shape[1]
+            ):
+                self._mix_up_weight_padded = self._sm100_w_up_interleaved
+                self._mix_up_weight_padded_key = weight_cache_key(w_up, w_up)
+            elif (
                 w_up.is_cuda
                 and w_up.dtype in (torch.bfloat16, torch.float16)
                 and (not refresh_only or self._mix_up_weight_padded is not None)
@@ -550,11 +565,6 @@ class GatedResidual(nn.Module):
                 self._get_mix_up_weight_padded(force_refresh=True)
             elif self._mix_up_weight_padded is not None:
                 self._mix_up_weight_padded_key = None
-        if not refresh_only or (
-            self._sm100_w_down_packed is not None
-            or self._sm100_w_up_interleaved is not None
-        ):
-            self.prepare_sm100_hc_weights(force=True)
 
     def _flydsl_mix_ok(self) -> bool:
         if self._mix_flydsl_ok is None:

@@ -367,6 +367,18 @@ class SchedulerWeightUpdaterManager:
                 recv_req.serialized_named_tensors
             )
             runners = self._select_runners(recv_req.selector)
+            if recv_req.load_format == "direct":
+                from sglang.srt.model_executor.model_runner_components.weight_updater import (
+                    _direct_weight_update_error,
+                )
+
+                for _, runner in runners:
+                    if error := _direct_weight_update_error(
+                        runner.weight_updater.get_model()
+                    ):
+                        return UpdateWeightsFromTensorReqOutput(
+                            success=False, message=error
+                        )
             if error := self._derived_copy_write_error(
                 runners, named_tensors, recv_req.load_format, recv_req.selector
             ):

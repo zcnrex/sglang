@@ -2045,6 +2045,9 @@ class DFlashDraftModel(nn.Module):
                 layer.self_attn.absorb_kv_b_proj()
         if self.corrector is not None:
             self.corrector.refresh_derived_weights()
+        from sglang.srt.layers.hyperconnection import prepare_hc_weights
+
+        prepare_hc_weights(self, refresh_only=True)
         self._own_lm_head_loaded = True
 
 
