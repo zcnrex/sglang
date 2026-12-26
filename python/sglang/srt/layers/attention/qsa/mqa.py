@@ -1048,19 +1048,20 @@ def triton_qsa_mqa_decode_uniform(
             f"Uniform QSA MQA decode requires rows ({num_rows}) divisible by "
             f"rows_per_request ({rows_per_request})"
         )
+    padded_width = qsa_logits_width(max_model_len)
     if min_scored_len > 0:
         logits = torch.empty(
-            (num_rows, max_model_len), dtype=torch.float32, device=q.device
+            (num_rows, padded_width), dtype=torch.float32, device=q.device
         )
     else:
         logits = torch.full(
-            (num_rows, max_model_len),
+            (num_rows, padded_width),
             -float("inf"),
             dtype=torch.float32,
             device=q.device,
         )
     if num_rows == 0 or max_model_len == 0 or page_table.shape[1] == 0:
-        return logits
+        return logits[:, :max_model_len]
 
     scoring_dtype = _scoring_dtype(q, k_cache)
     q_in = q[:, :num_heads, :]
@@ -1113,7 +1114,7 @@ def triton_qsa_mqa_decode_uniform(
         STAGES=2,
         num_warps=1 if scoring_dtype == torch.float8_e4m3fn else 2,
     )
-    return logits
+    return logits[:, :max_model_len]
 
 
 def qsa_mqa_decode(

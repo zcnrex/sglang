@@ -1808,7 +1808,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             if layer_kv is None
             else layer_kv
         )
-        kv_view = getattr(kv, "view", None)
+        kv_view = kv.view
         if not isinstance(
             getattr(kv_view, "quant_method", None), FP4E4M3Block16KVCacheMethod
         ):
