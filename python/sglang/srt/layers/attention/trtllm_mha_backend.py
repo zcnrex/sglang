@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Optional
 import msgspec
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.trtllm_mha_graph_metadata import (
     Q_MODE_NONE,
     Q_MODE_STRIDED,
@@ -247,6 +248,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     # Layers that --kv-cache-dtype-skip-layers keeps in the model dtype.
     _model_dtype_kv_layer_ids: frozenset = frozenset()
     _keep_bf16_q: bool = False
+    _adaptive_full_attn_kv_splits: bool = False
 
     supports_ragged_verify_graph: bool = True
     # Set in __init__ when decode length-group plans are reused within a forward.
@@ -540,6 +542,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         self._full_attn_kv_splits = (
             0 if self.is_xqa_impl else envs.SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS.get()
         )
+        self._adaptive_full_attn_kv_splits = (
+            envs.SGLANG_OPT_ERGO_ADAPTIVE_KV_SPLITS.get()
+            and self._keep_bf16_q
+            and self.data_type == torch.float8_e4m3fn
+            and getattr(getattr(config, "hf_config", None), "model_type", None)
+            == "ergo"
+            and current_arch().is_sm(10, 3)
+        )
         if self._full_attn_kv_splits > 1:
             self._init_full_attn_kv_splits(v_head_dim=config.v_head_dim)
         self.decode_split_hoist = (
@@ -700,13 +710,20 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             self.workspace_buffer.numel() // 2 // scratch_bytes_per_cta,  # uint8
             self._multi_ctas_kv_counter_buffer.numel() // 4 // 8 * 8,
         )
+        adaptive = (
+            " Adaptive splitting enabled for nine-row verification with one KV head."
+            if self._adaptive_full_attn_kv_splits and self._full_attn_kv_splits == 64
+            else ""
+        )
         print_info_once(
             f"TRTLLM MHA full-attention decode: {self._full_attn_kv_splits} KV "
             f"splits per (request, KV head) at batch >= "
-            f"{self._full_attn_kv_split_min_bs}."
+            f"{self._full_attn_kv_split_min_bs}.{adaptive}"
         )
 
-    def _full_attn_kv_split_scope(self, *, window_left: int, batch_size: int, kv_cache):
+    def _full_attn_kv_split_scope(
+        self, *, window_left: int, batch_size: int, query: torch.Tensor, kv_cache
+    ):
         """The SM-count scope of one trtllm-gen decode call under
         SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS; a no-op on sliding-window layers."""
         if (
@@ -716,10 +733,24 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         ):
             return contextlib.nullcontext()
         k_cache = kv_cache[0] if isinstance(kv_cache, (tuple, list)) else kv_cache
+        num_kv_heads = k_cache.shape[-3]  # HND paged cache
+        splits = self._full_attn_kv_splits
+        # As more requests supply parallelism, use fewer partials per KV head.
+        # Apply the workspace and counter limits to the selected split count.
+        if (
+            self._adaptive_full_attn_kv_splits
+            and splits == 64
+            and num_kv_heads == 1
+            and 24 <= batch_size <= 64
+            and query.shape[0] == 9 * batch_size
+            and query.dtype == torch.bfloat16
+            and k_cache.dtype == torch.float8_e4m3fn
+        ):
+            splits = 32 if batch_size < 40 else 24
         sm_count = _full_attn_kv_split_sm_count(
-            splits=self._full_attn_kv_splits,
+            splits=splits,
             batch_size=batch_size,
-            num_kv_heads=k_cache.shape[-3],  # HND paged cache
+            num_kv_heads=num_kv_heads,
             device_sm_count=self._device_sm_count,
             max_split_ctas=self._full_attn_kv_split_max_ctas,
         )
@@ -2039,6 +2070,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             with self._full_attn_kv_split_scope(
                 window_left=window_left,
                 batch_size=group_query.shape[0] // q_len_per_req,  # as FlashInfer
+                query=group_query,
                 kv_cache=kv_cache,
             ):
                 return flashinfer.decode.trtllm_batch_decode_with_kv_cache(

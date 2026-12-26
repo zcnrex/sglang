@@ -757,6 +757,22 @@ class LogitsProcessor(nn.Module):
             enabled=self.do_tensor_parallel_all_gather and not self.use_attn_tp_group,
             skip_entry_sync=True,
         )
+        self._ergo_verify_gather = None
+        if (
+            envs.SGLANG_OPT_ERGO_MULTICAST_LOGITS.get()
+            and getattr(config, "model_type", None) == "ergo"
+            and self.vocab_size == 262144
+            and self.use_fp32_lm_head
+            and self.do_tensor_parallel_all_gather
+            and not self.use_attn_tp_group
+            and not self.use_tp_lm_head_all_to_all
+            and self._lm_head_vp_group is None
+        ):
+            from sglang.srt.layers.communication.ergo_logits import (
+                ErgoGraphLogitsGather,
+            )
+
+            self._ergo_verify_gather = ErgoGraphLogitsGather.create(draft=False)
 
         chunking_group = None
         if (
@@ -1631,6 +1647,13 @@ class LogitsProcessor(nn.Module):
             ):
                 logits = self._tp_lm_head_all_to_all(logits)
                 used_tp_lm_head_all_to_all = True
+            elif (
+                self._ergo_verify_gather is not None
+                and logits_metadata.forward_mode.is_target_verify()
+            ):
+                logits = self._gather_ergo_verify(
+                    logits, logits_metadata, use_logits_buffer
+                )
             else:
                 logits = self._logits_gatherer(logits)
             _trace_e2e_logits(
@@ -1651,6 +1674,20 @@ class LogitsProcessor(nn.Module):
         if keeps_lm_head_dtype:
             return self._mask_invalid_vocab_columns(logits[:, : self.vocab_size])
         return self._finish_logits(logits, logits_metadata, use_logits_buffer)
+
+    def _gather_ergo_verify(self, logits, logits_metadata, use_logits_buffer):
+        # Only borrow multicast storage when _finish_logits will copy it
+        # into the graph's own output before it escapes to the verifier.
+        out = logits_metadata.next_token_logits_buffer if use_logits_buffer else None
+        if (
+            out is not None
+            and out.dtype == torch.float32
+            and out.shape == (logits.shape[0], self.vocab_size)
+        ):
+            gathered = self._ergo_verify_gather.try_gather(logits)
+            if gathered is not None:
+                return gathered
+        return self._logits_gatherer(logits)
 
     def _finish_logits(
         self,

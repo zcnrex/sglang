@@ -26,7 +26,11 @@ from sglang.srt.layers.quantization.unquant import (
 )
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, layer_window_locs
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.models.dflash import DFlashDraftModel, DFlashMLAAttention
+from sglang.srt.models.dflash import (
+    DFlashDraftModel,
+    DFlashMLAAttention,
+    _is_ergo_model,
+)
 from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.speculative.dflash_utils import can_dflash_slice_qkv_weight
 from sglang.srt.speculative.dspark_components.dspark_config import (
@@ -642,6 +646,7 @@ class DSparkDraftMixin:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
         self._fused_kv_write_cache = None
         self._base_logits_gatherer: Optional[MultimemAllGatherer] = None
+        self._ergo_draft_gather = None
         self.logits_mup_width_multiplier = None
         dspark_config = parse_dspark_draft_config(draft_hf_config=config)
         if not dspark_config.require_markov():
@@ -716,6 +721,23 @@ class DSparkDraftMixin:
         if hasattr(self, "configure_embed_dtype"):
             self.configure_embed_dtype(self.embed_tokens)
         self.lm_head = lm_head
+        if (
+            envs.SGLANG_OPT_ERGO_MULTICAST_LOGITS.get()
+            and not self.supports_vocab_parallel_draft_logits
+            and self.gamma == 8
+            and self.sample_from_anchor
+            and getattr(lm_head, "tp_size", 1) == 8
+            and not getattr(lm_head, "use_attn_tp_group", False)
+            and lm_head.org_vocab_size == 262144
+            and lm_head.weight.dtype == torch.bfloat16
+            and get_spec().speculative_dspark_lm_head_dtype is None
+            and _is_ergo_model()
+        ):
+            from sglang.srt.layers.communication.ergo_logits import (
+                ErgoGraphLogitsGather,
+            )
+
+            self._ergo_draft_gather = ErgoGraphLogitsGather.create(draft=True)
         if self.quantize_markov_bias and isinstance(self.markov_head, VanillaMarkov):
             self.markov_head.bias_quant_dtype = (
                 get_spec().speculative_dspark_lm_head_dtype
@@ -774,6 +796,11 @@ class DSparkDraftMixin:
             return full_logits[..., : int(self.lm_head.org_vocab_size)], (
                 confidence_features
             )
+        # The folded Markov walk consumes this view in the draft graph.
+        if self._ergo_draft_gather is not None:
+            gathered = self._ergo_draft_gather.try_gather(local_logits)
+            if gathered is not None:
+                return gathered, confidence_features
         base_logits = gather_and_crop_vocab(local_logits, self.lm_head)
         return base_logits, confidence_features
 

@@ -2000,6 +2000,10 @@ class Envs:
     SGLANG_OPT_ERGO_MOE_OVERLAP = EnvBool(False)
     # Read cached FP8 prefixes into BF16 scratch for Ergo global prefill.
     SGLANG_OPT_ERGO_FA4_PREFILL = EnvBool(False)
+    # Reduce global attention split counts for larger Ergo verification batches.
+    SGLANG_OPT_ERGO_ADAPTIVE_KV_SPLITS = EnvBool(False)
+    # Gather target and draft vocabulary shards by multicast during graph replay.
+    SGLANG_OPT_ERGO_MULTICAST_LOGITS = EnvBool(False)
     # Fuse large BF16 prefill projections and TP8 reduce-scatter on B300.
     SGLANG_OPT_ERGO_GEMM_RS = EnvBool(False)
     # Reuse stable CUTLASS workspace bindings on aligned Ergo prefill projections.
