@@ -867,6 +867,7 @@ class TboForwardBatchPreparer:
                 # A one-request batch's bound; a split batch has none to give.
                 attention_kv_len_lower_bound=None,
                 return_hidden_states_before_norm=False,
+                full_cg_prefill_no_prefix=False,
                 # TBO children start unplanned — planned by the TBO-aware init
                 # flow; a stale parent "ready" would wrongly skip that.
                 forward_metadata_ready=False,

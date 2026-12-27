@@ -108,8 +108,22 @@ class CloverPreviewFlashInferBackend(FlashInferAttnBackend):
             for wrapper in self.prefill_cuda_graph_metadata[forward_batch.batch_size]:
                 wrapper.begin_forward = partial(fast_prefill_plan, wrapper)
 
-    def _prepare_cuda_graph_metadata(self, bs, num_tokens, forward_mode, spec_info):
-        super()._prepare_cuda_graph_metadata(bs, num_tokens, forward_mode, spec_info)
+    def _prepare_cuda_graph_metadata(
+        self,
+        bs,
+        num_tokens,
+        forward_mode,
+        spec_info,
+        *,
+        full_cg_prefill_no_prefix: bool = False,
+    ):
+        super()._prepare_cuda_graph_metadata(
+            bs,
+            num_tokens,
+            forward_mode,
+            spec_info,
+            full_cg_prefill_no_prefix=full_cg_prefill_no_prefix,
+        )
         if forward_mode.is_dllm_extend():
             self.forward_metadata.use_ragged = False
 
