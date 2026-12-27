@@ -2892,7 +2892,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     ) -> None:
         receiver = decode_req.kv_receiver
         if (
-            envs.SGLANG_ENABLE_DISAGG_DECODE_ASYNC_SEND_METADATA.get()
+            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
             and not decode_req.is_rebootstrap
             and not self.enable_staging
             and kwargs.get("destination", KVTransferDestination.DEVICE)
