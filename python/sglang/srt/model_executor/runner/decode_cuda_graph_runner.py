@@ -463,6 +463,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and (self.capture_forward_mode == ForwardMode.TARGET_VERIFY)
             and not self.model_runner.is_draft_worker
         )
+        if envs.SGLANG_OPT_ERGO_SORTED_KV_SPLITS.get():
+            self._init_sorted_verify_variants()
         self.capture_num_tokens: Optional[list[int]] = (
             self._build_ragged_verify_token_buckets()
             if self.ragged_verify_mode
@@ -818,6 +820,41 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if self.require_attn_tp_gather:
             return [num_tokens]
         return None
+
+    def _init_sorted_verify_variants(self) -> None:
+        """Add one target graph only when the backend can use both schedules."""
+        if (
+            type(self) is not DecodeCudaGraphRunner
+            or self.attention_graph_variants is not None
+            or self.attention_variant_sizes is not None
+            or not self.capture_forward_mode.is_target_verify()
+            or self.model_runner.is_draft_worker
+            or not self.model_runner.spec_algorithm.is_dspark()
+            or self.ragged_verify_mode
+            or self.require_gathered_buffer
+            or self.enable_two_batch_overlap
+            or self.enable_torch_compile
+            or self.model_runner.lora_manager is not None
+            or self.model_runner.hisparse_coordinator is not None
+        ):
+            return
+        parallel = get_parallel()
+        if parallel.tp_size != 8 or parallel.pp_size != 1 or parallel.attn_dp_enabled:
+            return
+        backend = self.attn_backend.resolve(self.capture_forward_mode)
+        if not getattr(backend, "_sorted_verify_splits", False):
+            return
+        from sglang.srt.layers.attention.trtllm_mha_backend import (
+            SortedVerifyGraphVariants,
+        )
+
+        variants = SortedVerifyGraphVariants()
+        if (
+            variants.batch_size in self.capture_bs
+            and self.captured_req_width == variants.width
+        ):
+            self.attention_graph_variants = variants
+            self.attention_variant_sizes = frozenset((variants.batch_size,))
 
     def _resolve_attention_variant(
         self, forward_batch: ForwardBatch, capture_batch_size: int

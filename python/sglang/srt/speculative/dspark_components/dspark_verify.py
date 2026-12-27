@@ -107,6 +107,31 @@ class TargetVerifyResult(msgspec.Struct, frozen=True):
     can_run_cuda_graph: bool
 
 
+def _verify_kv_longest_first(reqs, batch_size: int, width: int) -> bool:
+    """Check scheduler order without synchronizing device-resident KV lengths.
+
+    One overlapping result can add up to a whole block to the shorter row.
+    Require the rows to stay longest-first even in that case.
+    """
+    if not reqs or len(reqs) != batch_size:
+        return False
+    previous = None
+    for req in reqs:
+        length = getattr(req, "seqlen", None)
+        if (
+            type(length) is not int
+            or length < 1
+            or (previous is not None and length + width > previous)
+            or getattr(req, "input_embeds", None) is not None
+            or getattr(req, "multimodal_inputs", None) is not None
+            or getattr(req, "to_finish", None) is not None
+            or getattr(req, "eviction_request", None) is not None
+        ):
+            return False
+        previous = length
+    return True
+
+
 def candidate_request_length_bound(
     reqs, pending_verify_tokens: int = 0
 ) -> Optional[int]:
@@ -134,6 +159,7 @@ def candidate_request_length_bound(
 class TargetVerifyExecutor:
     _rejection_noise = None
     _split_accept_group = None
+    _check_kv_order = False
 
     def __init__(
         self,
@@ -157,6 +183,7 @@ class TargetVerifyExecutor:
         self._target_is_dsv41 = target_model_type(target_worker) == "deepseek_v41"
         self.gamma = int(gamma)
         self.verify_num_draft_tokens = verify_num_draft_tokens
+        self._check_kv_order = envs.SGLANG_OPT_ERGO_SORTED_KV_SPLITS.get()
         self.model_runner = model_runner
         self.kv_injector = kv_injector
         self._tp_sync = tp_sync
@@ -453,6 +480,10 @@ class TargetVerifyExecutor:
             live_seq_lens_cpu=batch.seq_lens_cpu,
             iteration_ids=verify_window.iteration_ids,
         )
+        if self._check_kv_order and verify_w == 9 and batch.batch_size() == 16:
+            verify_input.kv_longest_first = _verify_kv_longest_first(
+                batch.reqs, batch.batch_size(), verify_w
+            )
         batch.out_cache_loc = verify_cache_loc
         if batch.hisparse_coordinator is not None and not batch.forward_mode.is_idle():
             batch.hisparse_coordinator.prepare_spec_verify(batch)

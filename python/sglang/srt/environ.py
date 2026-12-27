@@ -2012,6 +2012,8 @@ class Envs:
     SGLANG_OPT_ERGO_FA4_SPLIT_PREFIX = EnvBool(False)
     # Reduce global attention split counts for larger Ergo verification batches.
     SGLANG_OPT_ERGO_ADAPTIVE_KV_SPLITS = EnvBool(False)
+    # Capture an extra global-attention variant for sorted B16 verification.
+    SGLANG_OPT_ERGO_SORTED_KV_SPLITS = EnvBool(False)
     # Gather target and draft vocabulary shards by multicast during graph replay.
     SGLANG_OPT_ERGO_MULTICAST_LOGITS = EnvBool(False)
     # Sample draft candidates across vocabulary shards before gathering logits.

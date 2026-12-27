@@ -139,6 +139,31 @@ def _native_fp4_prefill_output_capacity(
 _KV_SPLIT_SCRATCH_ROWS_PER_CTA = 128
 
 
+class SortedVerifyGraphVariants:
+    """Only a full, ordered verify bucket uses the reduced split count."""
+
+    batch_size = 16
+    width = 9
+    sorted_label = "trtllm_verify_sorted_32"
+    capture_labels = ("trtllm_verify_default", sorted_label)
+    _logged = False
+
+    def select(self, forward_batch: ForwardBatch) -> str:
+        spec = forward_batch.spec_info
+        if (
+            forward_batch.batch_size == self.batch_size
+            and forward_batch.forward_mode.is_target_verify()
+            and getattr(spec, "kv_longest_first", False)
+            and spec.draft_token_num == self.width
+            and spec.ragged_verify_layout is None
+        ):
+            if not self._logged:
+                logger.info("Selecting sorted Ergo verification graph at batch size 16")
+                self._logged = True
+            return self.sorted_label
+        return self.capture_labels[0]
+
+
 def _full_attn_kv_split_sm_count(
     *,
     splits: int,
@@ -249,6 +274,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     _model_dtype_kv_layer_ids: frozenset = frozenset()
     _keep_bf16_q: bool = False
     _adaptive_full_attn_kv_splits: bool = False
+    _sorted_verify_splits: bool = False
 
     supports_ragged_verify_graph: bool = True
     # Set in __init__ when decode length-group plans are reused within a forward.
@@ -552,6 +578,18 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         )
         if self._full_attn_kv_splits > 1:
             self._init_full_attn_kv_splits(v_head_dim=config.v_head_dim)
+        self._sorted_verify_splits = (
+            self._adaptive_full_attn_kv_splits
+            and envs.SGLANG_OPT_ERGO_SORTED_KV_SPLITS.get()
+            and self._full_attn_kv_splits == 64
+            and self._full_attn_kv_split_min_bs == 1
+            and self._full_attn_kv_split_max_ctas
+            >= 32 * SortedVerifyGraphVariants.batch_size
+            and self.decode_seq_len_splits == 1
+            and getattr(self, "dcp_size", 1) == 1
+            and not model_runner.is_draft_worker
+            and self.page_size == 64
+        )
         self.decode_split_hoist = (
             self.decode_seq_len_splits > 1
             and envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
@@ -747,6 +785,26 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             and k_cache.dtype == torch.float8_e4m3fn
         ):
             splits = 32 if batch_size < 40 else 24
+        elif (
+            self._sorted_verify_splits
+            and batch_size == SortedVerifyGraphVariants.batch_size
+            and window_left == -1
+            and query.shape == (batch_size * SortedVerifyGraphVariants.width, 8, 128)
+            and query.dtype == torch.bfloat16
+            and k_cache.shape[-3:] == (1, 64, 128)
+            and k_cache.dtype == torch.float8_e4m3fn
+        ):
+            from sglang.srt.model_executor.runner_utils.capture_mode import (
+                get_capture_attention_variant,
+            )
+
+            # The override is baked into a separate graph. Eager calls and the
+            # default graph (including a padded replay) keep the original split.
+            if (
+                get_capture_attention_variant()
+                == SortedVerifyGraphVariants.sorted_label
+            ):
+                splits = 32
         sm_count = _full_attn_kv_split_sm_count(
             splits=splits,
             batch_size=batch_size,
