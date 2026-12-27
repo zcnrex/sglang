@@ -1496,8 +1496,7 @@ class DeepseekSparseAttnBackend(
 
     def _make_prefill_graph_seq_lens(self) -> Optional[torch.Tensor]:
         if not (
-            envs.SGLANG_ENABLE_DSA_PREFILL_ATTN_IN_CUDA_GRAPH.get()
-            and _is_cuda
+            _is_cuda
             and check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
             and self.dsa_prefill_impl == "trtllm"
             and self.kv_cache_dtype == torch.float8_e4m3fn

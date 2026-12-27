@@ -1290,7 +1290,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         if not (
             self.use_dsa_indexer_fusion
-            and envs.SGLANG_ENABLE_DSA_PREFILL_INDEXER_PREP_IN_CUDA_GRAPH.get()
             and not self._aiter_fused_fp8_active(forward_batch)
             and not self.dsa_enable_prefill_cp
         ):

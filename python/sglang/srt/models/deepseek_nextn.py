@@ -174,8 +174,7 @@ class DeepseekModelNextN(nn.Module):
         # Pooled-index DSA (index_kpool > 1, e.g. GLM-5.3-Flash) keeps prefill
         # attention as an eager break, so capturing NextN regressed 8K TTFT.
         self.exposes_decoder_as_layers = (
-            envs.SGLANG_ENABLE_NEXTN_DRAFT_PREFILL_CUDA_GRAPH.get()
-            and not get_parallel().attn_dp_enabled
+            not get_parallel().attn_dp_enabled
             and get_parallel().pp_size == 1
             and not is_cp_enabled()
             and (not is_deepseek_dsa(config) or get_dsa_index_kpool(config) <= 1)
