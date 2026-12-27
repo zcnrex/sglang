@@ -1477,7 +1477,9 @@ class DeepseekSparseAttnBackend(
         else:
             self.workspace_buffer = None
 
-        self._prefill_graph_seq_lens = self._make_prefill_graph_seq_lens()
+        self._prefill_graph_seq_lens = self._make_prefill_graph_seq_lens(
+            model_runner.max_running_requests
+        )
         self._prefill_graph_min_rows = self._resolve_prefill_graph_min_rows()
         self._max_eager_attn_prefill_rows = (
             _max_eager_attn_prefill_rows(
@@ -1494,7 +1496,9 @@ class DeepseekSparseAttnBackend(
                 self._prefill_graph_min_rows,
             )
 
-    def _make_prefill_graph_seq_lens(self) -> Optional[torch.Tensor]:
+    def _make_prefill_graph_seq_lens(
+        self, max_running_requests: int = 0
+    ) -> Optional[torch.Tensor]:
         if not (
             _is_cuda
             and check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
@@ -1520,6 +1524,8 @@ class DeepseekSparseAttnBackend(
             and not get_parallel().attn_dp_enabled
             and not is_dsa_enable_prefill_cp()
             and not get_exec().overlap.enable_two_batch_overlap
+            # Adaptive speculation swaps backend instances between captures.
+            and not get_spec().speculative_adaptive
         ):
             return None
         if _layerwise_kv_load_configured():
@@ -1532,8 +1538,9 @@ class DeepseekSparseAttnBackend(
         if not buckets:
             return None
         capacity = max(buckets)
+        decode_capacity = _prims_ts_decode_max_rows(max_running_requests)
         # Before any capture: growing the counter later frees what graphs replay.
-        self._ensure_multi_ctas_kv_counter_capacity(capacity)
+        self._ensure_multi_ctas_kv_counter_capacity(max(capacity, decode_capacity))
         return torch.ones(capacity, dtype=torch.int32, device=self.device)
 
     def _resolve_prefill_graph_min_rows(self) -> int:
@@ -2622,7 +2629,14 @@ class DeepseekSparseAttnBackend(
 
         # Sized by query rows, not requests: target verify captures
         # speculative_num_draft_tokens rows per request.
-        self._ensure_multi_ctas_kv_counter_capacity(max(max_bs, max_num_tokens))
+        prefill_capacity = (
+            self._prefill_graph_seq_lens.shape[0]
+            if self._prefill_graph_seq_lens is not None
+            else 0
+        )
+        self._ensure_multi_ctas_kv_counter_capacity(
+            max(max_bs, max_num_tokens, prefill_capacity)
+        )
 
     def _multi_ctas_kv_counter_for(self, num_query_rows: int) -> Optional[torch.Tensor]:
         # A prefill batch wider than TRTLLM_MLA_MAX_BATCH_SIZE takes a temporary;

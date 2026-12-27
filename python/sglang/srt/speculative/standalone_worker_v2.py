@@ -6,6 +6,7 @@ from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.runtime_context import (
     get_device,
+    get_parallel,
     get_schedule,
     get_spec,
 )
@@ -64,6 +65,8 @@ class StandaloneDraftWorker(EagleDraftWorker):
             DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
         )
 
+        # Capture target PP size before draft_pp_context hides it.
+        self._target_pp_size = get_parallel().pp_size
         # Load draft model weights only, under the MoE backends its captures and
         # forwards (inherited from EagleDraftWorker) run with.
         with (
