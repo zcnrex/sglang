@@ -12,7 +12,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
-from sglang.srt.environ import envs
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -155,6 +155,8 @@ def _can_use_sm103_fast_mega_gate(
     e = weight.shape[0] if weight.dim() == 2 else 0
     return (
         current_arch().is_sm(10, 3)
+        and not torch.are_deterministic_algorithms_enabled()
+        and not is_batch_invariant_mode_enabled()
         and hash_topk_ids is None
         and ep_rank >= 0
         and e in _SUPPORTED_EXPERTS
@@ -340,37 +342,33 @@ def bf16_mega_gate(
     out: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     ids, weights = _alloc_or_unpack_out(hidden_states, top_k, out)
-    if (
-        envs.SGLANG_OPT_SM103_FAST_MEGA_GATE.get()
-        and _can_use_sm103_fast_mega_gate(
-            hidden_states,
-            weight,
-            top_k,
-            ids,
-            weights,
-            ep_rank=ep_rank,
-            bias=bias,
-            image_bias=image_bias,
-            image_token_mask=image_token_mask,
-            valid_token_mask=valid_token_mask,
-            hash_topk_ids=hash_topk_ids,
-            to_physical_map=to_physical_map,
-            logical_count=logical_count,
-        )
-        and _try_sm103_fast_mega_gate(
-            hidden_states,
-            weight,
-            ids,
-            weights,
-            routed_scaling_factor=routed_scaling_factor,
-            ep_rank=ep_rank,
-            bias=bias,
-            image_bias=image_bias,
-            image_token_mask=image_token_mask,
-            valid_token_mask=valid_token_mask,
-            to_physical_map=to_physical_map,
-            logical_count=logical_count,
-        )
+    if _can_use_sm103_fast_mega_gate(
+        hidden_states,
+        weight,
+        top_k,
+        ids,
+        weights,
+        ep_rank=ep_rank,
+        bias=bias,
+        image_bias=image_bias,
+        image_token_mask=image_token_mask,
+        valid_token_mask=valid_token_mask,
+        hash_topk_ids=hash_topk_ids,
+        to_physical_map=to_physical_map,
+        logical_count=logical_count,
+    ) and _try_sm103_fast_mega_gate(
+        hidden_states,
+        weight,
+        ids,
+        weights,
+        routed_scaling_factor=routed_scaling_factor,
+        ep_rank=ep_rank,
+        bias=bias,
+        image_bias=image_bias,
+        image_token_mask=image_token_mask,
+        valid_token_mask=valid_token_mask,
+        to_physical_map=to_physical_map,
+        logical_count=logical_count,
     ):
         return weights, ids
     return bf16_mega_gate_deepgemm(
