@@ -122,7 +122,13 @@ class TestSplitPrefixPrefill(CustomTestCase):
             ko[: len(rows)].copy_(kc.float()[rows])
             vo[: len(rows)].copy_(vc.float()[rows])
 
+        query = q
+
         def attend(q, k, v, *, causal, softmax_scale, **kwargs):
+            if striped and not causal:
+                self.assertEqual(q.shape[0], 4)
+                self.assertEqual(q.stride(0), 0)
+                self.assertEqual(q.data_ptr(), query.data_ptr())
             scores = q.float().transpose(1, 2) @ k.float().transpose(1, 2).transpose(
                 -1, -2
             )

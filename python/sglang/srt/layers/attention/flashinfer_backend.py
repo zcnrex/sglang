@@ -506,7 +506,8 @@ class ErgoPrefillPlan:
             softmax_scale=scale, num_splits=1, pack_gqa=True, return_lse=True
         )
         old, old_lse = flash_attn_func(
-            q.unsqueeze(0).expand(4, -1, -1, -1).contiguous(),
+            # All stripes read the same query. FA4 accepts a zero batch stride.
+            q.unsqueeze(0).expand(4, -1, -1, -1),
             prefix_k.view(4, -1, 1, 128),
             prefix_v.view(4, -1, 1, 128),
             causal=False,
