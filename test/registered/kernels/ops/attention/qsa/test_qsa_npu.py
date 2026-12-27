@@ -511,6 +511,8 @@ def test_qwen38_block_prefill(block_backend):
         positions=positions.npu(),
         extend_seq_lens=torch.tensor(sizes, dtype=torch.int32, device="npu"),
         extend_seq_lens_cpu=sizes,
+        extend_prefix_lens_cpu=None,
+        attn_cp_metadata=None,
         spec_info=None,
         mrope_positions=None,
         out_cache_loc=block_backend.req_to_token[requests.npu(), positions.npu()],

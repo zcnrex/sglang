@@ -68,6 +68,7 @@ class _DispatchMetadata:
     prefill_tp_layout = None
     prefill_row_sequence_lengths = None
     prefill_row_lengths = None
+    prefill_compress_group_locs = None
     # Consumed by the real _pending_ring_slots helper the dispatch indexer
     # borrows: one token row owned by request slot 1.
     token_to_batch_idx = torch.zeros(2, dtype=torch.int32)

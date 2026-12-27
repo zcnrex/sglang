@@ -3853,6 +3853,8 @@ def prewarm_qsa_prefill_kernels(
 
     runs = 0
     for (nq, nkv, hd), _ in attn_geoms.items():
+        if hd <= 0 or (hd & (hd - 1)) != 0:
+            continue
         scale = hd**-0.5
         cu_1 = torch.tensor([0, 1], dtype=torch.int64, device=device)
         for tq in _unique_qs(False):

@@ -874,6 +874,7 @@ def test_qsa_indexer_ignores_dp_attention_token_padding():
             prefill_tp_layout=None,
             prefill_row_sequence_lengths=None,
             prefill_row_lengths=None,
+            prefill_compress_group_locs=None,
             get_token_to_batch_idx=lambda: mapping,
             prefill_max_row_keys=lambda *_: None,
             get_prefill_mqa_inputs=lambda layer_id, logical_positions, query_sequence_ids=None: (
@@ -1159,6 +1160,8 @@ def test_qsa_extend_rope_matrix_uses_mrope_coordinates():
         extend_seq_lens=torch.tensor([num_tokens], dtype=torch.int32),
         extend_seq_lens_cpu=[num_tokens],
         extend_prefix_lens=torch.zeros(1, dtype=torch.int32),
+        extend_prefix_lens_cpu=None,
+        attn_cp_metadata=None,
         positions=flat,
         mrope_positions=mrope,
         input_ids=torch.zeros(num_tokens, dtype=torch.int32),
@@ -1340,6 +1343,7 @@ class _DispatchMetadata:
     prefill_tp_layout = None
     prefill_row_sequence_lengths = None
     prefill_row_lengths = None
+    prefill_compress_group_locs = None
     # Consumed by the real _pending_ring_slots helper the dispatch indexer
     # borrows: one token row owned by request slot 1.
     token_to_batch_idx = torch.zeros(2, dtype=torch.int32)
@@ -1484,6 +1488,7 @@ def test_qsa_extend_metadata_carries_host_sequence_lengths(monkeypatch, is_npu):
         extend_seq_lens=torch.tensor([4, 6], dtype=torch.int32),
         extend_seq_lens_cpu=[4, 6],
         extend_prefix_lens=torch.tensor([4, 0], dtype=torch.int32),
+        extend_prefix_lens_cpu=None,
         positions=torch.tensor([4, 5, 6, 7, 0, 1, 2, 3, 4, 5]),
         mrope_positions=None,
         input_ids=torch.zeros(10, dtype=torch.int32),
@@ -2557,9 +2562,12 @@ def test_qsa_extend_reads_cached_prefix_in_place(
     batch = SimpleNamespace(
         forward_mode=ForwardMode.EXTEND,
         token_to_kv_pool=case.backend.token_to_kv_pool,
+        seq_lens=None,
         seq_lens_cpu=case.seq_lens,
         extend_seq_lens=torch.tensor(extend_lens, dtype=torch.int32, device="cuda"),
         extend_seq_lens_cpu=extend_lens,
+        extend_prefix_lens_cpu=None,
+        attn_cp_metadata=None,
         req_pool_indices=torch.tensor(
             case.req_indices, dtype=torch.int32, device="cuda"
         ),
@@ -2640,8 +2648,10 @@ def test_qsa_cp_extend_reads_cached_prefix_in_place(
     monkeypatch.setattr(qsa_backend_module, "get_cp_strategy", lambda: strategy)
     batch = SimpleNamespace(
         attn_cp_metadata=meta,
+        seq_lens=None,
         seq_lens_cpu=case.seq_lens,
         extend_seq_lens_cpu=extend_lens,
+        extend_prefix_lens_cpu=None,
         req_pool_indices=torch.tensor(case.req_indices, device="cuda"),
         out_cache_loc=case.out_cache_loc,
     )
