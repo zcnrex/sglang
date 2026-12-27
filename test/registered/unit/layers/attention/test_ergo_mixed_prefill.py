@@ -17,7 +17,7 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestMixedPrefill(CustomTestCase):
-    def test_single_short_prefill_dispatch(self):
+    def test_single_fixed_prefill_dispatch(self):
         def plan(p, n):
             batch = SimpleNamespace(
                 batch_size=1,
@@ -50,7 +50,7 @@ class TestMixedPrefill(CustomTestCase):
         ):
             for p, n in ((303104, 115), (101312, 191), (303104, 255)):
                 selected = plan(p, n)
-                self.assertTrue(selected.short_prefill)
+                self.assertTrue(selected.fixed_prefill)
                 self.assertFalse(selected.mixed_prefill)
                 self.assertEqual(selected.slots.numel(), p)
                 self.assertEqual(selected.cu_kv.tolist(), [0, p + n])
@@ -63,7 +63,24 @@ class TestMixedPrefill(CustomTestCase):
                 (99968, 255),
             ):
                 self.assertIsNone(plan(p, n))
-            self.assertFalse(plan(303104, 256).short_prefill)
+            self.assertFalse(plan(303104, 256).fixed_prefill)
+            with envs.SGLANG_OPT_ERGO_FA4_FIXED_PREFILL.override(False):
+                self.assertFalse(plan(147456, 2119).fixed_prefill)
+            with envs.SGLANG_OPT_ERGO_FA4_FIXED_PREFILL.override(True):
+                for n, splits in ((2048, 0), (2304, 0), (2305, 8), (3200, 8)):
+                    fixed = plan(81920, n)
+                    self.assertTrue(fixed.fixed_prefill)
+                    self.assertEqual(fixed.num_splits, splits)
+                    self.assertFalse(fixed.split_prefix)
+                    self.assertFalse(fixed.mixed_prefill)
+                for p, n in ((81856, 2119), (147456, 2047), (147456, 3201)):
+                    fallback = plan(p, n)
+                    self.assertFalse(fallback.fixed_prefill)
+                    self.assertEqual(fallback.num_splits, 0)
+                with patch.object(
+                    backend, "is_in_prefill_graph_scope", return_value=True
+                ):
+                    self.assertFalse(plan(147456, 2119).fixed_prefill)
             with envs.SGLANG_OPT_ERGO_FA4_SHORT_PREFILL.override(False):
                 self.assertIsNone(plan(303104, 255))
             with patch.object(backend, "is_in_prefill_graph_scope", return_value=True):
@@ -164,6 +181,7 @@ class TestMixedPrefill(CustomTestCase):
         def attend(
             q, k, v, *, causal, softmax_scale, num_splits, pack_gqa, return_lse=False
         ):
+            self.assertEqual(num_splits, 8 if fixed else int(return_lse))
             n, m = q.shape[1], v.shape[1]
             # Uniform attention in a single sequence. A short suffix starts at
             # the lower-right causal offset. A split prefix is wholly visible.
@@ -184,8 +202,12 @@ class TestMixedPrefill(CustomTestCase):
         )
         long = ([1, 3], [6.0, 8.0, 10.0], [4.0, 5.0, 6.0])
         short = ([0, 4, 2], [12.0], [9.0])
-        for pair in ((long, short), (short, long)):
-            slots, values, expected = (a + b for a, b in zip(*pair, strict=True))
+        single = ([1, 3, 0, 4, 2], [12.0, 14.0, 16.0, 18.0], [7.0, 8.0, 9.0, 10.0])
+        for pair in ((long, short), (short, long), (single,)):
+            fixed = len(pair) == 1
+            slots, values, expected = (
+                single if fixed else (a + b for a, b in zip(*pair, strict=True))
+            )
             spans = tuple((len(p), len(v)) for p, v, _ in pair)
             q = torch.zeros(4, 8, 128, dtype=torch.bfloat16)
             v = torch.zeros(4, 10, 128, dtype=torch.bfloat16)[:, -1:]
@@ -195,12 +217,14 @@ class TestMixedPrefill(CustomTestCase):
                 torch.tensor(slots, dtype=torch.int32),
                 spans,
                 scratch,
-                torch.tensor([0, spans[0][1], 4]),
-                torch.tensor([0, sum(spans[0]), 9]),
+                torch.tensor([0, 4] if fixed else [0, spans[0][1], 4]),
+                torch.tensor([0, 9] if fixed else [0, sum(spans[0]), 9]),
                 4,
-                3,
-                5,
-                mixed_prefill=True,
+                4 if fixed else 3,
+                9 if fixed else 5,
+                num_splits=8 if fixed else 0,
+                mixed_prefill=not fixed,
+                fixed_prefill=fixed,
             )
             with (
                 patch.dict(
@@ -217,6 +241,7 @@ class TestMixedPrefill(CustomTestCase):
                 patch.object(gather_fp8_prefix, "gather_fp8_prefix", gather),
                 patch.object(backend.ErgoPrefillPlan, "_logged_split", True),
                 patch.object(backend.ErgoPrefillPlan, "_logged_mixed", True),
+                patch.object(backend.ErgoPrefillPlan, "_logged_fixed", True),
             ):
                 result = plan.forward(
                     q,
@@ -229,6 +254,9 @@ class TestMixedPrefill(CustomTestCase):
                 :, None, None
             ].expand_as(q)
             torch.testing.assert_close(result, reference, rtol=0, atol=0)
+            if fixed:
+                self.assertTrue(scratch.isfinite().all())
+                continue
             gap = 2 if pair[0] is long else 6
             self.assertTrue(scratch[:, gap : gap + 3].isnan().all())
             self.assertEqual(int(scratch[1, :, 0, 0].isnan().sum()), 3)

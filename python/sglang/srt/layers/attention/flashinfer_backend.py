@@ -179,7 +179,7 @@ class ErgoPrefillPlan:
     _logged = False
     _logged_split = False
     _logged_striped = False
-    _logged_short = False
+    _logged_fixed = False
     _logged_mixed = False
 
     slots: torch.Tensor
@@ -194,7 +194,7 @@ class ErgoPrefillPlan:
     split_prefix: bool = False
     striped_prefix: bool = False
     mixed_prefill: bool = False
-    short_prefill: bool = False
+    fixed_prefill: bool = False
 
     @classmethod
     def prepare(cls, batch, slots, scratch, qo_indptr, prefix_indptr):
@@ -242,7 +242,16 @@ class ErgoPrefillPlan:
             and n_prefix >= (100_000 if n_q >= 191 else 303_104)
             and envs.SGLANG_OPT_ERGO_FA4_SHORT_PREFILL.get()
         )
-        if (mixed or short) and not (
+        # A single extension can use fixed-length causal attention without
+        # replaying another request's prefix. Use the live length, not a
+        # padded graph bucket, to bound the split workspace.
+        fixed = (
+            bs == 1
+            and 2048 <= n_q <= 3200
+            and n_prefix >= 81920
+            and envs.SGLANG_OPT_ERGO_FA4_FIXED_PREFILL.get()
+        )
+        if (mixed or short or fixed) and not (
             slots.ndim == 1
             and slots.dtype == torch.int32
             and slots.is_contiguous()
@@ -255,7 +264,7 @@ class ErgoPrefillPlan:
             and cls._supports_mixed_device(scratch)
             and cls._can_split_prefix()
         ):
-            mixed = short = False
+            mixed = short = fixed = False
         if min(extend) < 64 and not mixed:
             return None
         # A short suffix in a packed batch otherwise sends the entire batch
@@ -293,6 +302,10 @@ class ErgoPrefillPlan:
             and min(prefix) >= 90_000
             and max(prefix) >= 2 * min(prefix)
         )
+        num_splits = 6 if split_kv else 0
+        if fixed and n_q > 2304:
+            # At most 8 * 3200 * 8 * (128 + 1) FP32 partials.
+            num_splits = 8
         # Only a single long chunk amortizes the second FA4 call and merge.
         # The enclosing backend already restricts this plan to eager SM100.
         split_prefix = (
@@ -310,7 +323,7 @@ class ErgoPrefillPlan:
             n_q,
             max(extend),
             max(p + n for p, n in spans),
-            num_splits=6 if split_kv else 0,
+            num_splits=num_splits,
             split_prefix=split_prefix,
             striped_prefix=(
                 split_prefix
@@ -322,7 +335,7 @@ class ErgoPrefillPlan:
                 and cls._supports_mixed_device(scratch)
             ),
             mixed_prefill=mixed,
-            short_prefill=short,
+            fixed_prefill=short or fixed,
         )
 
     @classmethod
@@ -373,7 +386,7 @@ class ErgoPrefillPlan:
             and k.dtype == v.dtype == torch.bfloat16
             and k.shape == v.shape == (self.query_rows, 1, 128)
             and (
-                not (self.mixed_prefill or self.short_prefill or self.striped_prefix)
+                not (self.mixed_prefill or self.fixed_prefill or self.striped_prefix)
                 or (
                     q.shape[1:] in ((8, 128), (1024,))
                     and q.is_contiguous()
@@ -399,7 +412,7 @@ class ErgoPrefillPlan:
         )
         from sglang.kernels.ops.kvcache.gather_fp8_prefix import gather_fp8_prefix
 
-        if self.mixed_prefill or self.short_prefill:
+        if self.mixed_prefill or self.fixed_prefill:
             return self._forward_mixed(q.view(-1, 8, 128), k, v, kv_cache, scale)
         k_all, v_all = self.scratch.unbind()
         if self.split_prefix:
@@ -452,7 +465,7 @@ class ErgoPrefillPlan:
             start = p + i
             keys, values = self.scratch[:, start : start + prefix + count].unbind()
             gather_fp8_prefix(*kv_cache, self.slots[p : p + prefix], keys, values)
-            if not self.short_prefill and count == self.max_q:
+            if self.mixed_prefill and count == self.max_q:
                 out = self._forward_split_prefix(
                     q[rows], keys[:prefix], values[:prefix], k[rows], v[rows], scale
                 )
@@ -465,17 +478,17 @@ class ErgoPrefillPlan:
                     values.unsqueeze(0),
                     softmax_scale=scale,
                     causal=True,
-                    num_splits=0,
+                    num_splits=self.num_splits,
                     pack_gqa=True,
                 )
                 out = fixed[0]
             outputs.append(out)
             p += prefix
             i += count
-        if self.short_prefill:
-            if not ErgoPrefillPlan._logged_short:
-                logger.info("Ergo FA4 short prefill dispatched")
-                ErgoPrefillPlan._logged_short = True
+        if self.fixed_prefill:
+            if not ErgoPrefillPlan._logged_fixed:
+                logger.info("Ergo FA4 fixed-length prefill dispatched")
+                ErgoPrefillPlan._logged_fixed = True
             return outputs[0]
         if not ErgoPrefillPlan._logged_mixed:
             logger.info("Ergo FA4 mixed prefill dispatched")
