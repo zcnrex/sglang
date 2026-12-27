@@ -918,7 +918,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         extend_lens = extend_lens.long()[: lengths.numel()]
         prefix_lens = (lengths - extend_lens).clamp_min(0)
         has_unaligned_prefix = forward_batch.forward_mode.is_mixed()
-        extend_prefix_lens_cpu = getattr(forward_batch, "extend_prefix_lens_cpu", None)
+        extend_prefix_lens_cpu = forward_batch.extend_prefix_lens_cpu
         if not has_unaligned_prefix and extend_prefix_lens_cpu is not None:
             has_unaligned_prefix = any(
                 int(p) % ratio != 0 for p in extend_prefix_lens_cpu[: lengths.numel()]
@@ -1092,9 +1092,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 : token_to_batch_idx.numel()
             ]
             has_unaligned_prefix = forward_batch.forward_mode.is_mixed()
-            extend_prefix_lens_cpu = getattr(
-                forward_batch, "extend_prefix_lens_cpu", None
-            )
+            extend_prefix_lens_cpu = forward_batch.extend_prefix_lens_cpu
             if not has_unaligned_prefix and extend_prefix_lens_cpu is not None:
                 has_unaligned_prefix = any(
                     int(p) % self.compress_ratio != 0
@@ -1320,8 +1318,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             and not self._is_speculative_paged_mode(forward_batch.forward_mode)
             and self.token_to_kv_pool is not None
             and self.req_to_token_pool is not None
-            and getattr(forward_batch, "extend_seq_lens_cpu", None) is not None
-            and getattr(forward_batch, "seq_lens_cpu", None) is not None
+            and forward_batch.extend_seq_lens_cpu is not None
+            and forward_batch.seq_lens_cpu is not None
         ):
             extend_cpu = forward_batch.extend_seq_lens_cpu
             num_extend_reqs = (
@@ -2002,12 +2000,11 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     def _fp4_kv(self, layer_id):
         kv = self.token_to_kv_pool.layer_router.read(layer_id)
-        kv_view = getattr(kv, "view", None)
         if not isinstance(
-            getattr(kv_view, "quant_method", None), FP4E4M3Block16KVCacheMethod
+            getattr(kv.view, "quant_method", None), FP4E4M3Block16KVCacheMethod
         ):
             return None
-        k, v, k_scales, v_scales = kv_view.get_raw_kv_buffer(kv.view_layer_id)
+        k, v, k_scales, v_scales = kv.view.get_raw_kv_buffer(kv.view_layer_id)
         return k, v, (k_scales.view(torch.uint8), v_scales.view(torch.uint8))
 
     def _can_defer_block_expansion(self, forward_mode):
@@ -2087,15 +2084,13 @@ class QwenSparseAttnBackend(AttentionBackend):
         mode = forward_batch.forward_mode
         if not mode.is_extend() or self._is_speculative_paged_mode(mode):
             return False
-        if getattr(
-            forward_batch, "attn_cp_metadata", None
-        ) is not None and is_cp_active(forward_batch):
+        if forward_batch.attn_cp_metadata is not None and is_cp_active(forward_batch):
             return False
         geom = self._get_flashinfer_prefill_pool_geometry()
         if geom is None or self._flashinfer_prefill_tp_q_heads <= 0:
             return False
         kv_dtype, head_dim, kv_heads, page_size = geom
-        runner_dtype = getattr(self.runner, "dtype", None)
+        runner_dtype = self.runner.dtype if self.runner is not None else None
         return is_flashinfer_qsa_prefill_supported(
             kv_dtype=kv_dtype,
             block_size=self.compress_ratio,
@@ -2203,9 +2198,11 @@ class QwenSparseAttnBackend(AttentionBackend):
                 src = src[:limit]
             return [int(x) for x in src]
 
-        ext_src = getattr(forward_batch, "extend_seq_lens_cpu", None)
-        if ext_src is None:
-            ext_src = getattr(forward_batch, "extend_seq_lens", None)
+        ext_src = (
+            forward_batch.extend_seq_lens_cpu
+            if forward_batch.extend_seq_lens_cpu is not None
+            else forward_batch.extend_seq_lens
+        )
         if ext_src is None:
             raise ValueError(
                 "QSA extend requires extend_seq_lens or extend_seq_lens_cpu"
@@ -2216,9 +2213,11 @@ class QwenSparseAttnBackend(AttentionBackend):
             raise ValueError(
                 f"QSA extend request count mismatch: extend_seq_lens={num_reqs}, metadata={metadata.sequence_lengths.numel()}"
             )
-        seq_src = getattr(forward_batch, "seq_lens_cpu", None)
-        if seq_src is None:
-            seq_src = getattr(forward_batch, "seq_lens", None)
+        seq_src = (
+            forward_batch.seq_lens_cpu
+            if forward_batch.seq_lens_cpu is not None
+            else forward_batch.seq_lens
+        )
         if seq_src is None and metadata is not None:
             seq_src = metadata.sequence_lengths
         if seq_src is None:
@@ -2251,13 +2250,13 @@ class QwenSparseAttnBackend(AttentionBackend):
         cu_seqlens_q_cpu = torch.tensor([0] + extend_lens, dtype=torch.int32).cumsum(
             0, dtype=torch.int32
         )
-        ext_fb = getattr(forward_batch, "extend_seq_lens", None)
+        ext_fb = forward_batch.extend_seq_lens
         extend_lens_gpu = (
             ext_fb[:num_reqs].to(device=device, dtype=torch.int32)
             if ext_fb is not None
             else torch.tensor(extend_lens, dtype=torch.int32, device=device)
         )
-        seq_fb = getattr(forward_batch, "seq_lens", None)
+        seq_fb = forward_batch.seq_lens
         seq_lens_gpu = (
             seq_fb[:num_reqs].to(device=device, dtype=torch.int32).contiguous()
             if seq_fb is not None
@@ -2628,14 +2627,14 @@ class QwenSparseAttnBackend(AttentionBackend):
         metadata = self.forward_metadata
         if (
             metadata is not None
-            and getattr(metadata, "sequence_lengths", None) is not None
+            and metadata.sequence_lengths is not None
             and metadata.sequence_lengths.shape[0] >= batch_size
         ):
             sequence_lens_tensor = metadata.sequence_lengths[:batch_size].to(
                 device=q.device, dtype=torch.int32
             )
         elif (
-            getattr(forward_batch, "seq_lens", None) is not None
+            forward_batch.seq_lens is not None
             and forward_batch.seq_lens.shape[0] >= batch_size
         ):
             sequence_lens_tensor = forward_batch.seq_lens[:batch_size].to(
@@ -3792,7 +3791,7 @@ def prewarm_qsa_prefill_kernels(
     sparse_backend = attn_backend.resolve(ForwardMode.EXTEND)
     if not isinstance(sparse_backend, QwenSparseAttnBackend):
         return
-    pool = getattr(sparse_backend, "token_to_kv_pool", None)
+    pool = sparse_backend.token_to_kv_pool
     if pool is None or not hasattr(pool, "qsa_token_topk"):
         return
     _require_supported_kv_pool_layout(pool)
@@ -3817,11 +3816,9 @@ def prewarm_qsa_prefill_kernels(
             attn_geoms.setdefault(geom, module.layer_id)
 
     final_topk = pool.qsa_token_topk + pool.qsa_compress_ratio - 1
-    req_pool = getattr(sparse_backend, "req_to_token_pool", None)
+    req_pool = sparse_backend.req_to_token_pool
     req_to_token = (
-        getattr(req_pool, "req_to_token", None)
-        if req_pool is not None
-        else getattr(sparse_backend, "req_to_token", None)
+        req_pool.req_to_token if req_pool is not None else sparse_backend.req_to_token
     )
     slot_width = (
         max(16, int(req_to_token.shape[1]))
@@ -3873,10 +3870,13 @@ def prewarm_qsa_prefill_kernels(
         st = torch.zeros((2, slot_width), dtype=slot_dtype, device=device)
         sl = torch.ones((2,), dtype=torch.int32, device=device)
         cu_2 = torch.tensor([0, 1, 2], dtype=torch.int64, device=device)
-        is_fp4_kv = getattr(
-            getattr(pool, "full_kv_pool", pool), "quant_method", None
-        ) is not None and isinstance(
-            pool.full_kv_pool.quant_method, FP4E4M3Block16KVCacheMethod
+        full_pool = (
+            pool.full_kv_pool
+            if type(pool) in (HybridLinearKVPool, QSATokenToKVPool)
+            else pool
+        )
+        is_fp4_kv = isinstance(
+            getattr(full_pool, "quant_method", None), FP4E4M3Block16KVCacheMethod
         )
         for tq in _unique_qs(ks.element_size() == 1):
             q, idx = _q_and_idx(tq, nq, hd)
