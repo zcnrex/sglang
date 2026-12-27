@@ -18,7 +18,6 @@
 # https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/olmo2.py
 """Inference-only OLMo2 model compatible with HuggingFace weights."""
 
-from functools import partial
 from typing import Iterable, Optional, Tuple
 
 import torch
@@ -26,8 +25,7 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from sglang.srt.distributed import (
-    split_tensor_along_last_dim,
-    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
 )
 from sglang.srt.hf_transformers.common import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
@@ -99,6 +97,7 @@ class Olmo2Attention(nn.Module):
             # the KV heads across multiple tensor parallel GPUs.
             assert self.tp_size % self.total_num_kv_heads == 0
         self.num_kv_heads = max(1, self.total_num_kv_heads // self.tp_size)
+        self.num_kv_head_replicas = max(1, self.tp_size // self.total_num_kv_heads)
 
         self.head_dim = self.hidden_size // self.total_num_heads
         self.q_size = self.num_heads * self.head_dim
@@ -170,8 +169,35 @@ class Olmo2Attention(nn.Module):
         self, q: torch.Tensor, k: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if self.tp_size > 1:
-            q = tensor_model_parallel_all_gather(q.contiguous())
-            k = tensor_model_parallel_all_gather(k.contiguous())
+            # Fuse Q and K RMSNorm global reductions into one 2-float-per-token
+            # sum-of-squares all-reduce instead of two full activation all-gathers.
+            q_fp32 = q.float()
+            k_fp32 = k.float()
+            sq_sums = torch.cat(
+                (
+                    q_fp32.square().sum(dim=-1, keepdim=True),
+                    k_fp32.square().sum(dim=-1, keepdim=True),
+                ),
+                dim=-1,
+            )
+            sq_sums = tensor_model_parallel_all_reduce(sq_sums)
+            q_inv_rms = torch.rsqrt(
+                sq_sums[..., 0:1] / self.q_norm.weight.numel()
+                + self.q_norm.variance_epsilon
+            )
+            k_inv_rms = torch.rsqrt(
+                sq_sums[..., 1:2]
+                / (self.k_norm.weight.numel() * self.num_kv_head_replicas)
+                + self.k_norm.variance_epsilon
+            )
+            q_start = self.tp_rank * q.shape[-1]
+            k_start = (self.tp_rank // self.num_kv_head_replicas) * k.shape[-1]
+            q_weight = self.q_norm.weight[q_start : q_start + q.shape[-1]].float()
+            k_weight = self.k_norm.weight[k_start : k_start + k.shape[-1]].float()
+            return (
+                (q_fp32 * q_inv_rms * q_weight).to(q.dtype),
+                (k_fp32 * k_inv_rms * k_weight).to(k.dtype),
+            )
 
         if self.alt_stream is not None and get_is_capture_mode():
             current_stream = torch.cuda.current_stream()
@@ -194,11 +220,6 @@ class Olmo2Attention(nn.Module):
         else:
             q = self.q_norm.forward_native(q)
             k = self.k_norm.forward_native(k)
-
-        if self.tp_size > 1:
-            splitter = partial(split_tensor_along_last_dim, num_partitions=self.tp_size)
-            q = splitter(q)[self.tp_rank]
-            k = splitter(k)[self.tp_rank]
         return q, k
 
     def forward(

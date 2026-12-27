@@ -827,10 +827,58 @@ class DefaultModelLoader(BaseModelLoader):
 
         return hf_folder, hf_weights_files, use_safetensors
 
-    def _select_safetensors_files(self, source: Source, files: List[str]) -> List[str]:
+    def _select_safetensors_files(
+        self,
+        source: Source,
+        files: List[str],
+        hf_folder: Optional[str] = None,
+        index_file: Optional[str] = None,
+    ) -> List[str]:
         # Prefixing and draft layer remapping happen after file iteration.
-        if source.prefix or self.load_config.draft_model_idx is not None:
+        if (
+            source.prefix
+            or self.load_config.draft_model_idx is not None
+            or source.is_unused_weight is None
+        ):
             return files
+        if hf_folder is not None and index_file is not None:
+            index_path = os.path.join(hf_folder, index_file)
+            if os.path.isfile(index_path):
+                with open(index_path, encoding="utf-8") as f:
+                    weight_map = json.load(f).get("weight_map")
+                if isinstance(weight_map, dict) and weight_map:
+                    shard_to_names: Dict[str, List[str]] = {}
+                    for weight_name, shard_name in weight_map.items():
+                        shard_to_names.setdefault(shard_name, []).append(weight_name)
+                    kept: List[str] = []
+                    unindexed: List[str] = []
+                    for path in files:
+                        shard_name = os.path.relpath(path, hf_folder).replace(
+                            os.sep, "/"
+                        )
+                        if shard_name in shard_to_names:
+                            if any(
+                                not source.is_unused_weight(name)
+                                for name in shard_to_names[shard_name]
+                            ):
+                                kept.append(path)
+                            elif any(
+                                not source.is_unused_weight(name)
+                                for name in read_safetensors_tensor_names([path])
+                            ):
+                                # Confirm against the shard header before dropping in
+                                # case the index omits a required tensor.
+                                kept.append(path)
+                        else:
+                            unindexed.append(path)
+                    if unindexed:
+                        kept.extend(
+                            filter_safetensors_files_by_weight_name(
+                                hf_weights_files=unindexed,
+                                is_unused_weight=source.is_unused_weight,
+                            )
+                        )
+                    return kept or files
         return filter_safetensors_files_by_weight_name(
             hf_weights_files=files,
             is_unused_weight=source.is_unused_weight,
@@ -865,7 +913,10 @@ class DefaultModelLoader(BaseModelLoader):
                 )
             if use_safetensors:
                 hf_weights_files = self._select_safetensors_files(
-                    source=source, files=hf_weights_files
+                    source=source,
+                    files=hf_weights_files,
+                    hf_folder=hf_folder,
+                    index_file=source.safetensors_index_file,
                 )
         else:
             hf_folder = resolved_source.hf_folder

@@ -326,17 +326,57 @@ class InternLM2ForCausalLM(nn.Module):
                     config = self.config
                     kv_groups = config.num_attention_heads // config.num_key_value_heads
                     head_dim = config.hidden_size // config.num_attention_heads
-                    loaded_weight = loaded_weight.view(
-                        -1, 2 + kv_groups, head_dim, loaded_weight.shape[-1]
+                    tp_size = get_parallel().tp_size
+                    tp_rank = get_parallel().tp_rank
+                    expected_rows = (
+                        config.num_key_value_heads * (2 + kv_groups) * head_dim
                     )
-                    wq, wk, wv = torch.split(loaded_weight, [kv_groups, 1, 1], dim=1)
-                    wq = wq.reshape(-1, wq.shape[-1])
-                    wk = wk.reshape(-1, wk.shape[-1])
-                    wv = wv.reshape(-1, wv.shape[-1])
-                    weight_loader = param.weight_loader
-                    weight_loader(param, wq, "q")
-                    weight_loader(param, wk, "k")
-                    weight_loader(param, wv, "v")
+                    direct_wqkv = (
+                        tp_size > 1
+                        and config.num_key_value_heads % tp_size == 0
+                        and param.data.is_floating_point()
+                        and param.dtype == loaded_weight.dtype
+                        and name.endswith(".wqkv.weight")
+                        and loaded_weight.dim() == 2
+                        and loaded_weight.shape[0] == expected_rows
+                        and param.data.shape[0] == expected_rows // tp_size
+                        and param.data.shape[1] == loaded_weight.shape[1]
+                        and type(
+                            self.get_submodule(name.rsplit(".", 1)[0]).quant_method
+                        ).__name__
+                        == "UnquantizedLinearMethod"
+                    )
+                    if direct_wqkv:
+                        # Slice only this rank's KV-group rows before reshaping/splitting.
+                        group_rows = (2 + kv_groups) * head_dim
+                        local_kv_heads = config.num_key_value_heads // tp_size
+                        row_start = tp_rank * local_kv_heads * group_rows
+                        row_end = row_start + local_kv_heads * group_rows
+                        local_weight = loaded_weight[row_start:row_end].view(
+                            local_kv_heads, 2 + kv_groups, head_dim, -1
+                        )
+                        wq, wk, wv = torch.split(local_weight, [kv_groups, 1, 1], dim=1)
+                        q_rows = local_kv_heads * kv_groups * head_dim
+                        kv_rows = local_kv_heads * head_dim
+                        param.data[:q_rows].copy_(wq.reshape(q_rows, -1))
+                        param.data[q_rows : q_rows + kv_rows].copy_(
+                            wk.reshape(kv_rows, -1)
+                        )
+                        param.data[q_rows + kv_rows :].copy_(wv.reshape(kv_rows, -1))
+                    else:
+                        loaded_weight = loaded_weight.view(
+                            -1, 2 + kv_groups, head_dim, loaded_weight.shape[-1]
+                        )
+                        wq, wk, wv = torch.split(
+                            loaded_weight, [kv_groups, 1, 1], dim=1
+                        )
+                        wq = wq.reshape(-1, wq.shape[-1])
+                        wk = wk.reshape(-1, wk.shape[-1])
+                        wv = wv.reshape(-1, wv.shape[-1])
+                        weight_loader = param.weight_loader
+                        weight_loader(param, wq, "q")
+                        weight_loader(param, wk, "k")
+                        weight_loader(param, wv, "v")
                 else:
                     weight_loader = getattr(
                         param, "weight_loader", default_weight_loader
