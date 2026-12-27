@@ -1634,7 +1634,6 @@ class MQALayer(MqaAttentionBase):
         self.mega_wo_a_sf_t: Optional[torch.Tensor] = None
         self.use_sm103_wo_a_einsum = (
             self.use_mega_attention
-            and envs.SGLANG_OPT_DSV41_SM103_WO_A_EINSUM.get()
             and not batch_invariant_or_deterministic()
             and is_wo_a_einsum_sm103_supported()
         )
@@ -1717,15 +1716,15 @@ class MQALayer(MqaAttentionBase):
                 method.weight_block_size = [16, block_k]
         wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
         self.mega_wo_a = quantize_wo_a(interleave_output_columns(wo_a))
-        if (
+        self.use_sm103_wo_a_einsum = (
             self.use_sm103_wo_a_einsum
             and self.mega_wo_a[0].shape == (8, 1024, 4096)
             and self.mega_wo_a[1].shape == (8, 1024, 32)
             and self.mega_wo_a[1].dtype == torch.int32
-        ):
-            self.use_sm103_wo_a_einsum = precompile_wo_a_einsum_sm103()
-            if self.use_sm103_wo_a_einsum:
-                self.mega_wo_a_sf_t = pretranspose_wo_a_weight_scales(self.mega_wo_a[1])
+            and precompile_wo_a_einsum_sm103()
+        )
+        if self.use_sm103_wo_a_einsum:
+            self.mega_wo_a_sf_t = pretranspose_wo_a_weight_scales(self.mega_wo_a[1])
 
     def accepts_deepgemm_mxfp8_input(self) -> bool:
         return self.fuse_wqa_wkv and self.wqkv_a.deepgemm_mxfp8_input
