@@ -19,10 +19,6 @@ from .candidate_table import CANDIDATE_BLOCK_SIZE
 from .utils import make_name
 
 
-def is_indexer_amax_topk_enabled() -> bool:
-    return envs.SGLANG_DSV4_INDEXER_AMAX_TOPK.get()
-
-
 @cache_once
 def _jit_topk_v2_module(
     deterministic: bool = False,

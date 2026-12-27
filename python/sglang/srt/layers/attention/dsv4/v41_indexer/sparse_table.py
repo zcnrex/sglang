@@ -23,7 +23,6 @@ from sglang.kernels.ops.attention.dsv4.index_logits import (
     sparse_logits,
 )
 from sglang.kernels.ops.attention.dsv4.topk import (
-    is_indexer_amax_topk_enabled,
     publish_identity_candidate_blocks_bf16,
     topk_and_publish_bf16_from_amax8,
 )
@@ -289,7 +288,6 @@ class SparseTableBackend:
         page_size = metadata.compressed_page_size
         return (
             self.selector.backend.is_sgl_kernel()
-            and is_indexer_amax_topk_enabled()
             and envs.SGLANG_TOPK_V2_MODE.get() != 2
             and self.topk_blocks <= 2048
             and page_size >= CANDIDATE_BLOCK_SIZE
