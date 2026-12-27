@@ -136,10 +136,15 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
         flush_cache=None,
     ):
         """``draft=None`` is a PP stage that does not host the draft runner."""
-        with get_parallel().override(tp_group=SimpleNamespace(cpu_group=None)):
+        with get_parallel().override(
+            tp_group=SimpleNamespace(cpu_group=None),
+            pp_group=SimpleNamespace(world_size=1, cpu_group=None),
+        ):
             manager = SchedulerWeightUpdaterManager(
                 tp_worker=SimpleNamespace(
-                    model_runner=SimpleNamespace(device="cpu"),
+                    model_runner=SimpleNamespace(
+                        device="cpu", weight_updater=target.weight_updater
+                    ),
                     weight_update_runners=lambda: [("target", target)],
                     deserialize_own_rank=lambda payloads: named_tensors,
                 ),
@@ -168,9 +173,19 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
             torch_empty_cache=flush_cache is not None,
         )
         with (
-            get_parallel().override(tp_size=2, pp_size=1, pp_rank=0, tp_rank=1),
+            get_parallel().override(
+                tp_size=2,
+                pp_size=1,
+                pp_rank=0,
+                tp_rank=1,
+                pp_group=SimpleNamespace(world_size=1, cpu_group=None),
+            ),
             patch(
                 "sglang.srt.managers.scheduler_components.weight_updater.control_request_barrier"
+            ),
+            patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
+                side_effect=lambda obj: [obj],
             ),
         ):
             return manager.update_weights_from_tensor(request)

@@ -1974,7 +1974,7 @@ class DFlashDraftModel(nn.Module):
                 "the weights do not contain 'mask_embedding'."
             )
         self._last_loaded_params = loaded_params
-        self.post_load_weights()
+        self.post_load_weights(loaded_params=loaded_params)
 
     def _bind_prepacked_nvfp4_mlps(
         self, prepacked_nvfp4: dict[str, dict[str, torch.Tensor]]
@@ -2037,7 +2037,7 @@ class DFlashDraftModel(nn.Module):
                 f"{self.target_hidden_size}) is missing {sorted(missing)}."
             )
 
-    def post_load_weights(self) -> None:
+    def post_load_weights(self, *, loaded_params: set[str] | None = None) -> None:
         """Loaders that bypass load_weights call this directly."""
         self._checkpoint_loaded = True
         for layer in self.layers:
@@ -2045,7 +2045,15 @@ class DFlashDraftModel(nn.Module):
                 layer.self_attn.absorb_kv_b_proj()
         if self.corrector is not None:
             self.corrector.refresh_derived_weights()
+        from sglang.srt.layers.hyperconnection import prepare_hc_weights
+
+        prepare_hc_weights(self, refresh_only=True, loaded_params=loaded_params)
         self._own_lm_head_loaded = True
+
+    def prepare_serving_weights(self) -> None:
+        from sglang.srt.layers.hyperconnection import prepare_hc_weights
+
+        prepare_hc_weights(self, refresh_only=False)
 
 
 class DFlashLagunaAttention(DFlashAttention):
