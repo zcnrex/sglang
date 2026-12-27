@@ -139,17 +139,6 @@ __global__ __launch_bounds__(kNumWarps * 32u, kNumWarps <= 8u ? 2 : 1) void fast
   uint32_t const chunk_begin = split * kNumChunks / kNumSplits;
   uint32_t const num_chunks = (split + 1u) * kNumChunks / kNumSplits - chunk_begin;
 
-  bf16_t const* const w_row = w + static_cast<int64_t>(tile * kTileN + g) * kHiddenSize +
-                              static_cast<int64_t>(chunk_begin) * kChunkK + static_cast<int64_t>(t) * 16;
-  U32x8 w_reg[kMaxChunks][2];
-#pragma unroll
-  for (uint32_t c = 0u; c < kMaxChunks; ++c) {
-    if (kEvenSplit || c < num_chunks) {
-      w_reg[c][0] = ldg256(w_row + static_cast<int64_t>(c) * kChunkK);
-      w_reg[c][1] = ldg256(w_row + static_cast<int64_t>(8) * kHiddenSize + static_cast<int64_t>(c) * kChunkK);
-    }
-  }
-
   uint32_t const cluster_slice =
       (kClusterSize > 1u && kNumOutputs > rank * kSlice) ? std::min<uint32_t>(kSlice, kNumOutputs - rank * kSlice) : 0u;
   if constexpr (kClusterSize > 1u) {
@@ -162,6 +151,17 @@ __global__ __launch_bounds__(kNumWarps * 32u, kNumWarps <= 8u ? 2 : 1) void fast
   }
 
   PDLWaitPrimary<kUsePDL>();
+
+  bf16_t const* const w_row = w + static_cast<int64_t>(tile * kTileN + g) * kHiddenSize +
+                              static_cast<int64_t>(chunk_begin) * kChunkK + static_cast<int64_t>(t) * 16;
+  U32x8 w_reg[kMaxChunks][2];
+#pragma unroll
+  for (uint32_t c = 0u; c < kMaxChunks; ++c) {
+    if (kEvenSplit || c < num_chunks) {
+      w_reg[c][0] = ldg256(w_row + static_cast<int64_t>(c) * kChunkK);
+      w_reg[c][1] = ldg256(w_row + static_cast<int64_t>(8) * kHiddenSize + static_cast<int64_t>(c) * kChunkK);
+    }
+  }
 
   bf16_t const* x_row[kMTiles];
 #pragma unroll
@@ -478,7 +478,8 @@ __global__ void __launch_bounds__(device::fast_mega_gate::kFusedThreads, 1) fast
 
   if (warp_id == 4u) {
     if (device::warp::elect_one_lane()) {
-      // Bound pre-PDL weight preload so TMA queue stays open for X[0] immediately after PDLWaitPrimary.
+      device::PDLWaitPrimary<kUsePDL>();
+
       uint64_t const x_policy = device::ptx::createpolicy_evict_first();
       uint32_t const w_preload = std::min<uint32_t>(kPreloadW, num_k_blocks);
       if constexpr (kPreloadW > 0u) {
@@ -491,8 +492,6 @@ __global__ void __launch_bounds__(device::fast_mega_gate::kFusedThreads, 1) fast
           }
         }
       }
-
-      device::PDLWaitPrimary<kUsePDL>();
 
       uint32_t stage = 0u;
       uint32_t phase = 0u;
@@ -770,7 +769,8 @@ struct FastMegaGateSM103Kernel {
       int32_t const map_stride,
       bool const map_i64,
       int32_t const ep_rank,
-      float const scale_factor) {
+      float const scale_factor,
+      int32_t const max_num_sms) {
     using namespace host;
     using namespace device::fast_mega_gate;
     using Smem = FusedUmmaSmem<kBlockM, kStages>;
@@ -806,7 +806,8 @@ struct FastMegaGateSM103Kernel {
           cudaSuccess) {
         return false;
       }
-      int64_t const num_sms = static_cast<int64_t>(host::runtime::get_sm_count(device.device_id));
+      int64_t const phys_sms = static_cast<int64_t>(host::runtime::get_sm_count(device.device_id));
+      int64_t const num_sms = (max_num_sms > 0) ? std::min(phys_sms, static_cast<int64_t>(max_num_sms)) : phys_sms;
       int64_t const total_blocks = static_cast<int64_t>(grid_n) * kSplits * grid_m;
       if (max_blocks_per_sm <= 0 || total_blocks > static_cast<int64_t>(max_blocks_per_sm) * num_sms) {
         return false;
@@ -869,7 +870,8 @@ struct FastMegaGateSM103Kernel {
       tvm::ffi::TensorView const topk_idx,
       tvm::ffi::TensorView const topk_weights,
       int32_t const ep_rank,
-      float const scale_factor) {
+      float const scale_factor,
+      int32_t const max_num_sms) {
     using namespace host;
     using namespace device::fast_mega_gate;
 
@@ -1042,7 +1044,8 @@ struct FastMegaGateSM103Kernel {
             map_stride,
             map_i64,
             ep_rank,
-            scale_factor);
+            scale_factor,
+            max_num_sms);
       } else if (num_tokens <= 384) {
         check_ws(64u, 8u);
         return launch_fused_umma<64u, 7u, 4u, 8u, kNumExperts>(
@@ -1065,7 +1068,8 @@ struct FastMegaGateSM103Kernel {
             map_stride,
             map_i64,
             ep_rank,
-            scale_factor);
+            scale_factor,
+            max_num_sms);
       } else if (num_tokens <= 512) {
         check_ws(64u, 6u);
         return launch_fused_umma<64u, 7u, 4u, 6u, kNumExperts>(
@@ -1088,7 +1092,8 @@ struct FastMegaGateSM103Kernel {
             map_stride,
             map_i64,
             ep_rank,
-            scale_factor);
+            scale_factor,
+            max_num_sms);
       } else if (num_tokens <= 768) {
         check_ws(128u, 8u);
         return launch_fused_umma<128u, 6u, 4u, 8u, kNumExperts>(
@@ -1111,7 +1116,8 @@ struct FastMegaGateSM103Kernel {
             map_stride,
             map_i64,
             ep_rank,
-            scale_factor);
+            scale_factor,
+            max_num_sms);
       } else if (num_tokens <= 960) {
         check_ws(96u, 5u);
         return launch_fused_umma<96u, 7u, 6u, 5u, kNumExperts>(
@@ -1134,7 +1140,8 @@ struct FastMegaGateSM103Kernel {
             map_stride,
             map_i64,
             ep_rank,
-            scale_factor);
+            scale_factor,
+            max_num_sms);
       } else {
         check_ws(128u, 6u);
         return launch_fused_umma<128u, 6u, 4u, 6u, kNumExperts>(
@@ -1157,7 +1164,8 @@ struct FastMegaGateSM103Kernel {
             map_stride,
             map_i64,
             ep_rank,
-            scale_factor);
+            scale_factor,
+            max_num_sms);
       }
     }
 
@@ -1184,7 +1192,8 @@ struct FastMegaGateSM103Kernel {
           map_stride,
           map_i64,
           ep_rank,
-          scale_factor);
+          scale_factor,
+          max_num_sms);
     } else if (num_tokens <= 512) {
       check_ws(64u, 10u);
       return launch_fused_umma<64u, 7u, 4u, 10u, kDraftNumExperts>(
@@ -1207,7 +1216,8 @@ struct FastMegaGateSM103Kernel {
           map_stride,
           map_i64,
           ep_rank,
-          scale_factor);
+          scale_factor,
+          max_num_sms);
     } else {
       check_ws(128u, 16u);
       return launch_fused_umma<128u, 6u, 4u, 16u, kDraftNumExperts>(
@@ -1230,7 +1240,8 @@ struct FastMegaGateSM103Kernel {
           map_stride,
           map_i64,
           ep_rank,
-          scale_factor);
+          scale_factor,
+          max_num_sms);
     }
   }
 };

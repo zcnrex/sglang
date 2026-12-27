@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -21,8 +22,9 @@ _LOW_M_MAX_TOKENS, _MAX_TOKENS, _HIDDEN_SIZE = 192, 1024, 5120
 _SUPPORTED_EXPERTS = (128, 384)
 _DEFAULT_WORKSPACE_ELEMS = 1024 * 6 * 384
 _SCORE_BARRIER_ELEMS = 32 * 16
-_LOGITS_CACHE: dict[tuple[int, int], torch.Tensor] = {}
-_BARRIER_CACHE: dict[tuple[int, int], torch.Tensor] = {}
+_MAX_CACHE_ENTRIES = 16
+_LOGITS_CACHE: OrderedDict[tuple[int, int], torch.Tensor] = OrderedDict()
+_BARRIER_CACHE: OrderedDict[tuple[int, int], torch.Tensor] = OrderedDict()
 
 
 @cache_once
@@ -60,6 +62,26 @@ def _cache_key(device: torch.device) -> tuple[int, int]:
     return (dev_idx, stream_id)
 
 
+def _lru_get(
+    cache: OrderedDict[tuple[int, int], torch.Tensor], key: tuple[int, int]
+) -> Optional[torch.Tensor]:
+    buf = cache.get(key)
+    if buf is not None:
+        cache.move_to_end(key)
+    return buf
+
+
+def _lru_put(
+    cache: OrderedDict[tuple[int, int], torch.Tensor],
+    key: tuple[int, int],
+    buf: torch.Tensor,
+) -> None:
+    cache[key] = buf
+    cache.move_to_end(key)
+    while len(cache) > _MAX_CACHE_ENTRIES:
+        cache.popitem(last=False)
+
+
 def _get_logits_workspace(
     device: torch.device, num_tokens: int, num_experts: int, is_low_m: bool
 ) -> torch.Tensor:
@@ -70,13 +92,14 @@ def _get_logits_workspace(
         else num_tokens * _umma_splits(num_experts, num_tokens) * num_experts
     )
     capturing = torch.cuda.is_current_stream_capturing()
-    buf = None if capturing else _LOGITS_CACHE.get(key)
+    buf = None if capturing else _lru_get(_LOGITS_CACHE, key)
     if buf is None or buf.numel() < need:
         elems = need if capturing else max(need, _DEFAULT_WORKSPACE_ELEMS)
         new_buf = torch.empty((elems,), dtype=torch.float32, device=device)
         if capturing:
             return new_buf.view(num_tokens, num_experts) if is_low_m else new_buf
-        buf = _LOGITS_CACHE[key] = new_buf
+        buf = new_buf
+        _lru_put(_LOGITS_CACHE, key, buf)
     view = buf[:need]
     return view.view(num_tokens, num_experts) if is_low_m else view
 
@@ -84,13 +107,28 @@ def _get_logits_workspace(
 def _get_score_barriers(device: torch.device) -> torch.Tensor:
     key = _cache_key(device)
     capturing = torch.cuda.is_current_stream_capturing()
-    buf = None if capturing else _BARRIER_CACHE.get(key)
+    buf = None if capturing else _lru_get(_BARRIER_CACHE, key)
     if buf is None:
         new_buf = torch.zeros((_SCORE_BARRIER_ELEMS,), dtype=torch.int64, device=device)
         if capturing:
             return new_buf
-        buf = _BARRIER_CACHE[key] = new_buf
+        buf = new_buf
+        _lru_put(_BARRIER_CACHE, key, buf)
     return buf
+
+
+def _effective_num_sms(device: torch.device) -> int:
+    from sglang.srt.layers.moe.mega_moe import _mega_moe_target_num_sms
+
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    physical_sms = torch.cuda.get_device_properties(dev_idx).multi_processor_count
+    try:
+        import deep_gemm
+
+        current_sms = deep_gemm.get_num_sms()
+    except ImportError:
+        current_sms = physical_sms
+    return _mega_moe_target_num_sms(min(physical_sms, current_sms))
 
 
 def _as_contig_fp32(t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
@@ -221,6 +259,7 @@ def _try_sm103_fast_mega_gate(
                 weights,
                 int(ep_rank),
                 float(routed_scaling_factor),
+                int(_effective_num_sms(dev)),
             )
         )
 
