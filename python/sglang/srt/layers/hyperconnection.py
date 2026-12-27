@@ -252,6 +252,9 @@ class GatedResidual(nn.Module):
         self._sm100_w_down_packed = None
         self._sm100_w_up_interleaved = None
         self._sm100_mix_ok = False
+        self._jit_mix_ok = False
+        self.input_mix_weight_down = None
+        self.input_mix_weight_up = None
         self._mix_up_weight_padded = None
         self._mix_up_weight_padded_key = None
         if use_mix:
@@ -454,7 +457,7 @@ class GatedResidual(nn.Module):
         if (
             _is_deterministic_inference()
             or not self._sm100_mix_ok
-            or not hasattr(self, "input_mix_weight_down")
+            or self.input_mix_weight_down is None
         ):
             return False
         w_down = self.input_mix_weight_down.weight
@@ -545,7 +548,7 @@ class GatedResidual(nn.Module):
             or self._sm100_w_up_interleaved is not None
         ):
             self.prepare_sm100_hc_weights(force=True)
-        if getattr(self, "_jit_mix_ok", False) and hasattr(self, "input_mix_weight_up"):
+        if self._jit_mix_ok and self.input_mix_weight_up is not None:
             from sglang.kernels.ops.gemm.hc_mix_splitk import pad_lowrank
 
             w_up = self.input_mix_weight_up.weight
