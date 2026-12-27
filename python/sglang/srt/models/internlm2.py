@@ -331,27 +331,22 @@ class InternLM2ForCausalLM(nn.Module):
                     expected_rows = (
                         config.num_key_value_heads * (2 + kv_groups) * head_dim
                     )
-                    is_plain_unquantized = (
-                        param.data.is_floating_point()
+                    direct_wqkv = (
+                        tp_size > 1
+                        and config.num_key_value_heads % tp_size == 0
+                        and param.data.is_floating_point()
                         and param.dtype == loaded_weight.dtype
                         and name.endswith(".wqkv.weight")
-                    )
-                    if is_plain_unquantized:
-                        mod_path = name.rsplit(".", 1)[0]
-                        wqkv_mod = self.get_submodule(mod_path)
-                        is_plain_unquantized = (
-                            type(wqkv_mod.quant_method).__name__
-                            == "UnquantizedLinearMethod"
-                        )
-                    if (
-                        is_plain_unquantized
-                        and tp_size > 1
-                        and config.num_key_value_heads % tp_size == 0
                         and loaded_weight.dim() == 2
                         and loaded_weight.shape[0] == expected_rows
                         and param.data.shape[0] == expected_rows // tp_size
                         and param.data.shape[1] == loaded_weight.shape[1]
-                    ):
+                        and type(
+                            self.get_submodule(name.rsplit(".", 1)[0]).quant_method
+                        ).__name__
+                        == "UnquantizedLinearMethod"
+                    )
+                    if direct_wqkv:
                         # Slice only this rank's KV-group rows before reshaping/splitting.
                         group_rows = (2 + kv_groups) * head_dim
                         local_kv_heads = config.num_key_value_heads // tp_size

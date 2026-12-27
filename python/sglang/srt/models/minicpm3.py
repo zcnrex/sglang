@@ -179,13 +179,6 @@ class MiniCPM3AttentionMLA(nn.Module):
                 quant_config=quant_config,
                 prefix=add_prefix("q_b_proj", prefix),
             )
-            self.kv_a_proj_with_mqa = ReplicatedLinear(
-                self.hidden_size,
-                kv_total_dim,
-                bias=False,
-                quant_config=quant_config,
-                prefix=add_prefix("kv_a_proj_with_mqa", prefix),
-            )
         else:
             self.q_proj = ColumnParallelLinear(
                 self.hidden_size,
@@ -194,6 +187,7 @@ class MiniCPM3AttentionMLA(nn.Module):
                 quant_config=quant_config,
                 prefix=add_prefix("q_proj", prefix),
             )
+        if not self._fuse_qkv_a_proj:
             self.kv_a_proj_with_mqa = ReplicatedLinear(
                 self.hidden_size,
                 kv_total_dim,
@@ -262,11 +256,11 @@ class MiniCPM3AttentionMLA(nn.Module):
             q = self.q_a_proj(hidden_states)[0]
             q = self.q_a_layernorm(q)
             q = self.q_b_proj(q)[0].view(-1, self.num_local_heads, self.qk_head_dim)
-            latent_cache = self.kv_a_proj_with_mqa(hidden_states)[0]
         else:
             q = self.q_proj(hidden_states)[0].view(
                 -1, self.num_local_heads, self.qk_head_dim
             )
+        if not self._fuse_qkv_a_proj:
             latent_cache = self.kv_a_proj_with_mqa(hidden_states)[0]
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
 
