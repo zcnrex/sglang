@@ -546,7 +546,7 @@ class TargetVerifyExecutor:
                 commit_lens=commit_lens,
                 bs=bs,
                 iteration_ids=verify_window.iteration_ids,
-                draft_ring_locs=getattr(verify_window, "draft_ring_locs", None),
+                draft_ring_locs=verify_window.draft_ring_locs,
             )
             return
         hidden = logits_output.hidden_states
@@ -569,10 +569,10 @@ class TargetVerifyExecutor:
             cache_loc = placement.cache_loc
             swa_loc = placement.swa_loc
             # Ring rows are addressed by position; the plan's window ids are pool slots.
-            if getattr(verify_window, "draft_ring_locs", None) is None:
+            if verify_window.draft_ring_locs is None:
                 inject_iteration_ids = verify_window.iteration_ids
         else:
-            cache_loc = getattr(verify_window, "draft_ring_locs", None)
+            cache_loc = verify_window.draft_ring_locs
             # Ring rows are addressed by position; the plan's window ids are pool slots.
             if cache_loc is None:
                 cache_loc = self.kv_injector.ids_for(verify_window.iteration_ids)

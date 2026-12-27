@@ -5025,11 +5025,16 @@ class DeepseekV4AttnBackend(
                 out_v = out.view(-1, *o.shape[1:])
                 # Only heads [0, tp_q_head_num) are read (`o[:, tp_slice, :]` in
                 # deepseek_v4.py); the rest are TP padding for FlashMLA's head64
-                # kernels, so the flag leaves them stale.
+                # kernels, so the TP-local copy leaves them stale.
                 n_real = layer.tp_q_head_num
+                dv = o.shape[-1]
                 if (
-                    envs.SGLANG_OPT_DSV4_ATTN_OUTPUT_TP_LOCAL_COPY.get()
+                    o.is_cuda
+                    and get_parallel().attn_tp_size > 1
                     and 0 < n_real < o.shape[1]
+                    and out_v.stride()[1:] == (dv, 1)
+                    and o_prefill.stride()[1:] == (dv, 1)
+                    and o.stride()[1:] == (dv, 1)
                 ):
                     n_prefill = o_prefill.shape[0]
                     copy_tp_local_heads(out_v[:n_prefill], o_prefill, n_real)

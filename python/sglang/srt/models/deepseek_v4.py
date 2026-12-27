@@ -3144,8 +3144,8 @@ class MQALayer(MqaAttentionBase):
                     save_kv_cache=save_kv_cache,
                     **attn_kwargs,
                 )
-            # Only heads [tp_slice] may be read: with
-            # SGLANG_OPT_DSV4_ATTN_OUTPUT_TP_LOCAL_COPY the other heads of `o` are stale.
+            # Only heads [tp_slice] may be read: the TP-local mixed-step copy
+            # leaves the other (padded) heads of `o` stale.
             o = o[:, tp_slice, :]
         o = self._project_wo_a(
             o,
