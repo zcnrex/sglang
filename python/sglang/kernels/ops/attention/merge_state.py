@@ -95,6 +95,53 @@ def merge_state_triton(
     return output, output_lse
 
 
+@triton.jit
+def _merge_prefix_stripes_kernel(
+    Prefix, PrefixLSE, Chunk, ChunkLSE, Out, TOKENS: tl.constexpr
+):
+    # One program per token. FA4 emits [batch, heads, tokens] natural-log
+    # normalizers and [batch, tokens, heads, dim] values. Every stripe and
+    # every causal row has at least one visible key.
+    token = tl.program_id(0)
+    heads = tl.arange(0, 8)
+    offsets = (token * 8 + heads[:, None]) * 128 + tl.arange(0, 128)[None, :]
+    index = heads * TOKENS + token
+    chunk_lse = tl.load(ChunkLSE + index)
+    peak = chunk_lse
+    for i in tl.static_range(4):
+        peak = tl.maximum(peak, tl.load(PrefixLSE + i * TOKENS * 8 + index))
+    denominator = tl.exp(chunk_lse - peak)
+    acc = tl.load(Chunk + offsets).to(tl.float32) * denominator[:, None]
+    for i in tl.static_range(4):
+        weight = tl.exp(tl.load(PrefixLSE + i * TOKENS * 8 + index) - peak)
+        denominator += weight
+        values = tl.load(Prefix + i * TOKENS * 8 * 128 + offsets)
+        acc += values.to(tl.float32) * weight[:, None]
+    tl.store(Out + offsets, acc / denominator[:, None])
+
+
+def merge_prefix_stripes(prefix, prefix_lse, chunk, chunk_lse):
+    """Merge four unmasked prefix results and one causal chunk in FP32."""
+    tokens = chunk.shape[1]
+    assert prefix.shape == (4, tokens, 8, 128)
+    assert chunk.shape == (1, tokens, 8, 128)
+    assert prefix_lse.shape == (4, 8, tokens)
+    assert chunk_lse.shape == (1, 8, tokens)
+    assert prefix.dtype == chunk.dtype == torch.bfloat16
+    assert prefix_lse.dtype == chunk_lse.dtype == torch.float32
+    out = chunk.new_empty((tokens, 8, 128))
+    _merge_prefix_stripes_kernel[(tokens,)](
+        prefix.contiguous(),
+        prefix_lse.contiguous(),
+        chunk.contiguous(),
+        chunk_lse.contiguous(),
+        out,
+        tokens,
+        num_warps=4,
+    )
+    return out
+
+
 def merge_state_mlu(
     prefix_output: torch.Tensor,
     prefix_lse: torch.Tensor,

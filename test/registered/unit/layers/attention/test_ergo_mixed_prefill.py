@@ -17,6 +17,51 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestMixedPrefill(CustomTestCase):
+    def test_single_short_prefill_dispatch(self):
+        def plan(p, n):
+            batch = SimpleNamespace(
+                batch_size=1,
+                forward_mode=ForwardMode.EXTEND,
+                extend_prefix_lens_cpu=[p],
+                extend_seq_lens_cpu=[n],
+                seq_lens_sum=p + n,
+                cross_attention_custom_mask=None,
+                tbo_children=None,
+                tbo_parent_token_range=None,
+            )
+            return backend.ErgoPrefillPlan.prepare(
+                batch,
+                torch.empty(p + 256, dtype=torch.int32, device="meta"),
+                torch.empty(2, p + n, 1, 128, dtype=torch.bfloat16, device="meta"),
+                torch.tensor([0, n], dtype=torch.int32),
+                torch.tensor([0, p], dtype=torch.int32),
+            )
+
+        with (
+            envs.SGLANG_OPT_ERGO_FA4_SHORT_PREFILL.override(True),
+            envs.SGLANG_OPT_ERGO_FA4_SPLIT_PREFIX.override(True),
+            patch.object(
+                backend.ErgoPrefillPlan, "_supports_mixed_device", return_value=True
+            ),
+            patch.object(
+                backend.ErgoPrefillPlan, "_supports_two_cta", return_value=True
+            ),
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+        ):
+            for p, n in ((303104, 64), (101312, 115), (303104, 255)):
+                selected = plan(p, n)
+                self.assertTrue(selected.short_prefill)
+                self.assertFalse(selected.mixed_prefill)
+                self.assertEqual(selected.slots.numel(), p)
+                self.assertEqual(selected.cu_kv.tolist(), [0, p + n])
+            for p, n in ((303104, 63), (303040, 64), (101312, 114), (99968, 255)):
+                self.assertIsNone(plan(p, n))
+            self.assertFalse(plan(303104, 256).short_prefill)
+            with envs.SGLANG_OPT_ERGO_FA4_SHORT_PREFILL.override(False):
+                self.assertIsNone(plan(303104, 255))
+            with patch.object(backend, "is_in_prefill_graph_scope", return_value=True):
+                self.assertIsNone(plan(303104, 255))
+
     def test_minimum_suffix_exception(self):
         """Only a supported eager pair may admit a one-token suffix."""
 

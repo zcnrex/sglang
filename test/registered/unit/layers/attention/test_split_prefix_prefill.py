@@ -58,6 +58,22 @@ class TestSplitPrefixPrefill(CustomTestCase):
             envs.SGLANG_OPT_ERGO_FA4_SPLIT_PREFIX.override(True),
         ):
             self.assertTrue(plan([98304], [6108]).split_prefix)
+            with (
+                envs.SGLANG_OPT_ERGO_FA4_STRIPED_PREFIX.override(True),
+                patch.object(
+                    ErgoPrefillPlan, "_supports_mixed_device", return_value=True
+                ),
+            ):
+                self.assertTrue(plan([98304], [8192]).striped_prefix)
+                self.assertFalse(plan([98368], [8192]).striped_prefix)
+                self.assertFalse(plan([98304], [8184]).striped_prefix)
+                self.assertFalse(plan([98304, 98304], [4096, 4096]).striped_prefix)
+                with prefill_graph_scope(full_graph=True):
+                    self.assertFalse(plan([98304], [8192]).striped_prefix)
+                with envs.SGLANG_OPT_ERGO_FA4_SPLIT_PREFIX.override(False):
+                    self.assertFalse(plan([98304], [8192]).striped_prefix)
+            with envs.SGLANG_OPT_ERGO_FA4_STRIPED_PREFIX.override(False):
+                self.assertFalse(plan([98304], [8192]).striped_prefix)
             self.assertFalse(plan([98303], [8192]).split_prefix)
             self.assertFalse(plan([98304], [6107]).split_prefix)
             packed = plan([131072, 65536], [7168, 1024])
@@ -74,23 +90,30 @@ class TestSplitPrefixPrefill(CustomTestCase):
             self.assertFalse(plan([98304], [8192]).split_prefix)
 
     def test_split_matches_dense_causal_attention(self):
+        self._check_against_dense(striped=False)
+
+    def test_striped_matches_dense_causal_attention(self):
+        self._check_against_dense(striped=True)
+
+    def _check_against_dense(self, striped):
         # The suffix is a strided BF16 projection. Its keys and values must
         # never round through the prefix cache. Poison the unused scratch tail.
         gen = torch.Generator().manual_seed(123)
         q = torch.randn(5, 8, 128, generator=gen, dtype=torch.bfloat16)
         k, v = torch.randn(5, 2, 128, generator=gen, dtype=q.dtype).split(1, dim=1)
         cache = torch.randn(2, 7, 1, 128, generator=gen).to(torch.float8_e4m3fn)
-        slots = torch.tensor([4, 1, 6], dtype=torch.int32)
+        slots = torch.tensor([4, 1, 6, 0], dtype=torch.int32)
         plan = ErgoPrefillPlan(
             slots=slots,
-            spans=((3, 5),),
-            scratch=torch.full((2, 8, 1, 128), torch.nan, dtype=q.dtype),
+            spans=((4, 5),),
+            scratch=torch.full((2, 9, 1, 128), torch.nan, dtype=q.dtype),
             cu_q=torch.tensor([0, 5]),
-            cu_kv=torch.tensor([0, 8]),
+            cu_kv=torch.tensor([0, 9]),
             query_rows=5,
             max_q=5,
-            max_kv=8,
+            max_kv=9,
             split_prefix=True,
+            striped_prefix=striped,
         )
 
         def gather(kc, vc, rows, ko, vo):
@@ -116,6 +139,13 @@ class TestSplitPrefixPrefill(CustomTestCase):
             merged = (torch.stack([a, b], dim=-1) * weights).sum(-1)
             return merged.to(a.dtype), None
 
+        def merge_stripes(old, lse, new, new_lse):
+            self.assertEqual(old.shape, (4, 5, 8, 128))
+            self.assertEqual(lse.shape, (4, 8, 5))
+            weights = torch.cat([lse, new_lse]).softmax(0).transpose(1, 2)
+            values = torch.cat([old, new]).float()
+            return (values * weights.unsqueeze(-1)).sum(0).to(q.dtype)
+
         kernels = {
             "sglang.kernels.ops.kvcache.gather_fp8_prefix": SimpleNamespace(
                 gather_fp8_prefix=gather
@@ -124,19 +154,20 @@ class TestSplitPrefixPrefill(CustomTestCase):
                 flash_attn_func=attend
             ),
             "sglang.kernels.ops.attention.merge_state": SimpleNamespace(
-                merge_state_triton=merge
+                merge_state_triton=merge, merge_prefix_stripes=merge_stripes
             ),
         }
         with (
             patch.dict("sys.modules", kernels),
             patch.object(ErgoPrefillPlan, "_logged_split", False),
+            patch.object(ErgoPrefillPlan, "_logged_striped", False),
         ):
             out = plan.forward(q, k, v, cache.unbind(), 128**-0.5)
         dense = torch.cat([cache.float()[:, slots], torch.stack([k, v]).float()], dim=1)
         expected = torch.nn.functional.scaled_dot_product_attention(
             q.float().transpose(0, 1),
             *dense.transpose(1, 2).unbind(),
-            attn_mask=torch.ones(5, 8, dtype=torch.bool).tril(diagonal=3),
+            attn_mask=torch.ones(5, 9, dtype=torch.bool).tril(diagonal=4),
         ).transpose(0, 1)
         self.assertEqual(out.dtype, q.dtype)
         torch.testing.assert_close(out.float(), expected, atol=0.005, rtol=0.01)

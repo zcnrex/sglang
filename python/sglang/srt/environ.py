@@ -1966,6 +1966,8 @@ class Envs:
     SGLANG_OPT_ERGO_FA4_PREFILL = EnvBool(False)
     # Attend to a long prefix and the current causal chunk separately.
     SGLANG_OPT_ERGO_FA4_SPLIT_PREFIX = EnvBool(False)
+    SGLANG_OPT_ERGO_FA4_STRIPED_PREFIX = EnvBool(False)
+    SGLANG_OPT_ERGO_FA4_SHORT_PREFILL = EnvBool(False)
     # Use separate FA4 plans for a long prefill chunk and a short waiter.
     SGLANG_OPT_ERGO_MIXED_PREFILL = EnvBool(False)
     # Reduce global attention split counts for larger Ergo verification batches.

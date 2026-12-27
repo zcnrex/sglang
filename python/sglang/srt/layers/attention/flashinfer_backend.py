@@ -178,6 +178,8 @@ class ErgoPrefillPlan:
 
     _logged = False
     _logged_split = False
+    _logged_striped = False
+    _logged_short = False
     _logged_mixed = False
 
     slots: torch.Tensor
@@ -190,7 +192,9 @@ class ErgoPrefillPlan:
     max_kv: int
     num_splits: int = 0
     split_prefix: bool = False
+    striped_prefix: bool = False
     mixed_prefill: bool = False
+    short_prefill: bool = False
 
     @classmethod
     def prepare(cls, batch, slots, scratch, qo_indptr, prefix_indptr):
@@ -229,7 +233,17 @@ class ErgoPrefillPlan:
             and min(prefix) >= 90_000
             and all(p >= 98_304 for p, n in spans if n >= 6108)
             and envs.SGLANG_OPT_ERGO_MIXED_PREFILL.get()
-            and slots.ndim == 1
+        )
+        # A single short extension has a different crossover than a
+        # packed batch. Very small queries cannot amortize the KV gather.
+        short = (
+            bs == 1
+            and 64 <= n_q < 256
+            and n_prefix >= (100_000 if n_q >= 115 else 303_104)
+            and envs.SGLANG_OPT_ERGO_FA4_SHORT_PREFILL.get()
+        )
+        if (mixed or short) and not (
+            slots.ndim == 1
             and slots.dtype == torch.int32
             and slots.is_contiguous()
             and scratch.ndim == 4
@@ -240,13 +254,14 @@ class ErgoPrefillPlan:
             and slots.device == scratch.device
             and cls._supports_mixed_device(scratch)
             and cls._can_split_prefix()
-        )
+        ):
+            mixed = short = False
         if min(extend) < 64 and not mixed:
             return None
         # A short suffix in a packed batch otherwise sends the entire batch
         # through paged attention. Only widen dispatch with long-context peers.
         packed = 2 <= bs <= 3 and max(prefix) >= 90_000
-        if min(extend) < 256:
+        if min(extend) < 256 and not short:
             if not (packed and min(prefix) >= 90_000 and n_q >= 192):
                 return None
             # A single long query with two tiny peers wastes FA4 tiles.
@@ -297,7 +312,15 @@ class ErgoPrefillPlan:
             max(p + n for p, n in spans),
             num_splits=6 if split_kv else 0,
             split_prefix=split_prefix,
+            striped_prefix=(
+                split_prefix
+                and n_q == 8192
+                and n_prefix % (4 * 128) == 0
+                and envs.SGLANG_OPT_ERGO_FA4_STRIPED_PREFIX.get()
+                and cls._supports_mixed_device(scratch)
+            ),
             mixed_prefill=mixed,
+            short_prefill=short,
         )
 
     @classmethod
@@ -348,7 +371,7 @@ class ErgoPrefillPlan:
             and k.dtype == v.dtype == torch.bfloat16
             and k.shape == v.shape == (self.query_rows, 1, 128)
             and (
-                not self.mixed_prefill
+                not (self.mixed_prefill or self.short_prefill or self.striped_prefix)
                 or (
                     q.shape[1:] in ((8, 128), (1024,))
                     and q.is_contiguous()
@@ -374,12 +397,16 @@ class ErgoPrefillPlan:
         )
         from sglang.kernels.ops.kvcache.gather_fp8_prefix import gather_fp8_prefix
 
-        if self.mixed_prefill:
+        if self.mixed_prefill or self.short_prefill:
             return self._forward_mixed(q.view(-1, 8, 128), k, v, kv_cache, scale)
         k_all, v_all = self.scratch.unbind()
         if self.split_prefix:
             gather_fp8_prefix(*kv_cache, self.slots, k_all, v_all)
             prefix = self.spans[0][0]
+            if self.striped_prefix:
+                return self._forward_striped_prefix(
+                    q.view(-1, 8, 128), k_all[:prefix], v_all[:prefix], k, v, scale
+                )
             return self._forward_split_prefix(
                 q.view(-1, 8, 128), k_all[:prefix], v_all[:prefix], k, v, scale
             )
@@ -423,7 +450,7 @@ class ErgoPrefillPlan:
             start = p + i
             keys, values = self.scratch[:, start : start + prefix + count].unbind()
             gather_fp8_prefix(*kv_cache, self.slots[p : p + prefix], keys, values)
-            if count == self.max_q:
+            if not self.short_prefill and count == self.max_q:
                 out = self._forward_split_prefix(
                     q[rows], keys[:prefix], values[:prefix], k[rows], v[rows], scale
                 )
@@ -443,10 +470,41 @@ class ErgoPrefillPlan:
             outputs.append(out)
             p += prefix
             i += count
+        if self.short_prefill:
+            if not ErgoPrefillPlan._logged_short:
+                logger.info("Ergo FA4 short prefill dispatched")
+                ErgoPrefillPlan._logged_short = True
+            return outputs[0]
         if not ErgoPrefillPlan._logged_mixed:
             logger.info("Ergo FA4 mixed prefill dispatched")
             ErgoPrefillPlan._logged_mixed = True
         return torch.cat(outputs, dim=0)
+
+    @staticmethod
+    def _forward_striped_prefix(q, prefix_k, prefix_v, k, v, scale):
+        from sglang.kernels.ops.attention.flash_attn.cute import flash_attn_func
+        from sglang.kernels.ops.attention.merge_state import merge_prefix_stripes
+
+        # Four equal KV ranges increase the number of two-CTA work tiles.
+        # The current chunk keeps its own triangular mask and BF16 values.
+        options = dict(
+            softmax_scale=scale, num_splits=1, pack_gqa=True, return_lse=True
+        )
+        old, old_lse = flash_attn_func(
+            q.unsqueeze(0).expand(4, -1, -1, -1).contiguous(),
+            prefix_k.view(4, -1, 1, 128),
+            prefix_v.view(4, -1, 1, 128),
+            causal=False,
+            **options,
+        )
+        new, new_lse = flash_attn_func(
+            q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), causal=True, **options
+        )
+        out = merge_prefix_stripes(old, old_lse, new, new_lse)
+        if not ErgoPrefillPlan._logged_striped:
+            logger.info("Ergo FA4 striped prefix prefill dispatched")
+            ErgoPrefillPlan._logged_striped = True
+        return out
 
     @staticmethod
     def _forward_split_prefix(q, prefix_k, prefix_v, k, v, scale):
