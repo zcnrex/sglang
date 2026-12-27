@@ -74,7 +74,7 @@ __global__ __launch_bounds__(192, 1) void hc_down_silu_prefill_sm100_kernel(
   static_assert(kNumNTiles * kCtaM <= kTmemCols);
   static_assert(sizeof(HcDownPrefillSmem<kNumNTiles, kCtaM, kStages>) <= kMaxDynamicSmemBytes);
 
-  extern __shared__ __align__(128) uint8_t raw_smem[];
+  extern __shared__ __align__(1024) uint8_t raw_smem[];
   auto& smem = *reinterpret_cast<HcDownPrefillSmem<kNumNTiles, kCtaM, kStages>*>(raw_smem);
 
   const uint32_t tx = threadIdx.x;
@@ -265,7 +265,7 @@ __global__ __launch_bounds__(192, 2) void hc_down_splitk_decode_sm100_kernel(
   constexpr uint32_t kTmemCols = kCtaM;  // 64
   static_assert(sizeof(HcDownDecodeSmem<kCtaM, kStages>) <= kMaxDynamicSmemBytes);
 
-  extern __shared__ __align__(128) uint8_t raw_smem[];
+  extern __shared__ __align__(1024) uint8_t raw_smem[];
   auto& smem = *reinterpret_cast<HcDownDecodeSmem<kCtaM, kStages>*>(raw_smem);
 
   const uint32_t tx = threadIdx.x;
@@ -482,7 +482,7 @@ __global__ __launch_bounds__(192, 1) void hc_up_gate_mix_sm100_kernel(
   const uint32_t num_iters = base_tiles + (cid < rem_tiles ? 1u : 0u);
   if (num_iters == 0u) return;
 
-  extern __shared__ __align__(128) uint8_t raw_smem[];
+  extern __shared__ __align__(1024) uint8_t raw_smem[];
   auto& smem = *reinterpret_cast<HcUpPersistentSmem<kCtaM, kKChunks>*>(raw_smem);
 
   const uint32_t tx = threadIdx.x;
@@ -743,10 +743,11 @@ struct HcUpPrefillSmem {
   static constexpr uint32_t kTileK = 64;
   static constexpr uint32_t kColsPerCta = 64;
   static constexpr uint32_t kStagesW = 2;
-  alignas(128) bf16_t t[kKChunks][kCtaM * kTileK];   // up to 80 KiB (kKChunks=5, pinned)
-  alignas(128) bf16_t w[kStagesW][kTileN * kTileK];  // 64 KiB (2-stage K-chunk ring)
-  alignas(128) bf16_t x[4][kCtaM][kColsPerCta];      // 64 KiB (4x 128B-swizzled TMA 3D)
-  alignas(128) bf16_t out[kCtaM][kColsPerCta];       // 16 KiB (128B-swizzled coalesced out)
+  // 128B TMA swizzle on SM100 requires 1024-byte-aligned SMEM base addresses.
+  alignas(1024) bf16_t t[kKChunks][kCtaM * kTileK];   // up to 80 KiB (kKChunks=5, pinned)
+  alignas(1024) bf16_t w[kStagesW][kTileN * kTileK];  // 64 KiB (2-stage K-chunk ring)
+  alignas(1024) bf16_t x[4][kCtaM][kColsPerCta];      // 64 KiB (4x 128B-swizzled TMA 3D)
+  alignas(1024) bf16_t out[kCtaM][kColsPerCta];       // 16 KiB (128B-swizzled coalesced out)
   uint64_t bar_t_full;
   uint64_t bar_t_empty;
   uint64_t bar_w_full[kStagesW];
@@ -789,7 +790,7 @@ __global__ __launch_bounds__(352, 1) void hc_up_gate_mix_prefill_sm100_kernel(
   const uint32_t num_iters = base_tiles + (cid < rem_tiles ? 1u : 0u);
   if (num_iters == 0u) return;
 
-  extern __shared__ __align__(128) uint8_t raw_smem[];
+  extern __shared__ __align__(1024) uint8_t raw_smem[];
   auto& smem = *reinterpret_cast<HcUpPrefillSmem<kKChunks>*>(raw_smem);
 
   const uint32_t tx = threadIdx.x;

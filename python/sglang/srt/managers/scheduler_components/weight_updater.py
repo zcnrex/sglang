@@ -399,15 +399,6 @@ class SchedulerWeightUpdaterManager:
                     if e is not None
                 ]
                 err_msg: Optional[str] = errors[0] if errors else None
-                # Also coordinate across PP stages so an earlier stage cannot
-                # commit direct writes when only a later stage holds packed HC weights.
-                pp_group = get_parallel().pp_group
-                if pp_group is not None and pp_group.world_size > 1:
-                    per_stage = [None] * pp_group.world_size
-                    torch.distributed.all_gather_object(
-                        per_stage, err_msg, group=pp_group.cpu_group
-                    )
-                    err_msg = next((e for e in per_stage if e is not None), None)
                 if err_msg is not None:
                     return UpdateWeightsFromTensorReqOutput(
                         success=False, message=err_msg
