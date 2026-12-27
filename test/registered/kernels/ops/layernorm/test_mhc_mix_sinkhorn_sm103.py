@@ -37,7 +37,7 @@ def _hc_mix_inputs(m: int, *, large_logits: bool = False, seed: int = 100):
     return x, w, scale, base
 
 
-@pytest.mark.parametrize("m", [1, 16, 32, 33, 128, 256])
+@pytest.mark.parametrize("m", [1, 16, 32, 33, 128, 256, 257, 512, 1024, 2048])
 @pytest.mark.parametrize("large_logits", [False, True])
 def test_hc_mix_sinkhorn_sm103_matches_fallback(m: int, large_logits: bool):
     from sglang.kernels.ops.layernorm import mhc_mix_sinkhorn_sm103 as sm103
