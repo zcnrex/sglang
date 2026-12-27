@@ -65,7 +65,9 @@ class TestSplitPrefixPrefill(CustomTestCase):
                 ),
             ):
                 self.assertTrue(plan([98304], [8192]).striped_prefix)
-                self.assertFalse(plan([98368], [8192]).striped_prefix)
+                for remainder in range(64, 512, 64):
+                    self.assertTrue(plan([98304 + remainder], [8192]).striped_prefix)
+                self.assertFalse(plan([98367], [8192]).striped_prefix)
                 self.assertFalse(plan([98304], [8184]).striped_prefix)
                 self.assertFalse(plan([98304, 98304], [4096, 4096]).striped_prefix)
                 with prefill_graph_scope(full_graph=True):

@@ -48,13 +48,20 @@ class TestMixedPrefill(CustomTestCase):
             ),
             patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
         ):
-            for p, n in ((303104, 64), (101312, 115), (303104, 255)):
+            for p, n in ((303104, 115), (101312, 191), (303104, 255)):
                 selected = plan(p, n)
                 self.assertTrue(selected.short_prefill)
                 self.assertFalse(selected.mixed_prefill)
                 self.assertEqual(selected.slots.numel(), p)
                 self.assertEqual(selected.cu_kv.tolist(), [0, p + n])
-            for p, n in ((303104, 63), (303040, 64), (101312, 114), (99968, 255)):
+            for p, n in (
+                (303104, 64),
+                (303104, 114),
+                (303040, 115),
+                (101312, 115),
+                (101312, 190),
+                (99968, 255),
+            ):
                 self.assertIsNone(plan(p, n))
             self.assertFalse(plan(303104, 256).short_prefill)
             with envs.SGLANG_OPT_ERGO_FA4_SHORT_PREFILL.override(False):

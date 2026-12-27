@@ -238,8 +238,8 @@ class ErgoPrefillPlan:
         # packed batch. Very small queries cannot amortize the KV gather.
         short = (
             bs == 1
-            and 64 <= n_q < 256
-            and n_prefix >= (100_000 if n_q >= 115 else 303_104)
+            and 115 <= n_q < 256
+            and n_prefix >= (100_000 if n_q >= 191 else 303_104)
             and envs.SGLANG_OPT_ERGO_FA4_SHORT_PREFILL.get()
         )
         if (mixed or short) and not (
@@ -315,7 +315,9 @@ class ErgoPrefillPlan:
             striped_prefix=(
                 split_prefix
                 and n_q == 8192
-                and n_prefix % (4 * 128) == 0
+                # Each quarter of a page-aligned prefix has a whole
+                # number of rows. FA4 masks the partial final tile.
+                and n_prefix % 64 == 0
                 and envs.SGLANG_OPT_ERGO_FA4_STRIPED_PREFIX.get()
                 and cls._supports_mixed_device(scratch)
             ),
