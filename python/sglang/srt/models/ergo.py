@@ -1065,7 +1065,25 @@ class ErgoDenseFeedForward(nn.Module):
         return output
 
 
-_PREFILL_ROUTE_ROWS = frozenset((128, 256, 384, 512, 768, 1024, 1536, 1792))
+_PREFILL_ROUTE_ROWS = frozenset(
+    (
+        128,
+        256,
+        384,
+        512,
+        768,
+        1024,
+        1536,
+        1792,
+        1920,
+        2040,
+        2176,
+        2304,
+        2560,
+        2816,
+        3200,
+    )
+)
 
 
 def _route_capture_segment():

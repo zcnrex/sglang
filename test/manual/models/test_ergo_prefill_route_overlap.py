@@ -151,6 +151,41 @@ class TestPrefillRouteOverlap(CustomTestCase):
         self.parallel.moe_ep_rank = 1
         self.assertFalse(self.eligible())
 
+    def test_large_prefill_graph_buckets(self):
+        # Workspace ownership depends on the captured extent, even when
+        # fewer rows are live on replay.
+        buckets = (1920, 2040, 2176, 2304, 2560, 2816, 3200)
+        self.buf.num_max_tokens_per_rank = 1024
+        selected = []
+        for rows in range(1793, 8193):
+            self.hidden.shape = (rows, 8192)
+            if self.eligible():
+                selected.append(rows)
+        self.assertEqual(tuple(selected), buckets)
+
+        for rows in buckets:
+            with self.subTest(rows=rows):
+                self.hidden.shape = (rows, 8192)
+                self.buf.num_max_tokens_per_rank = rows // 8
+                self.assertTrue(self.eligible())
+                self.buf.num_max_tokens_per_rank -= 1
+                self.assertFalse(self.eligible())
+
+        self.buf.num_max_tokens_per_rank = 400
+        self.hidden.shape = (3200, 8192)
+        with prefill_graph_scope(full_graph=True):
+            self.assertFalse(self.eligible())
+        with patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=False
+        ):
+            self.assertFalse(self.eligible())
+        self.batch.attn_tp_sequence_sharded = True
+        self.assertFalse(self.eligible())
+        self.batch.attn_tp_sequence_sharded = False
+        self.assertTrue(self.eligible())
+        self.parallel.shared_experts_tp_size = 1
+        self.assertFalse(self.eligible())
+
     def test_an_event_never_crosses_a_break(self):
         layer = self.layer
         layer._should_combine_shared = (
