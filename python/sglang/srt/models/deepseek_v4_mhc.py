@@ -943,7 +943,6 @@ def _post_fusion(
                 and next.skip_bf16_output
                 and not next.extend
                 and not is_in_prefill_graph_scope()
-                and envs.SGLANG_OPT_MHC_POST_SKIP_DEAD_BF16.get()
             ),
         )
         if quant:

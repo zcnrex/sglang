@@ -7,7 +7,6 @@ import torch
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.environ import envs
 from sglang.srt.utils.custom_op import register_custom_op
 
 
@@ -28,7 +27,6 @@ def supports_engram_gate_combine_norm_sm103() -> bool:
     return (
         cuda is not None
         and cuda.sm_version in (100, 103)
-        and envs.SGLANG_OPT_SM103_ENGRAM_GATE_FUSED.get()
         and not is_batch_invariant_mode_enabled()
     )
 
