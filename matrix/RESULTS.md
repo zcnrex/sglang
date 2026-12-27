@@ -126,4 +126,4 @@ This separate run compares three spacing choices and six warp-yield policies at 
 | 2048 × 2048 × 2048 | lead | +1.83% | lead | +1.23% | 0.00% | -0.88% |
 | 4096 × 4096 × 4096 | address | +1.72% | lead | +1.72% | -0.10% | +0.28% |
 
-The transformer with the lead policy won 28/31 pairs at 2048³ and 27/31 at 4096³. The list scheduler was competitive on both. Gains at these shapes merit retesting on other devices. The first two shapes show no benefit over the duplicate control. These figures isolate scheduling after the layout and pipeline changes and use a different baseline from the tile sweep.
+The transformer with the lead policy won 28/31 pairs at 2048³ and 27/31 at 4096³. The list scheduler was competitive on both. Gains at these shapes merit retesting on other devices. On the first two shapes the chosen transformer policy and the duplicate control have the same rounded time change against ptxas. These figures isolate scheduling after the layout and pipeline changes and use a different baseline from the tile sweep.
