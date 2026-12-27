@@ -64,6 +64,9 @@ def _load_megamoe_module(monkeypatch):
     )
     runtime_context = fake_modules["sglang.srt.runtime_context"]
     runtime_context.cutedsl_moe_max_num_tokens = lambda: 2048
+    runtime_context.get_lora = lambda: types.SimpleNamespace(
+        enable_lora=False, lora_paths=None
+    )
     runtime_context.get_platform = lambda: types.SimpleNamespace(is_sm120=False)
     fake_modules["sglang.srt.utils.device"].get_device_sm = lambda: 100
     base = fake_modules["sglang.srt.layers.moe.moe_runner.base"]
