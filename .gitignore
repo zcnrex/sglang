@@ -1,0 +1,14 @@
+__pycache__/
+*.cubin
+*.sass
+*.log
+*.csv
+*.npz
+timing
+manifest.txt
+balanced*.cu
+dense*.cu
+skew*.cu
+cross*.cu
+
+samples/

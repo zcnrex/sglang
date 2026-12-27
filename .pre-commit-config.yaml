@@ -1,0 +1,23 @@
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: Ruff check
+        language: system
+        entry: ruff check
+        types: [python]
+      - id: ruff-format
+        name: Ruff format
+        language: system
+        entry: ruff format --check
+        types: [python]
+      - id: clang-format
+        name: clang-format
+        language: system
+        entry: clang-format --dry-run --Werror
+        files: '\.cu$'
+      - id: shell-syntax
+        name: Bash syntax
+        language: system
+        entry: bash -c 'for file do bash -n "$file" || exit 1; done' check
+        files: '\.sh$'
