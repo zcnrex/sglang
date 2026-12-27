@@ -433,6 +433,7 @@ class TestKdaDecodeMtpBf16State(CustomTestCase):
         onorm: bool,
         separate_ring: bool = False,
         lower_bound: float = -5.0,
+        ring_len: int | None = None,
     ):
         base = _make_inputs(num_requests, num_spec, num_heads=num_heads)
         base["lower_bound"] = lower_bound
@@ -440,7 +441,8 @@ class TestKdaDecodeMtpBf16State(CustomTestCase):
         base["ssm_state_indices"][-1] = -1  # CUDA-graph padding row
         num_slots = base["recurrent_state"].shape[0]
         ring_slots = num_slots + 2 if separate_ring else num_slots
-        ring_len = 1 + num_spec
+        if ring_len is None:
+            ring_len = 1 + num_spec
         rings = dict(
             replayssm_rawv=torch.zeros(
                 ring_slots,
@@ -483,6 +485,75 @@ class TestKdaDecodeMtpBf16State(CustomTestCase):
             base["onorm_weight"] = torch.randn(128, device="cuda")
             base["onorm_eps"] = 1e-6
         return base, rings
+
+    def test_b300_verify_block_policy(self):
+        query = dict(H=12, N=8, num_spec=5, cache_ring=True, fused_fp32_ring=True)
+        with mock.patch.object(kda_decode_mtp, "current_arch") as current:
+            arch = current.return_value
+            arch.num_sms = 148
+            arch.is_sm.side_effect = lambda major, minor: (major, minor) == (10, 3)
+            choose = kda_decode_mtp._block_threads
+            for width in (4, 5):
+                for batch in (1, 8, 12):
+                    self.assertEqual(
+                        choose(**{**query, "N": batch, "num_spec": width}), 256
+                    )
+            for other in (
+                dict(H=8),
+                dict(num_spec=0),
+                dict(num_spec=6),
+                dict(cache_ring=False),
+                dict(fused_fp32_ring=False),
+            ):
+                self.assertEqual(choose(**{**query, **other}), 512)
+            arch.is_sm.side_effect = lambda major, minor: (major, minor) == (10, 0)
+            self.assertEqual(choose(**query), 512)
+            arch.is_sm.side_effect = lambda major, minor: (major, minor) == (10, 3)
+            arch.num_sms = 152
+            self.assertEqual(choose(**query), 512)
+            self.assertEqual(choose(**{**query, "N": 16}), 256)
+
+    def test_b300_verify_matches_wide(self):
+        arch = kda_decode_mtp.current_arch()
+        if not arch.is_sm(10, 3) or arch.num_sms != 148:
+            self.skipTest("Requires 148-SM B300")
+
+        for num_spec, ring_len in ((4, 8), (5, 16)):
+            with self.subTest(num_spec=num_spec, ring_len=ring_len):
+                base, rings = self._make_wy_inputs(
+                    num_requests=8,
+                    num_spec=num_spec,
+                    num_heads=12,
+                    state_dtype=torch.float32,
+                    onorm=True,
+                    ring_len=ring_len,
+                )
+                inputs = {**base, **rings}
+                ref = {
+                    k: v.clone() if torch.is_tensor(v) else v for k, v in inputs.items()
+                }
+                with _patch_block_threads(512):
+                    expected = fused_kda_decode_mtp_dspark(intermediate_ssm=None, **ref)
+                choose = kda_decode_mtp._block_threads
+                with mock.patch.object(
+                    kda_decode_mtp, "_block_threads", wraps=choose
+                ) as spy:
+                    actual = fused_kda_decode_mtp_dspark(
+                        intermediate_ssm=None, **inputs
+                    )
+                spy.assert_called_once()
+                self.assertEqual(choose(**spy.call_args.kwargs), 256)
+                self.assertTrue(
+                    torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+                )
+                for key, value in inputs.items():
+                    if torch.is_tensor(value):
+                        self.assertTrue(
+                            torch.equal(
+                                value.view(torch.uint8), ref[key].view(torch.uint8)
+                            ),
+                            key,
+                        )
 
     def test_wy_verify_matches_cuda_core(self):
         from sglang.kernels.arch import current_arch

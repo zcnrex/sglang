@@ -1019,7 +1019,9 @@ def _run_kda_decode_mtp_dspark(
     )
 
 
-def _block_threads(*, H: int, N: int, num_spec: int, cache_ring: bool) -> int:
+def _block_threads(
+    *, H: int, N: int, num_spec: int, cache_ring: bool, fused_fp32_ring: bool = False
+) -> int:
     """Pick the block width for this grid.
 
     The grid is (H, N). Below one wave every SM gets a single block whatever
@@ -1036,6 +1038,17 @@ def _block_threads(*, H: int, N: int, num_spec: int, cache_ring: bool) -> int:
     """
     arch = current_arch()
     if cache_ring and num_spec > 0 and arch.is_sm(10, 7):
+        return BLOCK_THREADS_NARROW
+    # On 148-SM B300, the narrow phase-1 load path also wins below a wave
+    # for the 12-head fused ReplaySSM verify. Keep GB300's policy separate.
+    if (
+        cache_ring
+        and fused_fp32_ring
+        and H == 12
+        and num_spec in (4, 5)
+        and arch.num_sms == 148
+        and arch.is_sm(10, 3)
+    ):
         return BLOCK_THREADS_NARROW
     return BLOCK_THREADS_WIDE if H * N <= arch.num_sms else BLOCK_THREADS_NARROW
 
@@ -1289,7 +1302,19 @@ def fused_kda_decode_mtp_dspark(
                 onorm_eps=onorm_eps,
                 replayssm_ring_indices=replayssm_ring_indices,
             )
-    block_threads = _block_threads(H=H, N=N, num_spec=num_spec, cache_ring=cache_ring)
+    block_threads = _block_threads(
+        H=H,
+        N=N,
+        num_spec=num_spec,
+        cache_ring=cache_ring,
+        fused_fp32_ring=(
+            cache_ring
+            and apply_onorm
+            and not separate_ring_index
+            and recurrent_state.dtype == torch.float32
+            and ring_len in (8, 16)
+        ),
+    )
     out = torch.empty_like(x_v)
     args = (
         recurrent_state,
