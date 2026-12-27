@@ -4,7 +4,11 @@ This experiment compares a hand-programmed graph transformer and a conventional 
 
 The reuse-aware priority improved large-grid GPU time by 2.08% on 30 fresh kernels against a critical-path list scheduler. An ordinary scheduler using the same priority reproduced the schedules exactly and was much cheaper to run. See [measured results](RESULTS.md) for the GPU comparison, the matched-policy control and a second set of dependency graphs.
 
-## Scope
+## Matrix kernels
+
+The [matrix experiment](matrix/README.md) extends the scheduler to two tensor-core GEMMs and a four-GPU DeepGEMM MegaMoE launch. See the [matrix comparisons and controls](matrix/RESULTS.md) for results against ptxas and list scheduling. The remaining sections describe the original FFMA study.
+
+## FFMA scope
 
 The workload is 12 synthetic loops with 128 register FFMA instructions per iteration. Balanced and skewed recurrences vary the available parallelism. Cross and dense cases also read other chains. Each kernel stores every accumulator. Only contiguous stretches of plain, unpredicated scalar FFMA instructions in these generated kernels are eligible. All variants share register allocation, loop control, loads, stores and launch dimensions.
 
@@ -13,7 +17,7 @@ This is a narrow experiment for the tested compiler and device. The binary edits
 ## Scheduling algorithm
 
 1. The host constructs a register-dependence DAG and static attention masks. The issue model allows one instruction per slot, four slots for read-after-write, and one for write-after-read or write-after-write.
-2. Each instruction becomes a 12-channel token. A sentinel represents an idle slot. Masked attention propagates longest remaining latency from successors until the heights stabilize. Each iteration reuses the same projections and ReLU weights.
+2. Each instruction becomes a 13-channel token (the extra priority channel is zero for FFMA). A sentinel represents an idle slot. Masked attention propagates longest remaining latency from successors until the heights stabilize. Each iteration reuses the same projections and ReLU weights.
 3. In each issue slot, predecessor heads read pending flags and cooldowns. A ReLU computes readiness. A global attention head broadcasts the highest-priority eligible instruction ID. An equality test built from three ReLUs updates the selected token. The host records that ID and repeats. All queries for the global head are identical, so only one is evaluated.
 4. The conventional implementation computes heights in reverse topological order and selects from a heap. Changing the priority in either implementation provides an exact cross-check. The run fails if the two implementations disagree on any instruction or issue slot for a matching policy.
 

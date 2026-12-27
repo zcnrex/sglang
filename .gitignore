@@ -12,3 +12,10 @@ skew*.cu
 cross*.cu
 
 samples/
+cache/
+variants/
+candidates/
+graphs.so
+colors/
+tiles/
+pipeline/

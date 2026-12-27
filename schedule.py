@@ -88,7 +88,9 @@ def list_schedule(graph, bonus=False, reuse=None):
 
 
 # Analytic projections in the residual basis. Token zero is the idle slot.
-ONE, REAL, ID, HEIGHT, FAN, PENDING, COOL, AGE, TMP, READY, WIN, HITS = np.eye(12)
+ONE, REAL, ID, HEIGHT, FAN, PENDING, COOL, AGE, TMP, READY, WIN, HITS, PRIOR = np.eye(
+    13
+)
 
 
 def head(h, key, value, mask=None):
@@ -142,7 +144,7 @@ COMMIT = mlp(
 )
 
 
-def transformer(graph, bonus=True, reuse=None):
+def transformer(graph, bonus=True, reuse=None, priority=None):
     """Use exact masked attention, residual projections and ReLU blocks in float64."""
     n = len(graph)
     if not 0 < n <= 256:
@@ -150,6 +152,16 @@ def transformer(graph, bonus=True, reuse=None):
     h = np.zeros((n + 1, len(ONE)))
     h[0] = ONE
     h[1:] = ONE + REAL + HEIGHT + PENDING + np.arange(1, n + 1)[:, None] * ID
+    if priority is not None:
+        priority = np.asarray(priority)
+        if (
+            priority.shape != (n,)
+            or not np.issubdtype(priority.dtype, np.integer)
+            or priority.min() < 0
+            or priority.max() > 1024
+        ):
+            raise ValueError("Expected integer priorities in [0,1024]")
+        h[1:] += priority[:, None] * PRIOR
     h[1:] += (graph == LATENCY).sum(1)[:, None] * FAN
     masks = [
         (lag, neighbors(graph == lag), neighbors(graph.T == lag))
@@ -165,7 +177,14 @@ def transformer(graph, bonus=True, reuse=None):
             break
     peers = [] if reuse is None else [neighbors(table) for table in reuse]
     score = (
-        512 * (4 * HEIGHT + bonus * (2 * FAN + AGE) + 12 * HITS + 8192 * (READY - REAL))
+        512
+        * (
+            4 * HEIGHT
+            + bonus * (2 * FAN + AGE)
+            + 12 * HITS
+            + PRIOR
+            + 8192 * (READY - REAL)
+        )
         - ID
     )
     order = []
