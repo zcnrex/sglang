@@ -1027,9 +1027,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 use_ragged=use_ragged,
                 encoder_lens=encoder_lens[:bs] if encoder_lens is not None else None,
                 spec_info=None,
-                extend_prefix_lens_cpu=getattr(
-                    forward_batch, "extend_prefix_lens_cpu", None
-                ),
+                extend_prefix_lens_cpu=forward_batch.extend_prefix_lens_cpu,
                 ragged_wrappers=self.full_cg_prefill_ragged_wrappers,
                 skip_paged=skip_paged,
                 plan=forward_batch.iteration_ids,

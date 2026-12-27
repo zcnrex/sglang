@@ -317,21 +317,12 @@ class MockModelRunner(ModelRunner):
         disable_cuda_graph: bool = True,
         disable_piecewise_cuda_graph: bool = True,
         runner_batch_size: int | None = None,
-        kv_cache_dtype: torch.dtype | None = None,
     ):
         pool_batch_size = runner_batch_size or case.batch_size
-        resolved_kv_dtype = dtype if kv_cache_dtype is None else kv_cache_dtype
-        kv_cache_dtype_str = (
-            "fp8_e4m3"
-            if resolved_kv_dtype == torch.float8_e4m3fn
-            else "fp8_e5m2"
-            if resolved_kv_dtype == torch.float8_e5m2
-            else "auto"
-        )
         self.device = device
         self.dtype = dtype
-        self.kv_cache_dtype = resolved_kv_dtype
-        self.kv_cache_dtype_str = kv_cache_dtype_str
+        self.kv_cache_dtype = dtype
+        self.kv_cache_dtype_str = "auto"
         # This runner's own resolved backends (production stamps these in
         # ModelRunner.initialize); a draft runner would carry its own.
         self.prefill_attention_backend_str = case.backend
@@ -380,7 +371,7 @@ class MockModelRunner(ModelRunner):
             enable_deterministic_inference=False,
             enable_mis=False,
             is_embedding=False,
-            kv_cache_dtype=kv_cache_dtype_str,
+            kv_cache_dtype="auto",
             max_running_requests=None,
             pp_size=1,
             revision=None,
@@ -403,7 +394,7 @@ class MockModelRunner(ModelRunner):
         self.token_to_kv_pool = MHATokenToKVPool(
             size=max_token_loc + case.page_size,
             page_size=case.page_size,
-            dtype=resolved_kv_dtype,
+            dtype=dtype,
             head_num=case.num_kv_heads,
             head_dim=head_dim,
             layer_num=1,
@@ -984,7 +975,6 @@ def build_dense_attention_fixture(
     runner_batch_size: int | None = None,
     loc_layout: str = "shuffled_pages",
     model_head_dim: int | None = None,
-    kv_cache_dtype: torch.dtype | None = None,
 ) -> DenseAttentionFixture:
     seed = 2026 + len(case.name) + case.num_kv_heads
     torch.manual_seed(seed)
@@ -1010,7 +1000,6 @@ def build_dense_attention_fixture(
         disable_cuda_graph=disable_cuda_graph,
         disable_piecewise_cuda_graph=disable_piecewise_cuda_graph,
         runner_batch_size=runner_batch_size,
-        kv_cache_dtype=kv_cache_dtype,
     )
     try:
         backend = ATTENTION_BACKENDS[case.backend](runner)
