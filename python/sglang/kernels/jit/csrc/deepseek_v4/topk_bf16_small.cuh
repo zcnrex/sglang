@@ -207,17 +207,16 @@ __global__ __launch_bounds__(TopKBF16Config::kBlockSize, TopKBF16Config::kOccupa
     if (tx == 0) smem.count_gt_eq = 0;
   }
 
-  // NOTE: we prefetch metadata like seq_len
+  PDLWaitPrimary<kUsePDL>();
+  // Read metadata only after the primary kernel completes under PDL.
   const auto seq_len = static_cast<uint32_t>(params.seq_lens[bx]);
   const auto* __restrict__ scores_row = params.scores + bx * params.score_stride;
   if (seq_len <= topk) {  // every element is selected, -1 past the row
-    PDLWaitPrimary<kUsePDL>();
     for (uint32_t t = tx; t < topk; t += C::kBlockSize) {
       out[t] = t < seq_len ? transform(t) : -1;
     }
     return PDLTriggerSecondary<kUsePDL>();
   }
-  PDLWaitPrimary<kUsePDL>();
 
   // Contiguous slices of whole vectors, balanced so short rows still spread over the block.
   // Only the last vector of a row can be partial; it is padded with NaNs (see kPadElem).

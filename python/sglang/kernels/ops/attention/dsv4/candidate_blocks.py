@@ -167,6 +167,8 @@ def amax_topk_blocks(
         if nblock_cols <= 16384 and envs.SGLANG_TOPK_V2_MODE.get() != 2:
             keys = logits.new_empty(logits.shape[0], nblock_cols, dtype=torch.bfloat16)
             amax8_varlen(logits, seq_lens, topk=topk_blocks, out=keys)
+            if logits.shape[0] > 0:
+                keys.masked_fill_(torch.isnan(keys), float("-inf"))
             blocks = torch.empty(
                 logits.shape[0], topk_blocks, dtype=torch.int32, device=logits.device
             )

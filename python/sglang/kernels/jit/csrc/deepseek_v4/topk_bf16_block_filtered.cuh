@@ -439,17 +439,16 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_bf16_block_filter
   device::PDLWaitPrimary<kUsePDL>();
 
   uint32_t const seq_len = static_cast<uint32_t>(params.seq_lens[bx]);
+  if (seq_len <= topk) {
+    for (uint32_t t = tx; t < topk; t += kBlockSize) {
+      out[t] = (t < seq_len) ? transform(t) : -1;
+    }
+    return device::PDLTriggerSecondary<kUsePDL>();
+  }
   if (params.row_has_nan != nullptr && params.row_has_nan[bx] != 0) {
     int32_t const fill = (seq_len > 0u) ? transform(0u) : -1;
     for (uint32_t t = tx; t < topk; t += kBlockSize) {
       out[t] = fill;
-    }
-    return device::PDLTriggerSecondary<kUsePDL>();
-  }
-
-  if (seq_len <= topk) {
-    for (uint32_t t = tx; t < topk; t += kBlockSize) {
-      out[t] = (t < seq_len) ? transform(t) : -1;
     }
     return device::PDLTriggerSecondary<kUsePDL>();
   }
@@ -713,10 +712,8 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_and_publish_from_
   }
 
   if (seq_len <= topk && nblocks <= topk_b) {
-    bool const row_nan = params.row_has_nan != nullptr && params.row_has_nan[bx] != 0;
-    int32_t const fill = (seq_len > 0u) ? transform_tok(0u) : -1;
     for (uint32_t t = tx; t < topk; t += kBlockSize) {
-      out_tok[t] = row_nan ? fill : ((t < seq_len) ? transform_tok(t) : -1);
+      out_tok[t] = (t < seq_len) ? transform_tok(t) : -1;
     }
     for (uint32_t t = tx; t < topk_b; t += kBlockSize) {
       if (t < nblocks) {
@@ -934,18 +931,18 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_and_publish_from_
   }
 
   // Stage A2: Token top-k Phase 2 (gather only `num_sel_blocks * 8` tokens from scores into registers).
+  if (seq_len <= topk) {
+    device::PDLTriggerSecondary<kUsePDL>();
+    for (uint32_t t = tx; t < topk; t += kBlockSize) {
+      out_tok[t] = (t < seq_len) ? transform_tok(t) : -1;
+    }
+    return;
+  }
   if (params.row_has_nan != nullptr && params.row_has_nan[bx] != 0) {
     int32_t const fill = (seq_len > 0u) ? transform_tok(0u) : -1;
     device::PDLTriggerSecondary<kUsePDL>();
     for (uint32_t t = tx; t < topk; t += kBlockSize) {
       out_tok[t] = fill;
-    }
-    return;
-  }
-  if (seq_len <= topk) {
-    device::PDLTriggerSecondary<kUsePDL>();
-    for (uint32_t t = tx; t < topk; t += kBlockSize) {
-      out_tok[t] = (t < seq_len) ? transform_tok(t) : -1;
     }
     return;
   }

@@ -335,6 +335,21 @@ def topk_v2_plan_is_written(seq_lens: torch.Tensor) -> bool:
     return probe[0, 1].item() != -1
 
 
+def _align_bf16_scores(scores: torch.Tensor) -> torch.Tensor:
+    """Ensure 8-byte data_ptr and 4-element row stride for AlignedVector<bf16_t, 4> loads."""
+    if scores.dtype != torch.bfloat16 or (
+        scores.data_ptr() % 8 == 0
+        and (scores.shape[0] <= 1 or (scores.stride(0) * 2) % 8 == 0)
+    ):
+        return scores
+    if scores.shape[0] > 1 and scores.shape[1] % 4 != 0:
+        padded_cols = (scores.shape[1] + 3) // 4 * 4
+        backing = scores.new_empty((scores.shape[0], padded_cols))
+        backing[:, : scores.shape[1]].copy_(scores)
+        return backing[:, : scores.shape[1]]
+    return scores.clone(memory_format=torch.contiguous_format)
+
+
 def topk_transform_ragged_v2(
     scores: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -369,13 +384,7 @@ def topk_transform_ragged_v2(
             row_starts,
         )
         return
-    if scores.dtype == torch.bfloat16 and (
-        scores.data_ptr() % 8 != 0
-        or (scores.shape[0] > 1 and (scores.stride(0) * 2) % 8 != 0)
-    ):
-        # TopKRadixBase::load_scores issues 8-byte AlignedVector<bf16_t, 4> loads;
-        # .clone() is required because PyTorch treats 1-row misaligned slices as contiguous().
-        scores = scores.clone(memory_format=torch.contiguous_format)
+    scores = _align_bf16_scores(scores)
     module = _jit_topk_v2_module(deterministic, scores.dtype == torch.bfloat16)
     module.topk_transform_ragged(scores, seq_lens, row_starts, out_offsets, out_indices)
 
@@ -547,13 +556,7 @@ def topk_transform_paged_v2(
             metadata,
         )
         return
-    if scores.dtype == torch.bfloat16 and (
-        scores.data_ptr() % 8 != 0
-        or (scores.shape[0] > 1 and (scores.stride(0) * 2) % 8 != 0)
-    ):
-        # TopKRadixBase::load_scores issues 8-byte AlignedVector<bf16_t, 4> loads;
-        # .clone() is required because PyTorch treats 1-row misaligned slices as contiguous().
-        scores = scores.clone(memory_format=torch.contiguous_format)
+    scores = _align_bf16_scores(scores)
     module = _jit_topk_v2_module(
         deterministic,
         bf16_scores=(scores.dtype == torch.bfloat16),
