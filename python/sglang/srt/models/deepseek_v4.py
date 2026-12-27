@@ -1870,7 +1870,9 @@ class MQALayer(MqaAttentionBase):
             self.indexer is not None
             or self.compressor is not None
             or dumper.may_enable
+            or bool(self._forward_hooks)
             or bool(self._forward_pre_hooks)
+            or bool(nn.modules.module._global_forward_hooks)
             or bool(nn.modules.module._global_forward_pre_hooks)
         )
 
@@ -4641,7 +4643,6 @@ class DeepseekV4Model(nn.Module):
                 # until the next Engram layer.
                 gate_basis = getattr(self, "engram_gate_basis", None)
                 layer = self.layers[i]
-                norm = layer.input_layernorm
                 can_fuse_engram = (
                     isinstance(engram, Engram)
                     and gate_basis is None
@@ -4650,11 +4651,21 @@ class DeepseekV4Model(nn.Module):
                     and state.pre is not None
                     and state.input is None
                     and state.stats is None
+                )
+                norm = layer.input_layernorm if can_fuse_engram else None
+                can_fuse_engram = (
+                    norm is not None
                     and not norm.cast_x_before_out_mul
                     and norm.variance_size_override is None
                     and norm.weight.dtype == torch.bfloat16
                     and norm.weight.shape == (5120,)
                     and norm.weight.is_contiguous()
+                )
+                engram_has_hooks = can_fuse_engram and bool(
+                    engram._forward_hooks
+                    or engram._forward_pre_hooks
+                    or nn.modules.module._global_forward_hooks
+                    or nn.modules.module._global_forward_pre_hooks
                 )
                 fused_engram_done = False
                 kv = None
@@ -4663,7 +4674,7 @@ class DeepseekV4Model(nn.Module):
                     _, kv, kv_ready = hoisted_engram_kv.pop(i)
                     torch.cuda.current_stream().wait_event(kv_ready)
                     has_kv = True
-                elif can_fuse_engram:
+                elif can_fuse_engram and not engram_has_hooks:
                     from sglang.kernels.ops.embeddings.engram_gate_combine_norm_sm103 import (
                         supports_engram_gate_combine_norm_sm103,
                     )
