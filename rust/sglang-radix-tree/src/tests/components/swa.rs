@@ -3828,6 +3828,90 @@ fn internal_swa_write_back_preserves_host_mamba_before_device_cascade() {
 }
 
 #[test]
+fn window_second_chance_preserves_a_complete_fork_without_bypassing_eviction() {
+    for enabled in [false, true] {
+        let mut tc = swa_core(2, 1);
+        let [a, b, c] = swa_evict_chain(&mut tc);
+        let before = swa_lru_order(&tc);
+        if enabled {
+            tc.mark_window_checkpoint(tc.arena.node(b).id, 2, 1)
+                .unwrap();
+        }
+        assert_eq!(swa_lru_order(&tc), before);
+        tc.rank_window_victims(1);
+        assert_eq!(tc.swa_evictable_size(), 3);
+        tc.evict_device_start(SWA, 1);
+        let (leaf, step) = tc.evict_device_next_node(SWA, &swa_tracker());
+        if enabled {
+            assert_eq!(leaf, Some(tc.arena.node(c).id));
+            let (_, freed) = tc.evict_device_leaf(leaf.unwrap(), false).unwrap();
+            assert_eq!(freed.tracker[&SWA], 1);
+        } else {
+            assert!(leaf.is_none());
+            assert_eq!(step.tracker[&SWA], 1);
+            assert!(!tc.arena.has_device_value(a, SWA));
+        }
+        tc.evict_device_end(SWA);
+        let hit = tc.match_prefix(&match_params(&vec![1, 2, 9]));
+        assert_eq!(hit.full_kv_hit_length, 2);
+        let expected: &[i64] = if enabled { &[10, 11] } else { &[] };
+        assert!(matched_device_indices(&tc, &hit).equal(&Tensor::from_slice(expected)));
+        tc.sanity_check(&[], &[]);
+    }
+}
+
+#[test]
+fn window_second_chance_skips_locks_and_cannot_reserve_all_rows() {
+    let mut tc = swa_core(2, 1);
+    let [a, b, c] = swa_evict_chain(&mut tc);
+    let id = tc.arena.node(b).id;
+    let receipt = tc.inc_lock_ref(id, ComponentSet::EMPTY).unwrap();
+    tc.mark_window_checkpoint(id, 2, 1).unwrap();
+    let order = swa_lru_order(&tc);
+    tc.rank_window_victims(3);
+    assert_eq!(swa_lru_order(&tc), order);
+    tc.dec_lock_ref(id, &receipt.to_dec_params(), false)
+        .unwrap();
+    tc.rank_window_victims(1);
+    assert_eq!(swa_lru_order(&tc), vec![b, a, c]);
+    tc.mark_window_checkpoint(tc.arena.node(c).id, 1, 3)
+        .unwrap();
+    tc.mark_window_checkpoint(id, 2, 3).unwrap();
+    tc.rank_window_victims(3);
+    assert_eq!(swa_lru_order(&tc), vec![b, a, c]);
+    tc.evict_device_start(SWA, 1);
+    let (leaf, _) = tc.evict_device_next_node(SWA, &swa_tracker());
+    assert_eq!(leaf, Some(tc.arena.node(c).id));
+    tc.evict_device_end(SWA);
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn window_second_chance_expires_on_split_and_skips_incomplete_tails() {
+    let mut tc = swa_core(4, 1);
+    let key = vec![1, 2, 3, 4];
+    let id = tc
+        .insert(&insert_params_swa(&key, &[10, 11, 12, 13], 0, 0))
+        .last_device_node_id
+        .unwrap();
+    let tail = tc.arena.resolve(id).unwrap();
+    store_swa_device(&mut tc, tail);
+    tc.mark_window_checkpoint(id, 4, 3).unwrap();
+    let (head, _) = tc.split_node_(tail, 2);
+    let order = swa_lru_order(&tc);
+    tc.rank_window_victims(1);
+    assert_eq!(swa_lru_order(&tc), order);
+    let slot = ValueSlotIdx::device(SWA);
+    for node in [head, tail] {
+        assert_eq!(tc.arena.node(node).state_(slot).second_chances, 0);
+    }
+    tc.mark_window_checkpoint(id, 5, 1).unwrap();
+    tc.rank_window_victims(1);
+    assert_eq!(swa_lru_order(&tc), order);
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
 fn evict_walk_advances_one_allocator_mutation_per_call() {
     let mut tc = swa_core(/* window = */ 2, /* page_size = */ 1);
     let [a, b, c] = swa_evict_chain(&mut tc);

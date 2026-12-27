@@ -642,8 +642,10 @@ def build_kv_cache(
             )
         tree_cache.validate_retraction_host_capacity()
 
+    cold_output = envs.SGLANG_OPT_ERGO_COLD_OUTPUT.get()
+    second_chance = envs.SGLANG_OPT_ERGO_SWA_SECOND_CHANCE.get()
     if (
-        envs.SGLANG_OPT_ERGO_COLD_OUTPUT.get()
+        (cold_output or second_chance)
         and getattr(model_config.hf_config, "model_type", None) == "ergo"
         and spec_algorithm.is_dspark()
         and type(tree_cache) is UnifiedRadixCache
@@ -657,7 +659,15 @@ def build_kv_cache(
         and params.swa_retain_window in (511, 512)
         and params.eviction_policy == "lru"
     ):
-        tree_cache.enable_cold_output_eviction()
+        if cold_output:
+            tree_cache.enable_cold_output_eviction()
+        elif (
+            parallel.tp_size == 8
+            and not get_schedule().enable_priority_scheduling
+            and effective_chunked_prefill_size == 8192
+            and envs.SGLANG_SWA_RESUME_POINT_INTERVAL.get() == 0
+        ):
+            tree_cache.enable_window_second_chance()
 
     if is_pure_pd_decode():
         init_mm_embedding_cache(0, 0)

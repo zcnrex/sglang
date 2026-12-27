@@ -5,6 +5,7 @@ from array import array
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
@@ -19,6 +20,7 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang.test.token_demand import token_demand
 from sglang.test.tree_slots import tree_slots_of
 from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
@@ -30,14 +32,15 @@ SIZE = 4096
 
 
 class TestErgoColdOutput(CustomTestCase):
-    def build(self, enabled=True):
+    def build(self, enabled=True, *, backend="python", capacity=SIZE):
+        self.capacity = capacity
         setup_allocator_context()
         self.requests = ReqToTokenPool(
-            size=1, row_width=SIZE, device="cpu", enable_memory_saver=False
+            size=1, row_width=capacity, device="cpu", enable_memory_saver=False
         )
         kw = dict(
-            size=SIZE,
-            size_swa=SIZE,
+            size=capacity,
+            size_swa=capacity,
             page_size=PAGE,
             dtype=torch.float8_e4m3fn,
             device="cpu",
@@ -60,7 +63,7 @@ class TestErgoColdOutput(CustomTestCase):
                 page_size=PAGE,
                 sliding_window_size=WINDOW,
                 disable=False,
-                tree_core_backend="python",
+                tree_core_backend=backend,
                 tree_slots=tree_slots_of(
                     (ComponentType.FULL, ComponentType.SWA), window=WINDOW
                 ),
@@ -99,11 +102,12 @@ class TestErgoColdOutput(CustomTestCase):
         self.assertEqual(self.cache.full_protected_size(), 0)
         self.assertEqual(self.cache.window_protected_size("swa"), 0)
         self.assertEqual(
-            self.alloc.full_available_size() + self.cache.full_evictable_size(), SIZE
+            self.alloc.full_available_size() + self.cache.full_evictable_size(),
+            self.capacity,
         )
         self.assertEqual(
             self.alloc.swa_available_size() + self.cache.window_evictable_size("swa"),
-            SIZE,
+            self.capacity,
         )
 
     def evict(self):
@@ -117,6 +121,37 @@ class TestErgoColdOutput(CustomTestCase):
         local = self.alloc.translate_loc_from_full_to_swa(ids[-WINDOW:])
         self.assertTrue(torch.all(local > 0))
         return result.device_prefix_len
+
+    def test_second_chance_only_for_window_shortage(self):
+        # Exercise the installed backend when available and the stock fallback
+        # otherwise. Never compile the optional extension in a CPU unit test.
+        with envs.SGLANG_RUST_BUILD_MODE.override("never"):
+            for full_short in (False, True):
+                with self.subTest(full_short=full_short):
+                    self.build(False, backend="rust", capacity=32768)
+                    self.evict()
+                    self.assertEqual(self.cache._window_checkpoint_spacing, 0)
+                    self.cache.enable_window_second_chance()
+                    native = all(
+                        callable(getattr(self.cache.tree_core, method, None))
+                        for method in ("mark_window_checkpoint", "rank_window_victims")
+                    )
+                    self.assertEqual(
+                        self.cache._window_checkpoint_spacing, 16384 if native else 0
+                    )
+                    long_prompt = self.older * 32
+                    self.finish(long_prompt, [])
+                    self.finish(self.prompt, [])
+                    demand = token_demand(
+                        self.alloc,
+                        self.alloc.full_available_size() + PAGE if full_short else PAGE,
+                        self.alloc.swa_available_size() + 512,
+                    )
+                    self.cache.evict_for_alloc(demand)
+                    self.check_accounting()
+                    kept = native and not full_short
+                    self.assertEqual(self.hit(long_prompt), 16384 if kept else 0)
+                    self.assertEqual(self.hit(self.prompt), 0 if kept else 512)
 
     def test_pressure_preserves_prompt(self):
         for enabled in (False, True):

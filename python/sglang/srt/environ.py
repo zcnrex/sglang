@@ -1981,6 +1981,7 @@ class Envs:
     SGLANG_OPT_ERGO_SHARDED_PROPOSAL = EnvBool(False)
     # Evict fresh output-only windows ahead of cached prompt windows.
     SGLANG_OPT_ERGO_COLD_OUTPUT = EnvBool(False)
+    SGLANG_OPT_ERGO_SWA_SECOND_CHANCE = EnvBool(False)
     # Fuse large BF16 prefill projections and TP8 reduce-scatter on B300.
     SGLANG_OPT_ERGO_GEMM_RS = EnvBool(False)
     # Reuse stable CUTLASS workspace bindings on Ergo prefill projections.

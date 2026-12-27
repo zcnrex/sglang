@@ -298,6 +298,7 @@ class UnifiedRadixCache(BasePrefixCache):
     # eviction policy at construction (a cache built piecemeal walks per component).
     evicts_by_joint_lru: bool = False
     _cold_output_eviction: bool = False
+    _window_checkpoint_spacing: int = 0
     # Cache-mode PP only: replicates each stage's storage-queue totals to PP0.
     # Kept across detach: a stage's close can block in zmq term once PP0's is gone.
     _pp_ready_store: Optional[PPConsensusStore] = None
@@ -1077,6 +1078,10 @@ class UnifiedRadixCache(BasePrefixCache):
         short = {ct: n for ct, n in shortfall.items() if n > 0}
         if not short:
             return EvictResult()
+        if self._window_checkpoint_spacing and len(short) == 1:
+            window = self.slot_id(TREE_WINDOW)
+            if window in short:
+                self.tree_core.rank_window_victims(short[window])
         return self._evict(
             EvictParams(
                 num_tokens=short.get(self.slot_id(TREE_TOKEN), 0),
@@ -2278,18 +2283,40 @@ class UnifiedRadixCache(BasePrefixCache):
             ]
         )
 
+    def _supports_window_ranking(self) -> bool:
+        return (
+            not self.disable
+            and not self.enable_session_radix_cache
+            and not self.evicts_by_joint_lru
+            and not self.decoder_swa_bounded_replay
+            and self.cache_controller is None
+            and self.linker is None
+            and not self.tree_core.is_eagle
+            and len(self.tree_components) == 2
+            and len(self.window_slots()) == 1
+        )
+
+    def enable_window_second_chance(self) -> None:
+        """Keep a few existing window checkpoints on long prompt paths."""
+        if (
+            not self._supports_window_ranking()
+            or self._cold_output_eviction
+            or not callable(getattr(self.tree_core, "mark_window_checkpoint", None))
+            or not callable(getattr(self.tree_core, "rank_window_victims", None))
+        ):
+            logger.warning(
+                "Ergo SWA second chance unsupported for this %s tree",
+                self._tree_core_backend,
+            )
+            return
+        self._window_checkpoint_spacing = 16384
+        logger.info("Ergo SWA second chance enabled (%s)", self._tree_core_backend)
+
     def enable_cold_output_eviction(self) -> None:
         """Prefer newly generated tails over older prompt windows for eviction."""
         if (
-            self.disable
-            or self.enable_session_radix_cache
-            or self.evicts_by_joint_lru
-            or self.decoder_swa_bounded_replay
-            or self.cache_controller is not None
-            or self.linker is not None
-            or self.tree_core.is_eagle
-            or len(self.tree_components) != 2
-            or len(self.window_slots()) != 1
+            not self._supports_window_ranking()
+            or self._window_checkpoint_spacing
             or not callable(getattr(self.tree_core, "demote_window_suffix", None))
         ):
             logger.warning(
@@ -2560,6 +2587,28 @@ class UnifiedRadixCache(BasePrefixCache):
                 insert_result=result,
                 insert_params=cleanup_params,
             )
+
+        spacing = self._window_checkpoint_spacing
+        if (
+            spacing
+            and not is_finished
+            and not interior
+            and up_to <= len(req.origin_input_ids)
+            and req.session_id is None
+            and req.bidir_prefix_len < 0
+            and not req.priority
+        ):
+            # Favor existing windows near regularly spaced cuts. Deeper
+            # multiples of two get more chances so that old paths retain
+            # coarse fallback points without reserving any physical rows.
+            boundary = page_aligned_len // spacing
+            if boundary > insert_params.prev_prefix_len // spacing:
+                chances = min(15, 2 * (boundary & -boundary) - 1)
+                self.tree_core.mark_window_checkpoint(
+                    new_last_node,
+                    self.component_of(TREE_WINDOW).sliding_window_size,
+                    chances,
+                )
 
         # Only a fresh suffix of an already cached prompt is eligible. Reusing
         # any generated rows promotes the hit through normal window refresh.
