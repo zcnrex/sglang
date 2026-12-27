@@ -371,6 +371,7 @@ class _HoldingStorage:
         return self._epoch
 
     def hold_receive_rows(self, req, *, token_start, token_end, signal):
+        assert req.rid not in self.holds, f"double hold_receive_rows for {req.rid}"
         self.holds[req.rid] = (token_start, token_end, signal)
 
     def end_receive_hold(self, req):
@@ -379,6 +380,9 @@ class _HoldingStorage:
 
     def wire_entries(self):
         return ()
+
+    def set_network_waiter(self, waiter):
+        self.network_waiter = waiter
 
     def record_network_transfer(self, req, *, pages, page_size, states, writes, peer):
         self.recorded.append((req.rid, self.owner, list(np.asarray(pages))))
@@ -476,6 +480,29 @@ def _decode_req(receiver):
         time_stats=MagicMock(),
     )
     return DecodeRequest(req=req, kv_receiver=receiver, waiting_for_input=True)
+
+
+def _metadata_transfer_queue(queue):
+    metadata_allocator = queue.req_to_metadata_buffer_idx_allocator
+    with patch(
+        "sglang.srt.disaggregation.decode.get_parallel",
+        return_value=SimpleNamespace(
+            attn_tp_group=SimpleNamespace(cpu_group=queue.gloo_group), tp_rank=0
+        ),
+    ):
+        transfer = DecodeTransferQueue(
+            req_to_metadata_buffer_idx_allocator=metadata_allocator,
+            metadata_buffers=MagicMock(),
+            scheduler=queue.scheduler,
+            request_retirer=leaving_retirer(),
+            tree_cache=queue.tree_cache,
+        )
+    transfer.queue = queue.transfer_queue.queue
+    transfer.gloo_group = queue.gloo_group
+    transfer.scheduler = queue.scheduler
+    transfer.enable_staging = queue.transfer_queue.enable_staging
+    queue.scheduler.disagg_decode_prealloc_queue = queue
+    return transfer
 
 
 class TestDeferredDestinationPublish(CustomTestCase):
@@ -705,9 +732,7 @@ class TestDeferredDestinationPublish(CustomTestCase):
                 receiver.send_metadata.assert_not_called()
                 forward_done.query.return_value = True
                 transfer.publish_pending_metadata()
-                self.assertEqual(
-                    receiver.send_metadata.call_count, int(not (master and staging))
-                )
+                self.assertEqual(receiver.send_metadata.call_count, int(not master))
                 readback_done.query.return_value = True
                 transfer.publish_pending_metadata()
             receiver.send_metadata.assert_called_once()
@@ -750,7 +775,7 @@ class TestDeferredDestinationPublish(CustomTestCase):
 
         moved = queue.token_to_kv_pool_allocator
         moved.translate_kv_indices_for_transfer = lambda indices: indices + 100
-        transfer = _transfer_queue(queue)
+        transfer = _metadata_transfer_queue(queue)
         with _local_flags():
             transfer.publish_pending_metadata()
 
