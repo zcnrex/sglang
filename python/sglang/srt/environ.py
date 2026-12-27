@@ -1967,6 +1967,8 @@ class Envs:
     # Attend to a long prefix and the current causal chunk separately.
     SGLANG_OPT_ERGO_FA4_SPLIT_PREFIX = EnvBool(False)
     SGLANG_OPT_ERGO_FA4_STRIPED_PREFIX = EnvBool(False)
+    # Shorten the last query wave of split-prefix attention on SM103.
+    SGLANG_OPT_ERGO_FA4_PREFIX_TAIL = EnvBool(False)
     SGLANG_OPT_ERGO_FA4_SHORT_PREFILL = EnvBool(False)
     SGLANG_OPT_ERGO_FA4_FIXED_PREFILL = EnvBool(False)
     # Use separate FA4 plans for a long prefill chunk and a short waiter.

@@ -69,6 +69,30 @@ class TestSplitPrefixPrefill(CustomTestCase):
                     self.assertTrue(plan([98304 + remainder], [8192]).striped_prefix)
                 self.assertFalse(plan([98367], [8192]).striped_prefix)
                 self.assertFalse(plan([98304], [8184]).striped_prefix)
+                with (
+                    envs.SGLANG_OPT_ERGO_FA4_PREFIX_TAIL.override(True),
+                    patch.object(
+                        ErgoPrefillPlan, "_prefix_tail_config", return_value=object()
+                    ) as tail,
+                ):
+                    for p, n in ((98304, 6108), (147456, 7021), (393664, 7104)):
+                        self.assertIs(plan([p], [n]).prefix_tail, tail.return_value)
+                    for p, n in (
+                        (98304, 6107),
+                        (98304, 7105),
+                        (98304, 8192),
+                        (98305, 7021),
+                        (393728, 7104),
+                    ):
+                        self.assertIsNone(plan([p], [n]).prefix_tail)
+                    self.assertIsNone(plan([98304, 98304], [3072, 3072]).prefix_tail)
+                    with prefill_graph_scope(full_graph=True):
+                        self.assertIsNone(plan([98304], [6108]).prefix_tail)
+                    with envs.SGLANG_OPT_ERGO_FA4_SPLIT_PREFIX.override(False):
+                        self.assertIsNone(plan([98304], [6108]).prefix_tail)
+                    self.assertEqual(tail.call_count, 3)
+                with envs.SGLANG_OPT_ERGO_FA4_PREFIX_TAIL.override(False):
+                    self.assertIsNone(plan([98304], [6108]).prefix_tail)
                 self.assertFalse(plan([98304, 98304], [4096, 4096]).striped_prefix)
                 with prefill_graph_scope(full_graph=True):
                     self.assertFalse(plan([98304], [8192]).striped_prefix)
@@ -91,13 +115,79 @@ class TestSplitPrefixPrefill(CustomTestCase):
             utils._get_disable_2cta_default = lambda is_fwd: is_fwd
             self.assertFalse(plan([98304], [8192]).split_prefix)
 
+    def test_tail_respects_selector_overrides(self):
+        from unittest.mock import Mock
+
+        inputs = SimpleNamespace(
+            disable_2cta=False, disable_s_ping_pong=False, requested_use_swapab=None
+        )
+        config = Mock()
+        config.select_fwd_config.return_value = SimpleNamespace(
+            use_2cta_instrs=True,
+            is_static_persistent=True,
+            tile_m=128,
+            tile_n=128,
+            q_stage=2,
+            ex2_emu_freq=0,
+            use_swapab=False,
+        )
+        interface = Mock()
+        interface._get_device_arch.return_value = 103
+        interface.get_num_sms_for_selection.return_value = 148
+        interface._get_fwd_inputs.return_value = inputs
+        cute = SimpleNamespace(config=config, interface=interface)
+        props = SimpleNamespace(multi_processor_count=148)
+        scratch = SimpleNamespace(device=torch.device("cuda", 0))
+
+        def select():
+            return ErgoPrefillPlan._prefix_tail_config(scratch, 147456, 7104)
+
+        with (
+            patch.dict(
+                "sys.modules", {"sglang.kernels.ops.attention.flash_attn.cute": cute}
+            ),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(torch.cuda, "get_device_properties", return_value=props),
+        ):
+            self.assertIs(select(), config.derive_fwd_config.return_value)
+            facts = interface._get_fwd_inputs.call_args.kwargs
+            self.assertEqual(facts["total_q"], 2368)
+            self.assertEqual(facts["total_k"], 147456)
+            self.assertEqual(facts["num_splits"], 1)
+            config.derive_fwd_config.assert_called_once_with(
+                config.select_fwd_config.return_value,
+                inputs,
+                q_stage=1,
+                use_s_ping_pong=True,
+            )
+            for option, value in (
+                ("disable_2cta", True),
+                ("disable_s_ping_pong", True),
+                ("requested_use_swapab", False),
+                ("requested_use_swapab", True),
+            ):
+                with (
+                    self.subTest(option=option, value=value),
+                    patch.object(inputs, option, value),
+                ):
+                    self.assertIsNone(select())
+            with patch.object(props, "multi_processor_count", 132):
+                self.assertIsNone(select())
+            interface.get_num_sms_for_selection.return_value = 132
+            self.assertIsNone(select())
+            self.assertEqual(config.derive_fwd_config.call_count, 1)
+
     def test_split_matches_dense_causal_attention(self):
         self._check_against_dense(striped=False)
 
     def test_striped_matches_dense_causal_attention(self):
         self._check_against_dense(striped=True)
 
-    def _check_against_dense(self, striped):
+    def test_tail_keeps_the_whole_prefix_and_causal_chunk(self):
+        with patch.object(ErgoPrefillPlan, "_PREFIX_WAVE", 3):
+            self._check_against_dense(striped=False, tail=object())
+
+    def _check_against_dense(self, striped, tail=None):
         # The suffix is a strided BF16 projection. Its keys and values must
         # never round through the prefix cache. Poison the unused scratch tail.
         gen = torch.Generator().manual_seed(123)
@@ -116,6 +206,7 @@ class TestSplitPrefixPrefill(CustomTestCase):
             max_kv=9,
             split_prefix=True,
             striped_prefix=striped,
+            prefix_tail=tail,
         )
 
         def gather(kc, vc, rows, ko, vo):
@@ -123,8 +214,10 @@ class TestSplitPrefixPrefill(CustomTestCase):
             vo[: len(rows)].copy_(vc.float()[rows])
 
         query = q
+        calls = []
 
         def attend(q, k, v, *, causal, softmax_scale, **kwargs):
+            calls.append((q.size(1), k.size(1), causal, kwargs.get("config")))
             if striped and not causal:
                 self.assertEqual(q.shape[0], 4)
                 self.assertEqual(q.stride(0), 0)
@@ -169,8 +262,14 @@ class TestSplitPrefixPrefill(CustomTestCase):
             patch.dict("sys.modules", kernels),
             patch.object(ErgoPrefillPlan, "_logged_split", False),
             patch.object(ErgoPrefillPlan, "_logged_striped", False),
+            patch.object(ErgoPrefillPlan, "_logged_tail", False),
         ):
             out = plan.forward(q, k, v, cache.unbind(), 128**-0.5)
+        if tail is not None:
+            self.assertEqual(
+                calls,
+                [(3, 4, False, None), (2, 4, False, tail), (5, 5, True, None)],
+            )
         dense = torch.cat([cache.float()[:, slots], torch.stack([k, v]).float()], dim=1)
         expected = torch.nn.functional.scaled_dot_product_attention(
             q.float().transpose(0, 1),

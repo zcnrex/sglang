@@ -79,6 +79,7 @@ from sglang.srt.speculative.spec_utils import (
 from sglang.srt.utils import is_flashinfer_available, next_power_of_2
 
 if TYPE_CHECKING:
+    from sglang.kernels.ops.attention.flash_attn.cute.config import FwdConfig
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -179,6 +180,9 @@ class ErgoPrefillPlan:
     _logged = False
     _logged_split = False
     _logged_striped = False
+    _logged_tail = False
+    # 74 two-CTA clusters × 2 CTAs × 2 stages × 128 rows / 8 packed heads.
+    _PREFIX_WAVE = 4736
     _logged_fixed = False
     _logged_mixed = False
 
@@ -195,6 +199,7 @@ class ErgoPrefillPlan:
     striped_prefix: bool = False
     mixed_prefill: bool = False
     fixed_prefill: bool = False
+    prefix_tail: FwdConfig | None = None
 
     @classmethod
     def prepare(cls, batch, slots, scratch, qo_indptr, prefix_indptr):
@@ -336,7 +341,68 @@ class ErgoPrefillPlan:
             ),
             mixed_prefill=mixed,
             fixed_prefill=short or fixed,
+            prefix_tail=(
+                cls._prefix_tail_config(scratch, n_prefix, n_q)
+                if split_prefix
+                and n_q <= 7104
+                and n_prefix <= 393_664
+                and n_prefix % 64 == 0
+                and envs.SGLANG_OPT_ERGO_FA4_PREFIX_TAIL.get()
+                and cls._supports_mixed_device(scratch)
+                else None
+            ),
         )
+
+    @classmethod
+    def _prefix_tail_config(cls, scratch, n_prefix, n_q):
+        from sglang.kernels.ops.attention.flash_attn.cute import config, interface
+
+        device = scratch.device
+        if (
+            device.index != torch.cuda.current_device()
+            or torch.cuda.get_device_properties(device).multi_processor_count != 148
+            or interface._get_device_arch() != 103
+            or interface.get_num_sms_for_selection(device.index, 103) != 148
+        ):
+            return None
+        # Match the dense noncausal call, including FA4's runtime exclusions.
+        tail = n_q - cls._PREFIX_WAVE
+        inputs = interface._get_fwd_inputs(
+            device_arch=103,
+            num_sms=148,
+            dtype=torch.bfloat16,
+            head_dim=128,
+            head_dim_v=128,
+            num_heads=8,
+            num_heads_kv=1,
+            batch_size=1,
+            total_q=tail,
+            max_seqlen_q=tail,
+            has_max_seqlen_q_hint=False,
+            total_k=n_prefix,
+            max_seqlen_k=n_prefix,
+            seqlen_k_capacity=n_prefix,
+            pack_gqa=True,
+            has_lse=True,
+            num_splits=1,
+        )
+        if (
+            inputs.disable_2cta
+            or inputs.disable_s_ping_pong
+            or inputs.requested_use_swapab is not None
+        ):
+            return None
+        base = config.select_fwd_config(inputs)
+        if not (
+            base.use_2cta_instrs
+            and base.is_static_persistent
+            and base.tile_m == base.tile_n == 128
+            and base.q_stage == 2
+            and base.ex2_emu_freq == 0
+            and not base.use_swapab
+        ):
+            return None
+        return config.derive_fwd_config(base, inputs, q_stage=1, use_s_ping_pong=True)
 
     @classmethod
     def _can_split_prefix(cls) -> bool:
@@ -386,7 +452,12 @@ class ErgoPrefillPlan:
             and k.dtype == v.dtype == torch.bfloat16
             and k.shape == v.shape == (self.query_rows, 1, 128)
             and (
-                not (self.mixed_prefill or self.fixed_prefill or self.striped_prefix)
+                not (
+                    self.mixed_prefill
+                    or self.fixed_prefill
+                    or self.striped_prefix
+                    or self.prefix_tail is not None
+                )
                 or (
                     q.shape[1:] in ((8, 128), (1024,))
                     and q.is_contiguous()
@@ -423,7 +494,13 @@ class ErgoPrefillPlan:
                     q.view(-1, 8, 128), k_all[:prefix], v_all[:prefix], k, v, scale
                 )
             return self._forward_split_prefix(
-                q.view(-1, 8, 128), k_all[:prefix], v_all[:prefix], k, v, scale
+                q.view(-1, 8, 128),
+                k_all[:prefix],
+                v_all[:prefix],
+                k,
+                v,
+                scale,
+                tail_config=self.prefix_tail,
             )
 
         # Interleave each request's prefix with its original BF16 chunk. The
@@ -523,15 +600,15 @@ class ErgoPrefillPlan:
         return out
 
     @staticmethod
-    def _forward_split_prefix(q, prefix_k, prefix_v, k, v, scale):
+    def _forward_split_prefix(q, prefix_k, prefix_v, k, v, scale, *, tail_config=None):
         from sglang.kernels.ops.attention.flash_attn.cute import flash_attn_func
         from sglang.kernels.ops.attention.merge_state import merge_state_triton
 
         # Every query sees the whole prefix, allowing persistent two-CTA
         # attention. Apply causality only to the original BF16 chunk.
-        def attend(keys, values, causal):
+        def attend(query, keys, values, causal, **options):
             out, lse = flash_attn_func(
-                q.unsqueeze(0),
+                query.unsqueeze(0),
                 keys.unsqueeze(0),
                 values.unsqueeze(0),
                 softmax_scale=scale,
@@ -539,14 +616,34 @@ class ErgoPrefillPlan:
                 num_splits=1,
                 pack_gqa=True,
                 return_lse=True,
+                **options,
             )
-            return out[0].contiguous(), lse[0].T.contiguous()
+            return out[0], lse[0].T
 
-        prefix = attend(prefix_k, prefix_v, causal=False)
-        chunk = attend(k, v, causal=True)
+        if tail_config is None:
+            old, old_lse = attend(q, prefix_k, prefix_v, causal=False)
+        else:
+            # Divide queries only. Both calls read exactly the same KV rows.
+            # A single-stage tail covers up to 2368 more queries in one wave.
+            cut = ErgoPrefillPlan._PREFIX_WAVE
+            head, head_lse = attend(q[:cut], prefix_k, prefix_v, causal=False)
+            tail, tail_lse = attend(
+                q[cut:], prefix_k, prefix_v, causal=False, config=tail_config
+            )
+            old = torch.cat((head, tail))
+            old_lse = torch.cat((head_lse, tail_lse))
+            if not ErgoPrefillPlan._logged_tail:
+                logger.info("Ergo FA4 prefix tail dispatched")
+                ErgoPrefillPlan._logged_tail = True
+        new, new_lse = attend(q, k, v, causal=True)
         # FA4 returns natural-log FP32 LSE in [batch, heads, tokens].
         # Triton's merge uses exp and expects contiguous [tokens, heads].
-        out, _ = merge_state_triton(*prefix, *chunk)
+        out, _ = merge_state_triton(
+            old.contiguous(),
+            old_lse.contiguous(),
+            new.contiguous(),
+            new_lse.contiguous(),
+        )
         if not ErgoPrefillPlan._logged_split:
             logger.info("Ergo FA4 split prefix prefill dispatched")
             ErgoPrefillPlan._logged_split = True
