@@ -378,7 +378,16 @@ class MegaMoeTunedForward:
         workspaces = {}
         profiles = []
         num_experts = self.fleet_params.num_experts
-        warmup_inputs = _profile_inputs(tensors, 1, num_experts)
+        warmup_err: Exception | None = None
+        warmup_inputs = None
+        try:
+            warmup_inputs = _profile_inputs(tensors, 1, num_experts)
+        except Exception as exc:
+            warmup_err = exc
+        if not self._all_ranks_ok(warmup_err is None):
+            raise warmup_err or RuntimeError(
+                "MegaMoE warmup input allocation failed on another EP rank"
+            )
         share_scratch = self._share_scratch and len(capacities) > 1
         pending_err: Exception | None = None
         try:

@@ -5707,8 +5707,31 @@ class DeepseekV4ForCausalLM(
                     build_mega_moe_shared_weights(module.shared_experts)
                 )
             elif should_fuse_flashinfer_megamoe_shared_experts(module):
-                if fuse_flashinfer_megamoe_shared_experts(module):
+                ep_group = get_parallel().moe_ep_group
+                ep_agree = True
+                if ep_group.world_size > 1 and torch.distributed.is_initialized():
+                    agree = torch.tensor([1], dtype=torch.int32)
+                    torch.distributed.all_reduce(
+                        agree,
+                        op=torch.distributed.ReduceOp.MIN,
+                        group=ep_group.cpu_group,
+                    )
+                    ep_agree = bool(agree.item() == 1)
+                if ep_agree and fuse_flashinfer_megamoe_shared_experts(module):
                     num_flashinfer_fused += 1
+            else:
+                ep_group = get_parallel().moe_ep_group
+                if (
+                    module.moe_a2a_backend.is_flashinfer_megamoe()
+                    and ep_group.world_size > 1
+                    and torch.distributed.is_initialized()
+                ):
+                    agree = torch.tensor([0], dtype=torch.int32)
+                    torch.distributed.all_reduce(
+                        agree,
+                        op=torch.distributed.ReduceOp.MIN,
+                        group=ep_group.cpu_group,
+                    )
         any_flashinfer_fused = num_flashinfer_fused > 0
         pp_group = get_parallel().pp_group
         if pp_group.world_size > 1 and torch.distributed.is_initialized():

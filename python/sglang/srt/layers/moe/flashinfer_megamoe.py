@@ -983,9 +983,26 @@ FLASHINFER_MEGAMOE_SHARED_ONLINE_UPDATE_ERROR = (
 )
 
 
+def _all_ep_ranks_agree(local_ok: bool) -> bool:
+    import torch.distributed as dist
+
+    if not dist.is_initialized():
+        return local_ok
+    from sglang.srt.runtime_context import get_parallel
+
+    ep_group = get_parallel().moe_ep_group
+    if ep_group.world_size <= 1:
+        return local_ok
+    flag = torch.tensor([1 if local_ok else 0], dtype=torch.int32)
+    dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=ep_group.cpu_group)
+    return bool(flag.item() == 1)
+
+
 def should_fuse_flashinfer_megamoe_shared_experts(moe: DeepseekV2MoE) -> bool:
     # FlashInfer's SM107 kernels for FP4 and NVFP4 experts take one replicated
     # MXFP8 E4M3 FFN that runs the routed experts' clamped SwiGLU.
+    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
     lora_cfg = get_lora()
     if lora_cfg.enable_lora or lora_cfg.lora_paths:
         return False
@@ -997,6 +1014,13 @@ def should_fuse_flashinfer_megamoe_shared_experts(moe: DeepseekV2MoE) -> bool:
     ):
         return False
     layer, shared = moe.experts, moe.shared_experts
+    # Exclude Marlin-packed projections before accessing weight_scale_inv.
+    for proj in (shared.gate_up_proj, shared.down_proj):
+        if (
+            not isinstance(proj.quant_method, Fp8LinearMethod)
+            or proj.quant_method.use_marlin
+        ):
+            return False
     # Skip CPU-offloaded shared weights: prepared copies live outside OffloaderV1.
     if not (
         shared.gate_up_proj.weight.is_cuda
@@ -1040,14 +1064,17 @@ def fuse_flashinfer_megamoe_shared_experts(moe: DeepseekV2MoE) -> bool:
         )
     gate_up_proj = moe.shared_experts.gate_up_proj
     down_proj = moe.shared_experts.down_proj
+    scale_ok = True
     try:
         w13_scale = _shared_linear_e8m0_scale(gate_up_proj)
         w2_scale = _shared_linear_e8m0_scale(down_proj)
     except ValueError as e:
+        scale_ok = False
         logger.warning(
             "Keeping FlashInfer MegaMoE shared expert separate: %s",
             e,
         )
+    if not _all_ep_ranks_agree(scale_ok):
         return False
     shared_config = Sm107SharedExpertConfig(intermediate_size=down_proj.weight.shape[1])
     shared_weights = preprocess_sm107_mxfp8_mega_weights(
