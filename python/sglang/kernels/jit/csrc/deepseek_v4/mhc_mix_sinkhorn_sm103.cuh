@@ -334,6 +334,10 @@ __global__ void __launch_bounds__((kTileM / 16) * 32, (kTileM == 64) ? 3 : ((kTi
     if (local_s + 1 < kSlicesPerCta) {
       int32_t const next_slice = slice_start + local_s + 1;
       if (tid == 0) {
+        if (local_s > 0) {
+          // Order prior generic-proxy ldmatrix reads before refilling via TMA.
+          device::ptx::fence_proxy_async_shared();
+        }
         device::ptx::mbar_arrive_expect_tx(&mbar[nxt], kWBytes);
         uint16_t const* const w_src = w_packed + static_cast<int64_t>(next_slice) * (48 * kPaddedStride);
         device::ptx::cp_async_bulk_g2s(smem_w[nxt], w_src, kWBytes, &mbar[nxt]);
