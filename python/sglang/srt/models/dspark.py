@@ -768,7 +768,7 @@ class DSparkDraftMixin:
         return self.embed_tokens(input_ids)
 
     def compute_base_logits(
-        self, hidden: torch.Tensor
+        self, hidden: torch.Tensor, *, local_only: bool = False
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Project the draft's raw final hidden through the target lm_head;
         also returns the features the confidence head reads.
@@ -789,7 +789,7 @@ class DSparkDraftMixin:
         if self.logits_mup_width_multiplier:
             hidden = hidden / self.logits_mup_width_multiplier
         local_logits = project_through_lm_head(hidden, self.lm_head)
-        if self.markov_head.vocab_shard is not None:
+        if local_only or self.markov_head.vocab_shard is not None:
             return local_logits, confidence_features
         if self._base_logits_gatherer is not None:
             full_logits = self._base_logits_gatherer(local_logits)

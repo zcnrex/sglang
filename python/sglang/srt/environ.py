@@ -2014,6 +2014,8 @@ class Envs:
     SGLANG_OPT_ERGO_ADAPTIVE_KV_SPLITS = EnvBool(False)
     # Gather target and draft vocabulary shards by multicast during graph replay.
     SGLANG_OPT_ERGO_MULTICAST_LOGITS = EnvBool(False)
+    # Sample draft candidates across vocabulary shards before gathering logits.
+    SGLANG_OPT_ERGO_SHARDED_PROPOSAL = EnvBool(False)
     # Fuse large BF16 prefill projections and TP8 reduce-scatter on B300.
     SGLANG_OPT_ERGO_GEMM_RS = EnvBool(False)
     # Reuse stable CUTLASS workspace bindings on Ergo prefill projections.
