@@ -618,9 +618,11 @@ class _AsyncMetadataSender:
                         daemon=True,
                     )
                     self._thread.start()
-                # Arm abort-drain eligibility without starting the KV transfer
-                # timeout before the worker actually delivers metadata.
+                # Arm abort-drain eligibility and suspend the admission deadline
+                # until the worker actually finishes publishing metadata.
                 receiver._async_send_queued = True
+                receiver._prefill_wait_start = None
+                receiver.init_time = None
                 self._queue.put((receiver, args, kwargs))
                 return
         # Restore inline backpressure when the worker is saturated or closed.
