@@ -944,12 +944,22 @@ class FlashInferAttnBackend(AttentionBackend):
 
         if in_capture:
             num_tokens = forward_batch.positions.numel()
+            is_plain_extend = forward_mode.is_extend() and not (
+                forward_mode.is_decode_or_idle()
+                or forward_mode.is_target_verify()
+                or forward_mode.is_dllm_extend()
+                or forward_mode.is_draft_extend_v2()
+            )
             self._prepare_cuda_graph_metadata(
                 bs,
                 num_tokens,
                 forward_mode,
                 spec_info,
-                full_cg_prefill_no_prefix=forward_batch.full_cg_prefill_no_prefix,
+                full_cg_prefill_no_prefix=(
+                    forward_batch.full_cg_prefill_no_prefix
+                    if is_plain_extend
+                    else False
+                ),
             )
 
         if forward_mode.is_decode_or_idle():
