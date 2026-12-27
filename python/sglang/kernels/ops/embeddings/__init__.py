@@ -24,6 +24,12 @@ register_op(
     "embeddings.engram_commit_history", KernelBackend.TRITON, module="engram_hash"
 )
 register_op("embeddings.fused_engram_gate", KernelBackend.TRITON, module="engram_gate")
+register_op(
+    "embeddings.engram_gate_combine_norm_sm103",
+    KernelBackend.JIT,
+    spec.CUDA_SM100_OR_SM103,
+    module="engram_gate_combine_norm_sm103",
+)
 
 __all__ = []
 

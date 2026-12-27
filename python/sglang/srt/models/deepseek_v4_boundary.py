@@ -191,12 +191,14 @@ class HcReadCall(HcRead):
         ):
             return None
         hc = self.layer.attn_hc if self.attention else self.layer.ffn_hc
+        accepts_mxfp8 = (
+            self.attention and self.layer.self_attn.accepts_mxfp8_swizzled_input()
+        )
         return mhc.make_boundary(
             self.layer.input_layernorm
             if self.attention
             else self.layer.post_attention_layernorm,
-            accepts_mxfp8=self.attention
-            and self.layer.self_attn.accepts_mxfp8_swizzled_input(),
+            accepts_mxfp8=accepts_mxfp8,
             hc=hc,
             accepts_mxfp8_deepgemm=self.attention
             and self.layer.self_attn.accepts_deepgemm_mxfp8_input(),
@@ -206,6 +208,9 @@ class HcReadCall(HcRead):
                 else mhc.mega_moe_input_of(self.layer, self.batch)
             ),
             extend=mhc.is_local_extend(self.batch),
+            skip_bf16_output=(
+                accepts_mxfp8 and not self.layer.self_attn.needs_bf16_input_with_mxfp8()
+            ),
         )
 
     def _after_post(self, residual, norm):
