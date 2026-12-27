@@ -166,6 +166,13 @@ impl UnifiedLRUList {
         self.add_node_(cell);
     }
 
+    /// Move a member to the least-recently-used position.
+    pub fn reset_node_lru(&mut self, node_id: NodeIdx_) {
+        let cell = Self::cell_of_(node_id);
+        self.remove_node_(cell);
+        self.add_node_after_(self.cell_(TAIL).prev, cell);
+    }
+
     /// Re-rank the `should_include` nodes from `node_id` up to its root
     /// (exclusive) as the MRU run, deepest first.
     pub fn reset_node_and_parents_mru<K: ChildKeyType>(

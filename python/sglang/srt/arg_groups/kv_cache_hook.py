@@ -547,12 +547,6 @@ def handle_prefill_only_disable_kv_cache(server_args: Any) -> None:
         )
 
 
-# Attention backends that read the KV dtype per layer, as
-# --kv-cache-dtype-skip-layers needs. A backend that reads one dtype for all
-# layers would treat the unquantized sliding-window rows as FP8.
-KV_CACHE_DTYPE_SKIP_LAYERS_BACKENDS: frozenset = frozenset({"trtllm_mha"})
-
-
 def _swa_shares_full_kv_geometry(model_config: Any) -> bool:
     """Whether sliding-window layers store K/V rows shaped like the full
     layers'. The hybrid pool allocates both sub-pools with the full geometry."""
@@ -561,6 +555,39 @@ def _swa_shares_full_kv_geometry(model_config: Any) -> bool:
         and model_config.swa_head_dim == model_config.head_dim
         and model_config.swa_v_head_dim == model_config.v_head_dim
     )
+
+
+def _validate_unified_mixed_kv(server_args: Any) -> None:
+    """Require the mixed-precision target and a separately retained draft window."""
+    import torch
+
+    cfg = resolving_view(server_args)
+    model = model_config_of(server_args)
+    if not (
+        getattr(model.hf_config, "model_type", None) == "ergo"
+        and model.dtype == torch.bfloat16
+        and cfg.tp_size == 8
+        and cfg.pp_size == cfg.dp_size == 1
+        and cfg.attn_dp_size == cfg.attn_cp_size == cfg.dcp_size == 1
+        and cfg.page_size == 64
+        and not cfg.cpu_offload_gb
+        and cfg.offload_group_size <= 0
+        and cfg.speculative_algorithm == "DSPARK"
+        and cfg.speculative_draft_attention_backend == "trtllm_mha"
+        and cfg.speculative_draft_kv_cache_dtype in ("bf16", "bfloat16")
+        and cfg.speculative_draft_window_size is None
+        and not cfg.speculative_dflash_draft_kv_ring
+        and envs.SGLANG_RAGGED_VERIFY_MODE.get() == "static"
+        and attention_backends_of(resolved_view(server_args))
+        == ("flashinfer", "trtllm_mha")
+    ):
+        raise ValueError(
+            "--kv-cache-dtype-skip-layers with --enable-unified-memory requires "
+            "SGLANG_OPT_ERGO_UNIFIED_KV=1, BF16 Ergo TP8 without offload, page size "
+            "64, FlashInfer prefill, TRT-LLM MHA decode and a static BF16 DSPARK "
+            "draft with --speculative-draft-attention-backend trtllm_mha and its "
+            "native attention window."
+        )
 
 
 def _validate_kv_cache_dtype_skip_layers(server_args: Any) -> None:
@@ -594,7 +621,9 @@ def _validate_kv_cache_dtype_skip_layers(server_args: Any) -> None:
             "--disable-hybrid-swa-memory."
         )
     if cfg.enable_unified_memory:
-        raise ValueError(f"{flag} does not support --enable-unified-memory.")
+        if not envs.SGLANG_OPT_ERGO_UNIFIED_KV.get():
+            raise ValueError(f"{flag} does not support --enable-unified-memory.")
+        _validate_unified_mixed_kv(server_args)
     if cfg.enable_hierarchical_cache:
         raise ValueError(f"{flag} does not support --enable-hierarchical-cache.")
     if cfg.disaggregation_mode != "null":
@@ -625,15 +654,13 @@ def _validate_kv_cache_dtype_skip_layers(server_args: Any) -> None:
             f"'{KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW}' to select them."
         )
 
-    backends = set(attention_backends_of(resolved_view(server_args)))
-    unsupported = sorted(
-        str(backend) for backend in backends - KV_CACHE_DTYPE_SKIP_LAYERS_BACKENDS
-    )
-    if unsupported:
+    # FlashInfer's prefill wrappers can plan separate full and window dtypes.
+    # Its decode wrapper still assumes one dtype for the entire KV pool.
+    prefill, decode = attention_backends_of(resolved_view(server_args))
+    if prefill not in ("trtllm_mha", "flashinfer") or decode != "trtllm_mha":
         raise ValueError(
-            f"{flag} is not supported by attention backend(s) "
-            f"{', '.join(unsupported)}; supported: "
-            f"{sorted(KV_CACHE_DTYPE_SKIP_LAYERS_BACKENDS)}."
+            f"{flag} requires trtllm_mha as the decode attention backend "
+            f"and trtllm_mha or flashinfer for prefill, got {decode=} and {prefill=}."
         )
     # trtllm_mha picks its kernels from the platform probe and runs XQA /
     # FMHA-v2 off SM100, which this flag has not been validated on. The GPUs

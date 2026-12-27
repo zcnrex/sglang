@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING
 
 import torch
@@ -16,6 +16,7 @@ from sglang.srt.layers.moe.mega_moe import (
     _mega_moe_target_num_sms,
     check_mega_moe_num_experts,
     is_mega_moe_experts_ready,
+    mega_moe_uses_fp8_combine,
 )
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.model_executor.forward_context import (
@@ -35,7 +36,7 @@ from sglang.srt.utils.device import is_sm100_supported
 if TYPE_CHECKING:
     from deep_gemm.mega import SymmBuffer
 
-    from sglang.srt.models.ergo import ErgoMoEFeedForward
+    from sglang.srt.models.ergo import ErgoMoEFeedForward, _SeqShard
 
 logger = logging.getLogger(__name__)
 
@@ -170,6 +171,8 @@ def _launch(
     module: ErgoMoEFeedForward,
     buf: SymmBuffer,
     y: torch.Tensor,
+    *,
+    broadcast_y: bool = True,
 ) -> None:
     # lazy: deep_gemm is an optional CUDA extension
     import deep_gemm
@@ -188,7 +191,7 @@ def _launch(
             module.first_local_expert_id : module.end_local_expert_id
         ],
         post_expert_norm_eps=module.rms_norm_eps,
-        broadcast_y=True,
+        broadcast_y=broadcast_y,
     )
 
 
@@ -233,6 +236,10 @@ def forward_ergo_mega_moe(
     module: ErgoMoEFeedForward,
     hidden_states: torch.Tensor,
     forward_batch=None,
+    *,
+    route_ready: torch.cuda.Event | None = None,
+    output_shard: _SeqShard | None = None,
+    owner_only: bool = False,
 ) -> torch.Tensor:
     if not module.experts._mega_moe_weights_built:
         raise RuntimeError(
@@ -261,6 +268,23 @@ def forward_ergo_mega_moe(
         if getattr(topk_cfg, "allow_routed_experts_capture", False)
         else None
     )
+    # Sequence-parallel prefill and MegaMoE use the same ceil-divided
+    # contiguous token slices. Keep the input and router offsets unchanged.
+    # Only skip the output broadcast when every rank consumes its own slice.
+    local_output = (
+        owner_only
+        and output_shard is not None
+        and out is None
+        and capturer is None
+        and route_ready is None
+        and output_shard.group.world_size == num_ranks == 8
+        and output_shard.group.rank_in_group == rank
+        and output_shard.num_tokens == num_tokens
+        and hidden == 8192
+        and buf.mma_type == "fp8xfp4"
+        and not mega_moe_uses_fp8_combine()
+        and not _is_cuda_graph_capturing()
+    )
     local_ids = (
         torch.full(
             (rows_per_rank, module.experts.top_k),
@@ -271,29 +295,46 @@ def forward_ergo_mega_moe(
         if capturer is not None and out is not None
         else None
     )
+    # Only the single-chunk, no-capture path has no route outputs escaping
+    # the side stream other than writes into the persistent symmetric buffer.
+    route_stream = (
+        module.route_stream
+        if route_ready is not None and out is None and capturer is None
+        else None
+    )
     result = None
     with _sm_budget_context(*sm_budget):
         for chunk_start in range(0, rows_per_rank, capacity):
             chunk = min(capacity, rows_per_rank - chunk_start)
             first = rank * rows_per_rank + chunk_start
             rows = hidden_states[first : min(first + chunk, num_tokens)]
-            topk_ids = _route_into_buffer(
-                module,
-                buf,
-                rows,
-                first=first,
-                chunk_start=chunk_start,
-                rows_per_rank=rows_per_rank,
-                num_tokens=num_tokens,
-                num_ranks=num_ranks,
-                capture_ids=(
-                    local_ids[chunk_start : chunk_start + rows.shape[0]]
-                    if local_ids is not None and rows.shape[0] > 0
-                    else None
-                ),
-                suppress_capture=capturer is not None,
-                forward_batch=forward_batch,
-            )
+            with (
+                torch.cuda.stream(route_stream)
+                if route_stream is not None
+                else nullcontext()
+            ):
+                if route_stream is not None:
+                    route_stream.wait_event(route_ready)
+                topk_ids = _route_into_buffer(
+                    module,
+                    buf,
+                    rows,
+                    first=first,
+                    chunk_start=chunk_start,
+                    rows_per_rank=rows_per_rank,
+                    num_tokens=num_tokens,
+                    num_ranks=num_ranks,
+                    capture_ids=(
+                        local_ids[chunk_start : chunk_start + rows.shape[0]]
+                        if local_ids is not None and rows.shape[0] > 0
+                        else None
+                    ),
+                    suppress_capture=capturer is not None,
+                    forward_batch=forward_batch,
+                )
+            if route_stream is not None:
+                # Keep distributed MegaMoE and all reductions on the main stream.
+                torch.cuda.current_stream().wait_stream(route_stream)
             if capturer is not None and out is None:
                 if rows.shape[0] == rows_per_rank:
                     local_ids = topk_ids.contiguous()
@@ -306,6 +347,14 @@ def forward_ergo_mega_moe(
                     )
                     if rows.shape[0] > 0:
                         local_ids[: rows.shape[0]].copy_(topk_ids)
+            if local_output:
+                # Decode still needs gathered_y. Keep the local result separate
+                # from that persistent workspace and clear the final rank's pad.
+                y = hidden_states.new_empty((chunk, hidden))
+                _launch(module, buf, y, broadcast_y=False)
+                if rows.shape[0] < chunk:
+                    y[rows.shape[0] :].zero_()
+                return y
             y = buf.gathered_y[: num_ranks * chunk]
             _launch(module, buf, y)
             if out is None:
@@ -318,7 +367,9 @@ def forward_ergo_mega_moe(
     if capturer is not None:
         # RoutedExpertsCapturer gathers local_ids across attn_tp for A2A backends.
         capturer.capture(layer_id=module.topk_router.layer_id, topk_indices=local_ids)
-    return out[:num_tokens] if result is None else result
+    if result is None:
+        result = out[:num_tokens]
+    return result if output_shard is None else output_shard.shard(result)
 
 
 def _is_cuda_graph_capturing() -> bool:

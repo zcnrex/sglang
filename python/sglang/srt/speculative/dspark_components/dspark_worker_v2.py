@@ -176,6 +176,34 @@ def _draft_requires_dp_sync(draft_spec: DraftParallelSpec) -> bool:
     )
 
 
+def _eager_prefill_projection(worker, batch, placement):
+    # Eager-only targets can decide at the actual SP gather. Do not change the
+    # graph-safe predicate or the raw captures seen by custom worker hooks.
+    if (
+        not envs.SGLANG_OPT_ERGO_LOCAL_AUX.get()
+        or worker._target_hidden_projection_enabled
+        or worker._draft_is_moe
+        or worker.draft_kv_ring is not None
+        or getattr(worker._on_prefill_target_hidden, "__func__", None)
+        is not DSparkWorkerV2._on_prefill_target_hidden
+        or batch.forward_mode != ForwardMode.EXTEND
+        or batch.return_hidden_states
+        or placement.state_slot is not None
+        or placement.mrope_positions is not None
+        or placement.positions.ndim != 1
+        or placement.cache_loc.shape != placement.positions.shape
+        or get_disagg().disaggregation_mode != "null"
+        or read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
+    ):
+        return None
+    factory = getattr(
+        worker.target_worker.model_runner.model, "dspark_prefill_projection", None
+    )
+    if factory is None:
+        return None
+    return factory(worker.draft_model, placement.positions.numel())
+
+
 def _validate_dp_deepep_draft(draft_spec: DraftParallelSpec) -> None:
     if (
         get_parallel().attn_dp_enabled
@@ -1101,11 +1129,13 @@ class DSparkWorkerV2(BaseSpecWorker):
         # Placing the draft KV reads scheduler-shared tables, which prefill
         # read-done releases once the target forward's own reads end.
         placement = self._kv_injector.place_prefill(batch)
-        batch_output = self.target_worker.forward_batch_generation(
-            batch,
-            pp_proxy_tensors=pp_proxy_tensors,
-            capture_hidden_mode=CaptureHiddenMode.FULL,
-        )
+        projection = _eager_prefill_projection(self, batch, placement)
+        with projection.scope() if projection is not None else nullcontext():
+            batch_output = self.target_worker.forward_batch_generation(
+                batch,
+                pp_proxy_tensors=pp_proxy_tensors,
+                capture_hidden_mode=CaptureHiddenMode.FULL,
+            )
         # BCG replay skips model-side Python, so re-evaluate the same pure predicate.
         target_hidden_is_projected = (
             self._target_hidden_projection_enabled
@@ -1115,6 +1145,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
         )
         logits_output = batch_output.logits_output
+        if projection is not None:
+            target_hidden_is_projected = projection.consume(logits_output)
         next_token_ids = batch_output.next_token_ids
         self._tp_sync.sync(SpecTpSyncSite.DSPARK_TARGET, next_token_ids)
         new_seq_lens = batch.seq_lens

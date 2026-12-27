@@ -778,6 +778,11 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         )
         return DecLockRefResult()
 
+    @property
+    def demote_window_suffix(self) -> Optional[Callable[[NodeId, int, int], None]]:
+        # Older prebuilt extensions lack this optional recency operation.
+        return getattr(self._binding, "demote_window_suffix", None)
+
     def dec_window_lock_only(
         self,
         node_id: NodeId,

@@ -1339,6 +1339,44 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         Ok(DecLockRefResult::default())
     }
 
+    /// Move only complete output fragments to the cold end of the window LRU.
+    pub fn demote_window_suffix(
+        &mut self,
+        node_id: NodeId,
+        mut output_len: usize,
+        mut budget: usize,
+    ) -> Result<(), NodeAccessError> {
+        let mut cur = self.arena.resolve(node_id)?;
+        let Some(window) = self.slot_of_family(Family::Window) else {
+            return Ok(());
+        };
+        if self.joint_lru.is_some() || !self.arena.node(cur).children.is_empty() {
+            return Ok(());
+        }
+        let (lru, arena) = self.device_lru_list_mut_with_arena(window);
+        while budget > 0 {
+            let node = arena.node(cur);
+            let Some(parent) = node.try_parent() else {
+                break;
+            };
+            let size = node.key.atom_len();
+            if size > output_len
+                || node.children.len() > 1
+                || node.device_lock_ref(window) > 1
+                || node.host_lock_ref(window) > 0
+            {
+                break;
+            }
+            if lru.in_list(Some(cur)) {
+                lru.reset_node_lru(cur);
+            }
+            output_len -= size;
+            budget = budget.saturating_sub(size);
+            cur = parent;
+        }
+        Ok(())
+    }
+
     /// Release one window's lock without releasing other components.
     pub fn dec_window_lock_only(
         &mut self,

@@ -272,10 +272,48 @@ def all_gather_matmul(
     return _unpad_shards(out, rows, world)
 
 
+def _rs_workspace_args(ws: SPCollectiveGemmWorkspace, m: int, cache_stream=None):
+    """Bind only stable workspace views. A different stream gets fresh bindings."""
+    if cache_stream is not None:
+        if cache_stream.device != ws.storage.device:
+            raise ValueError("GEMM-RS workspace and launch stream must share a device")
+        cached = ws.rs_descriptors.get(m)
+        if cached is not None:
+            stream, _, _, args = cached
+            if stream == cache_stream:
+                return args
+            # Bound retention to one stream per padded shape.
+            cache_stream = None
+
+    storage = ws.storage[:m].unsqueeze(-1)
+    multicast = ws.multicast[:m].unsqueeze(-1)
+    args = dict(
+        c=_tensor(storage),
+        comm_in_multicast_tensor=_tensor(multicast),
+        barrier_flag_unicast=_tensor(ws.flags),
+        barrier_flag_multicast=_tensor(ws.flag_multicast),
+        barrier_flag_unicast_per_peer=tuple(_tensor(t) for t in ws.peer_flags),
+    )
+    if cache_stream is not None:
+        # Keep both DLPack source views alive alongside the descriptors. The
+        # workspace already owns the flags, peer views and symmetric handles.
+        ws.rs_descriptors[m] = (cache_stream, storage, multicast, args)
+    return args
+
+
 def matmul_reduce_scatter(
-    x, weight, group, *, workspace: Callable[..., SPCollectiveGemmWorkspace]
+    x,
+    weight,
+    group,
+    *,
+    workspace: Callable[..., SPCollectiveGemmWorkspace],
+    cache_workspace_descriptors: bool = False,
 ):
-    """reduce_scatter(x @ weight.T, SUM, dim=0), one fused GEMM-RS kernel."""
+    """reduce_scatter(x @ weight.T, SUM, dim=0), one fused GEMM-RS kernel.
+
+    Optionally reuse descriptors on a workspace's stable mappings. As with
+    uncached calls, users of a shared workspace must serialize its launches.
+    """
     import cuda.bindings.driver as cuda
     import cutlass
     import cutlass.cute as cute
@@ -295,18 +333,17 @@ def matmul_reduce_scatter(
     cta_m = mma_m // (2 if use_2cta else 1)
     padded_input = _pad_shards(x.contiguous(), world, cta_m)
     m = padded_input.shape[0]
+    main = torch.cuda.current_stream()
+    if cache_workspace_descriptors and main.device != x.device:
+        raise ValueError("GEMM-RS input must be on the current CUDA device")
     ws = workspace("rs", group, m, n, x, cta_m, (cta_m, mma_n))
     out = x.new_empty((m // world, n))
     args = dict(
         a=_tensor(padded_input),
         b=_tensor(weight),
-        c=_tensor(ws.storage[:m]),
-        comm_in_multicast_tensor=_tensor(ws.multicast[:m]),
         comm_out_unicast_tensor=_tensor(out),
-        barrier_flag_unicast=_tensor(ws.flags),
-        barrier_flag_multicast=_tensor(ws.flag_multicast),
-        barrier_flag_unicast_per_peer=tuple(_tensor(t) for t in ws.peer_flags),
-        stream=cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+        stream=cuda.CUstream(main.cuda_stream),
+        **_rs_workspace_args(ws, m, main if cache_workspace_descriptors else None),
     )
     key = ("rs", x.device, x.dtype, k, n, world, rank)
     if key not in _compiled:

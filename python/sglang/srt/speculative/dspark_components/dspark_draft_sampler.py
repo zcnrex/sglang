@@ -47,6 +47,7 @@ class DsparkDraftSampler:
     """The eager path's markov block, run as the draft cuda graph's tail."""
 
     verify_ids = None
+    _ergo_proposal = None
 
     def __init__(
         self,
@@ -182,6 +183,15 @@ class DsparkDraftSampler:
         self._markov_walker = markov_walker
         if markov_walker is not None:
             self._init_markov_walker(markov_walker)
+        if (
+            envs.SGLANG_OPT_ERGO_SHARDED_PROPOSAL.get()
+            and getattr(model, "_ergo_draft_gather", None) is not None
+        ):
+            from sglang.srt.speculative.dspark_components.dspark_ergo_proposal import (
+                ErgoShardedProposal,
+            )
+
+            self._ergo_proposal = ErgoShardedProposal.create(self)
 
     def _init_markov_walker(self, walker: MarkovWalker) -> None:
         assert walker.gamma == self.gamma, (walker.gamma, self.gamma)
@@ -283,9 +293,16 @@ class DsparkDraftSampler:
             else draft_tp_context(self._base_logits_layout)
         )
         with logits_context:
-            base_logits, confidence_features = self.model.compute_base_logits(
-                model_hidden
-            )
+            proposal = self._ergo_proposal
+            if proposal is not None and proposal.supports(bs):
+                base_logits, confidence_features = self.model.compute_base_logits(
+                    model_hidden, local_only=True
+                )
+            else:
+                proposal = None
+                base_logits, confidence_features = self.model.compute_base_logits(
+                    model_hidden
+                )
         base_logits = base_logits.view(bs, self.gamma, -1)
         # bs is the padded graph bucket, a Python int: fixed per captured graph.
         if self._markov_walker is not None and self._markov_walker.supports(bs):
@@ -300,20 +317,23 @@ class DsparkDraftSampler:
             # step of the default walk.
             draft_tokens = self._tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT, draft_tokens)
             return draft_tokens, confidence_features
+        step_logits = None if self.greedy_draft else self._step_logits(base_logits)[:bs]
         draft_tokens, _ = draft_markov_block(
-            markov_head=self.markov_head,
+            markov_head=self.markov_head if proposal is None else proposal.head,
             base_logits=base_logits,
             anchor_tokens=anchor,
             draft_hidden=sample_hidden,
             step_temperatures=self.params.step_temperatures[:bs],
             noise=self._noise,
             tp_sync=self._tp_sync,
-            logits_out=None
-            if self.greedy_draft
-            else self._step_logits(base_logits)[:bs],
+            logits_out=step_logits if proposal is None else proposal.scratch[:bs],
             greedy_draft=self.greedy_draft,
-            sharded_accept=self.sharded_accept,
+            # Retain the local shard only during proposal. The verifier always
+            # receives the same dense corrected logits for this path.
+            sharded_accept=self.sharded_accept or proposal is not None,
         )
+        if proposal is not None:
+            proposal.finish(step_logits)
         self.out[: draft_tokens.numel()].copy_(draft_tokens.reshape(-1))
         return draft_tokens, confidence_features
 

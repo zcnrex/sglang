@@ -4,7 +4,10 @@ from __future__ import annotations
 import copy
 import logging
 import re
-from typing import Iterable, Optional
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Callable, Iterable, Optional
 
 import torch
 import torch.nn.functional as F
@@ -26,6 +29,7 @@ from sglang.kernels.ops.moe import ep_moe_kernels as _ep
 from sglang.kernels.ops.moe.ergo import finalize_local_routes, pack_shared_routed
 from sglang.kernels.ops.moe.prims_ts_routes import expert_rmsnorm_permuted_routes
 from sglang.srt.configs.ergo import ErgoConfig
+from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
@@ -48,6 +52,7 @@ from sglang.srt.layers.moe.ergo_mega_moe import (
     allocate_ergo_mega_moe_buffer,
     check_ergo_mega_moe_parallelism,
     forward_ergo_mega_moe,
+    get_ergo_mega_moe_buffer,
     use_ergo_mega_moe,
 )
 from sglang.srt.layers.moe.ergo_persistent_experts import (
@@ -65,7 +70,10 @@ from sglang.srt.layers.moe.host_backed_experts import (
     resolve_ergo_host_backed_plan,
     validate_host_memory_for_experts,
 )
-from sglang.srt.layers.moe.mega_moe import MEGA_MOE_ONLINE_UPDATE_ERROR_DEEPEP_V2
+from sglang.srt.layers.moe.mega_moe import (
+    MEGA_MOE_ONLINE_UPDATE_ERROR_DEEPEP_V2,
+    mega_moe_uses_fp8_combine,
+)
 from sglang.srt.layers.moe.token_dispatcher.base import (
     CombineInput,
     DispatchOutput,
@@ -74,7 +82,11 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
 )
 from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2CombineInput
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
-from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
+from sglang.srt.layers.moe.topk import (
+    TopK,
+    TopKOutputFormat,
+    select_experts_hooks_enabled,
+)
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_backend
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.fp8_utils import mxfp8_group_quantize
@@ -88,6 +100,7 @@ from sglang.srt.layers.quantization.mxfp4 import (
     Mxfp4OnlineMoEMethod,
 )
 from sglang.srt.layers.quantization.unquant import (
+    UnquantizedLinearMethod,
     precompile_splitk_tactics,
     register_sm107_bf16_splitk_tactics,
 )
@@ -95,19 +108,27 @@ from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.model_executor.forward_context import get_attn_backend
-from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.forward_context import (
+    get_attn_backend,
+    get_forward_context,
+    has_forward_context,
+)
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    BreakableCUDAGraphCapture,
     eager_on_graph,
+    get_breakable_capture_recorder,
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_full_prefill_graph,
     is_in_prefill_graph_scope,
 )
-from sglang.srt.runtime_context import get_forward, get_parallel
+from sglang.srt.runtime_context import get_buffer, get_forward, get_parallel, get_stream
 from sglang.srt.utils import is_gfx95_supported
 
 _is_gfx95 = is_gfx95_supported()
@@ -115,6 +136,131 @@ _is_gfx95 = is_gfx95_supported()
 logger = logging.getLogger(__name__)
 
 _ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS = 2048
+_MULTICAST_MAX_ROWS = 8192
+_MULTICAST_WIDTH = 8192
+_PULL_RS_MAX_ROWS = 4096
+_PULL_RS_BLOCKS = 96
+
+# Changing the FC row count can change its BF16 reduction order. Only use
+# verified global/local pairs, even if neighboring lengths share a TP bucket.
+_LOCAL_AUX_ROWS = {2048: 512, 4096: 512, 6144: 768, 8192: 1024}
+_local_aux: ContextVar[Optional[_LocalAuxProjection]] = ContextVar(
+    "ergo_local_aux", default=None
+)
+
+
+class _PrefillMulticastBuffer:
+    """Symmetric scratch owned by one eager prefill operation and TP group."""
+
+    capacity = _MULTICAST_MAX_ROWS
+
+    @torch.inference_mode(False)
+    def __init__(self, tp_group, device):
+        import torch.distributed._symmetric_memory as symm_mem
+
+        from sglang.srt.distributed.device_communicators.symm_workspace import (
+            is_multicast_supported,
+        )
+
+        self.handle = None
+        if not is_multicast_supported(tp_group.cpu_group, device):
+            return
+        group = tp_group.device_group
+        storage = symm_mem.empty(
+            (self.capacity, _MULTICAST_WIDTH), dtype=torch.bfloat16, device=device
+        )
+        handle = symm_mem.rendezvous(storage, group)
+        # A probe mapping can succeed while this larger allocation fails.
+        # All peers must agree before switching away from the normal collective.
+        available = torch.tensor(
+            int(handle is not None and bool(handle.multicast_ptr)),
+            dtype=torch.int32,
+            device=device,
+        )
+        torch.distributed.all_reduce(
+            available, op=torch.distributed.ReduceOp.MIN, group=group
+        )
+        if available.item():
+            self.storage = storage
+            self.handle = handle
+            self.stream = torch.cuda.current_stream(device)
+            self.group_name = group.group_name
+
+    def _acquire(self, rows):
+        # Order local stream changes, then fence all peers' outstanding
+        # reads before any rank starts overwriting this buffer.
+        stream = torch.cuda.current_stream(self.storage.device)
+        if stream != self.stream:
+            stream.wait_stream(self.stream)
+            self.stream = stream
+        self.handle.barrier(channel=0)
+        return self.storage[:rows]
+
+
+class _MulticastGather(_PrefillMulticastBuffer):
+    def borrow(self, local, rows):
+        if self.handle is None:
+            return None
+        output = self._acquire(rows)
+        torch.ops.symm_mem.multimem_all_gather_out(
+            local.contiguous(), self.group_name, output
+        )
+        return output
+
+
+class _PullReduceScatter(_PrefillMulticastBuffer):
+    # Reserve the last row for private 128-byte CTA semaphores. The gathered
+    # input can still be live during the shared expert's down projection.
+    capacity = _PULL_RS_MAX_ROWS + 1
+
+    @torch.inference_mode(False)
+    def __init__(self, tp_group, device):
+        super().__init__(tp_group, device)
+        if self.handle is None:
+            return
+        from sglang.kernels.ops.communication import sp_collective
+        from sglang.kernels.ops.communication.all_reduce import Communicator, PullPlane
+
+        self.storage[-1].zero_()
+        offset = self.storage[:-1].nbytes
+        self.world_size = tp_group.world_size
+        self.mc_ptr = int(self.handle.multicast_ptr)
+        semaphores = [
+            self.handle.get_buffer(rank, [self.storage.nbytes], torch.uint8)[
+                offset:
+            ].view(-1, 128)
+            for rank in range(tp_group.world_size)
+        ]
+        self.comm = Communicator(
+            pull=PullPlane(
+                tp_group.rank_in_group,
+                tp_group.world_size,
+                semaphores=semaphores,
+                mc_semaphore=self.mc_ptr + offset,
+                default_blocks=_PULL_RS_BLOCKS,
+            )
+        )
+        # Bind our own communicator without changing the process-wide SP
+        # registry or sharing barriers with overlapping routed experts.
+        self.reduce = sp_collective._jit_module(tp_group.world_size).reduce_scatter_pull
+
+    def project(self, x, weight):
+        assert x.shape[0] <= _PULL_RS_MAX_ROWS
+        partial = self._acquire(x.shape[0])
+        torch.mm(x, weight.T, out=partial)
+        output = x.new_empty((x.shape[0] // self.world_size, _MULTICAST_WIDTH))
+        # This pull kernel uses multimem.ld_reduce.add.acc::f32 for BF16.
+        self.reduce(
+            self.comm,
+            partial.view(-1),
+            output.view(-1),
+            None,
+            False,
+            self.mc_ptr,
+            _PULL_RS_BLOCKS,
+            1024,
+        )
+        return output
 
 
 class _SeqShard:
@@ -125,6 +271,38 @@ class _SeqShard:
         self.padded_tokens = self.rows * group.world_size
         self.first_row = group.rank_in_group * self.rows
         self.num_real_rows = min(max(num_tokens - self.first_row, 0), self.rows)
+        self._multicast = (
+            envs.SGLANG_OPT_ERGO_MULTICAST_GATHER.get()
+            and group.world_size == 8
+            and _ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS
+            <= num_tokens
+            <= _MULTICAST_MAX_ROWS
+            and current_arch().is_sm(10, 3)
+            and not is_deterministic_inference_enabled()
+            and hasattr(torch.ops.symm_mem, "multimem_all_gather_out")
+        )
+        self._pull_rs = (
+            envs.SGLANG_OPT_ERGO_PULL_RS.get()
+            and group.world_size == 8
+            and _ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS <= num_tokens <= _PULL_RS_MAX_ROWS
+            and current_arch().is_sm(10, 3)
+            and not is_deterministic_inference_enabled()
+        )
+        # The fused kernel pads inside each shard, preserving ownership of
+        # real rows. Reuse descriptors by padded size to amortize setup.
+        self._cache_rs = envs.SGLANG_OPT_ERGO_CACHE_RS_DESCRIPTORS.get()
+        aligned = self.rows >= 768 and self.rows % 128 == 0
+        cached = self._cache_rs and (
+            self.rows == 512
+            or (512 < self.rows <= 1024 and envs.SGLANG_OPT_ERGO_PADDED_GEMM_RS.get())
+        )
+        self._fuse_gemm_rs = (
+            envs.SGLANG_OPT_ERGO_GEMM_RS.get()
+            and group.world_size == 8
+            and (aligned or cached)
+            and current_arch().is_sm(10, 3)
+            and not is_deterministic_inference_enabled()
+        )
 
     def shard(self, full: torch.Tensor) -> torch.Tensor:
         return self.pad_rows(full[self.first_row : self.first_row + self.num_real_rows])
@@ -144,13 +322,72 @@ class _SeqShard:
         padded[full.shape[0] :].zero_()
         return padded
 
-    def gather(self, local: torch.Tensor) -> torch.Tensor:
+    def borrow_layer_input(self, local: torch.Tensor) -> torch.Tensor:
+        """Consume on this stream before the next layer input is gathered.
+
+        The exit gathers in gather_outputs must retain independent storage.
+        """
+        if (
+            self._multicast
+            and local.is_cuda
+            and local.dtype == torch.bfloat16
+            and local.shape == (self.rows, _MULTICAST_WIDTH)
+        ):
+            group = self.group.device_group
+            workspaces = get_buffer("ergo_multicast_gathers", dict)
+            key = (group, local.device)
+            if key not in workspaces:
+                workspaces[key] = _MulticastGather(self.group, local.device)
+            gathered = workspaces[key].borrow(local, self.padded_tokens)
+            if gathered is not None:
+                return gathered
         return layernorm_sp.all_gather_token_rows(local, group=self.group)
 
     def row_parallel(
         self, linear: _lin.RowParallelLinear, x: torch.Tensor
     ) -> torch.Tensor:
-        output, _ = linear(self.pad(x), skip_all_reduce=True)
+        x = self.pad(x)
+        if (
+            (self._fuse_gemm_rs or self._pull_rs)
+            and x.shape == (self.padded_tokens, 1024)
+            and x.dtype == torch.bfloat16
+            and type(linear) is _lin.RowParallelLinear
+            and type(linear.quant_method) is UnquantizedLinearMethod
+            and linear.input_is_parallel
+            and linear.bias is None
+            and linear.tp_group is self.group
+            and linear.weight.shape == (8192, 1024)
+            and linear.weight.dtype == x.dtype
+            and linear.weight.is_contiguous()
+        ):
+            if self._fuse_gemm_rs:
+                from sglang.kernels.ops.communication.sp_collective_gemm import (
+                    matmul_reduce_scatter,
+                )
+                from sglang.srt.layers.communication.sp_collective_gemm_workspace import (
+                    sp_collective_gemm_workspace,
+                )
+
+                return matmul_reduce_scatter(
+                    x,
+                    linear.weight,
+                    self.group.device_group,
+                    workspace=sp_collective_gemm_workspace,
+                    cache_workspace_descriptors=self._cache_rs,
+                )
+            if (
+                x.is_cuda
+                and x.device == linear.weight.device
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                workspaces = get_buffer("ergo_pull_rs", dict)
+                key = (self.group.device_group, x.device)
+                if key not in workspaces:
+                    workspaces[key] = _PullReduceScatter(self.group, x.device)
+                workspace = workspaces[key]
+                if workspace.handle is not None:
+                    return workspace.project(x, linear.weight)
+        output, _ = linear(x, skip_all_reduce=True)
         return self.reduce_scatter(output)
 
     def reduce_scatter(self, partial: torch.Tensor) -> torch.Tensor:
@@ -176,6 +413,12 @@ class _SeqShard:
         )
         return hidden_states, packed[: self.num_tokens]
 
+    def gather_prefill_outputs(self, model, hidden, aux, batch):
+        projection = _local_aux.get()
+        if projection is not None and projection.model is model:
+            return projection.gather(self, hidden, aux, batch)
+        return self.gather_outputs(hidden, aux)
+
 
 def _prefill_seq_shard(
     forward_batch: ForwardBatch,
@@ -197,6 +440,79 @@ def _prefill_seq_shard(
     ):
         return None
     return _SeqShard(num_tokens, get_parallel().attn_tp_group)
+
+
+@dataclass
+class _LocalAuxProjection:
+    """One eager target forward, with the draft's unpadded KV placement."""
+
+    model: ErgoModel
+    num_tokens: int
+    project: Callable[[torch.Tensor], torch.Tensor]
+    output: Optional[torch.Tensor] = None
+
+    @contextmanager
+    def scope(self):
+        token = _local_aux.set(self)
+        try:
+            yield self
+        finally:
+            _local_aux.reset(token)
+
+    def gather(self, shard: _SeqShard, hidden, aux, batch):
+        rows = _LOCAL_AUX_ROWS.get(self.num_tokens)
+        if (
+            rows is None
+            or shard.group.world_size != 8
+            or shard.num_tokens != self.num_tokens
+            or batch.extend_num_tokens != self.num_tokens
+            or batch.forward_mode != ForwardMode.EXTEND
+            or batch.capture_hidden_mode != CaptureHiddenMode.FULL
+            or batch.return_hidden_states_before_norm
+            or batch.return_pooled_hidden_states
+            or batch.token_indices_to_pool is not None
+            or batch.multi_item_delimiter_indices is not None
+            or batch.defer_logits_to_eager
+            or batch.full_prefill_cuda_graph_capture
+            or batch.encoder_swa_replay
+            or batch.encoder_swa_compress_rows is not None
+            or len(aux) != 5
+            or any(
+                x.shape != (shard.rows, self.model.config.hidden_size)
+                or x.dtype != torch.bfloat16
+                for x in aux
+            )
+        ):
+            return shard.gather_outputs(hidden, aux)
+
+        if rows == shard.rows:
+            packed = pack_aux_hidden_states(aux)
+        else:
+            packed = aux[0].new_empty((rows, len(aux) * aux[0].shape[1]))
+            torch.cat(aux, dim=1, out=packed[: shard.rows])
+            packed[shard.rows :].zero_()
+        with draft_model_scope():
+            projected = self.project(packed)
+        # Remove only FC padding here. The gather trims the final TP tail.
+        hidden, self.output = shard.gather_outputs(hidden, [projected[: shard.rows]])
+        if shard.group.rank_in_group == 0 and not self.model._local_aux_logged:
+            self.model._local_aux_logged = True
+            logger.info("Ergo DSpark prefill projection active before TP gather.")
+        return hidden, self.output
+
+    def consume(self, logits_output) -> bool:
+        # A runner may return a full-length view. Require the same storage,
+        # offset, sizes and strides, never infer projection from feature width.
+        output, self.output = self.output, None
+        if output is None:
+            return False
+        if (
+            logits_output.hidden_states_token_indices is not None
+            or logits_output.hidden_states is None
+            or not output.is_set_to(logits_output.hidden_states)
+        ):
+            raise RuntimeError("DSpark projected context changed before KV injection")
+        return True
 
 
 class ErgoModel(nn.Module):
@@ -269,6 +585,7 @@ class ErgoModel(nn.Module):
         )
         self.norm = ErgoRMSNorm(c.hidden_size, c.rms_norm_eps)
         self._prefill_seq_parallel_logged = False
+        self._local_aux_logged = False
         self.aux_capture_layer_ids: tuple[int, ...] = ()
         if use_ergo_mega_moe() and c.num_experts:
             self._derived_weight_cache_error = MEGA_MOE_ONLINE_UPDATE_ERROR_DEEPEP_V2
@@ -312,7 +629,7 @@ class ErgoModel(nn.Module):
             if lid in self.aux_capture_layer_ids:
                 aux.append(res.to(self.compute_dtype))
         if seq_shard is not None:
-            return seq_shard.gather_outputs(hidden, aux)
+            return seq_shard.gather_prefill_outputs(self, hidden, aux, forward_batch)
         return hidden, aux or None
 
 
@@ -435,6 +752,39 @@ class ErgoForCausalLM(nn.Module):
             raise ValueError(f"Capture layer ids out of range: {layer_ids}")
         self.model.aux_capture_layer_ids = tuple(layer_ids)
 
+    def dspark_prefill_projection(self, draft, num_tokens):
+        from sglang.srt.models.dspark import DSparkDraftModel
+
+        p = get_parallel()
+        if (
+            num_tokens not in _LOCAL_AUX_ROWS
+            or p.tp_size != 8
+            or p.attn_tp_size != 8
+            or p.moe_ep_size != 8
+            or p.pp_size != 1
+            or p.attn_dp_enabled
+            or not current_arch().is_sm(10, 3)
+            or is_deterministic_inference_enabled()
+            or self.logits_processor.keep_last_hidden_states
+            or self.logits_processor.expected_aux_hidden_states is not None
+            or self.model.compute_dtype != torch.bfloat16
+            or self.config.hidden_size != 8192
+            or len(self.model.aux_capture_layer_ids) != 5
+            or not draft.supports_pre_gather_target_hidden_projection
+            or getattr(draft.project_target_hidden, "__func__", None)
+            is not DSparkDraftModel.project_target_hidden
+            or draft.num_context_features != 5
+            or draft.fc_tp_columns is not None
+            or draft._fc_is_quantized
+            or type(draft.fc) is not nn.Linear
+            or draft.fc.bias is not None
+            or draft.fc.weight.shape != (8192, 5 * 8192)
+            or draft.fc.weight.dtype != torch.bfloat16
+            or not draft.fc.weight.is_contiguous()
+        ):
+            return None
+        return _LocalAuxProjection(self.model, num_tokens, draft.project_target_hidden)
+
 
 class ErgoBlock(nn.Module):
     def __init__(
@@ -548,7 +898,9 @@ class ErgoAttention(nn.Module):
         seq_shard: Optional[_SeqShard] = None,
     ) -> torch.Tensor:
         if seq_shard is not None:
-            hidden_states = seq_shard.gather(hidden_states)[: seq_shard.num_tokens]
+            hidden_states = seq_shard.borrow_layer_input(hidden_states)[
+                : seq_shard.num_tokens
+            ]
         # Idle DP ranks run empty batches, which RoPE cannot reshape.
         if hidden_states.shape[0] == 0:
             return hidden_states
@@ -697,7 +1049,7 @@ class ErgoDenseFeedForward(nn.Module):
         seq_shard: Optional[_SeqShard] = None,
     ) -> torch.Tensor:
         if seq_shard is not None:
-            hidden_states = seq_shard.gather(hidden_states)
+            hidden_states = seq_shard.borrow_layer_input(hidden_states)
         if hidden_states.shape[0] == 0:
             return hidden_states
         if self._gated:
@@ -711,6 +1063,101 @@ class ErgoDenseFeedForward(nn.Module):
             return seq_shard.row_parallel(self.down, act)
         output, _ = self.down(act)
         return output
+
+
+_PREFILL_ROUTE_ROWS = frozenset((128, 256, 384, 512, 768, 1024, 1536, 1792))
+
+
+def _route_capture_segment():
+    # The breakable scope also covers warmup and eager replay callbacks.
+    # Only a live CUDA segment can own the fork and join.
+    capture = get_breakable_capture_recorder()
+    if (
+        isinstance(capture, BreakableCUDAGraphCapture)
+        and getattr(capture, "_stream", None) == torch.cuda.current_stream()
+    ):
+        return getattr(capture, "_current_graph", None)
+    return None
+
+
+def _can_overlap_prefill_route(
+    layer: ErgoMoEFeedForward, hidden: torch.Tensor, batch: ForwardBatch
+) -> bool:
+    if not (
+        layer.use_mega_moe
+        and layer.shard_shared_expert
+        and hidden.is_cuda
+        and hidden.is_contiguous()
+        and hidden.dtype == torch.bfloat16
+        and hidden.shape[0] in _PREFILL_ROUTE_ROWS
+        and hidden.shape[1:] == (8192,)
+        and current_arch().is_sm(10, 3)
+        and is_in_prefill_graph_scope()
+        and not is_in_full_prefill_graph()
+        and torch.cuda.is_current_stream_capturing()
+        and layer.route_stream.device == hidden.device
+        and layer.route_stream != torch.cuda.current_stream()
+        and not get_forward().sp_active
+        and not batch.attn_tp_sequence_sharded
+        and batch.attn_cp_metadata is None
+        and has_forward_context()
+    ):
+        return False
+    # Routing resolves the live padding bound on the side stream. Only the
+    # runner's direct read of the static batch scalar is safe there.
+    ctx = get_forward_context()
+    bound = ctx.moe_num_token_non_padded
+    if (
+        ctx.tbo_parent_token_range is not None
+        or getattr(bound, "__self__", None) is not batch
+        or getattr(bound, "__func__", None) is not ForwardBatch.moe_num_token_non_padded
+        or batch.num_token_non_padded is None
+        or batch.num_token_non_padded.device != hidden.device
+        or batch.num_token_non_padded.numel() != 1
+    ):
+        return False
+    p = get_parallel()
+    up, down, router = layer.shared_up_proj, layer.shared_down_proj, layer.topk_router
+    if not (
+        p.attn_tp_size == p.moe_ep_size == p.shared_experts_tp_size == 8
+        and p.attn_tp_rank == p.moe_ep_rank
+        and type(up) is _lin.ColumnParallelLinear
+        and type(down) is _lin.RowParallelLinear
+        and up.tp_group is down.tp_group is p.attn_tp_group
+        and down.reduce_results
+        and type(up.quant_method) is type(down.quant_method) is UnquantizedLinearMethod
+        and up.weight.shape == (1024, 8192)
+        and down.weight.shape == (8192, 1024)
+        and up.weight.dtype == down.weight.dtype == hidden.dtype
+        and type(router) is TopK
+        and getattr(layer.compute_router_logits, "__func__", None)
+        is ErgoMoEFeedForward.compute_router_logits
+        and router.topk_config.top_k == 8
+        and router.topk_config.custom_routing_function is None
+        and router.topk_config._sigmoid_pad_mask_eligible
+        and not select_experts_hooks_enabled(router.topk_config)
+        and not mega_moe_uses_fp8_combine()
+    ):
+        return False
+    if (
+        nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+        or any(
+            m._forward_hooks or m._forward_pre_hooks or "forward" in vars(m)
+            for m in (up, down, router)
+        )
+    ):
+        return False
+    experts = layer.experts
+    buf = get_ergo_mega_moe_buffer(layer)
+    return (
+        experts.num_experts == 256
+        and experts.top_k == 8
+        and experts.intermediate_size_per_partition == 4096
+        and buf.mma_type == "fp8xfp4"
+        and buf.gathered_y.dtype == hidden.dtype
+        and buf.num_max_tokens_per_rank >= hidden.shape[0] // 8
+    )
 
 
 class ErgoMoEFeedForward(nn.Module):
@@ -837,6 +1284,14 @@ class ErgoMoEFeedForward(nn.Module):
         self.expert_output_norm = ErgoNormScale((ne, h))
         sh_tp = (p.shared_experts_tp_size or 1) > 1
         self.shard_shared_expert = sh_tp
+        self.route_stream = (
+            get_stream("alt")
+            if self.use_mega_moe
+            and sh_tp
+            and not host_backed_weights
+            and envs.SGLANG_OPT_ERGO_MOE_OVERLAP.get()
+            else None
+        )
         si = c.shared_intermediate_size
         s_kw = {"bias": False, "parallel_group": "attn_tp" if sh_tp else "replicated"}
         self.routed_scaling_factor = c.moe_routed_scaling_factor
@@ -918,6 +1373,34 @@ class ErgoMoEFeedForward(nn.Module):
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> tuple[torch.Tensor, torch.Tensor]:
         combine_shared = self._should_combine_shared(hidden_states, forward_batch)
+        route_ready = None
+        segment = None
+        if (
+            self.route_stream is not None
+            and hidden_states.shape[0] > 0
+            and get_is_capture_mode()
+            and not torch.compiler.is_compiling()
+            and not is_in_breakable_cuda_graph()
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        ):
+            # Fork after the previous layer has finished with the symmetric
+            # buffer, before the shared projections and their TP all-reduce.
+            route_ready = torch.cuda.current_stream().record_event()
+        elif (
+            self.route_stream is not None
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and not torch.compiler.is_compiling()
+            and envs.SGLANG_OPT_ERGO_PREFILL_ROUTE_OVERLAP.get()
+            and is_in_breakable_cuda_graph()
+        ):
+            segment = _route_capture_segment()
+            if segment is not None and _can_overlap_prefill_route(
+                self, hidden_states, forward_batch
+            ):
+                route_ready = torch.cuda.current_stream().record_event()
         if hidden_states.shape[0] == 0:
             shared = hidden_states
         else:
@@ -926,8 +1409,15 @@ class ErgoMoEFeedForward(nn.Module):
                 relu2(shared, fast_math=False), skip_all_reduce=combine_shared
             )
         if self.use_mega_moe:
+            # Never wait on an event from a previous segment. The route
+            # stream joins the main stream before distributed MegaMoE.
+            if segment is not None and segment is not _route_capture_segment():
+                route_ready = None
             routed = forward_ergo_mega_moe(
-                self, hidden_states, forward_batch=forward_batch
+                self,
+                hidden_states,
+                forward_batch=forward_batch,
+                route_ready=route_ready,
             )
         elif self.dp_allreduce_ep:
             routed = self._forward_dp_allreduce_ep(hidden_states, forward_batch)
@@ -973,7 +1463,7 @@ class ErgoMoEFeedForward(nn.Module):
         seq_shard: _SeqShard,
     ) -> torch.Tensor:
         all_rows = (
-            seq_shard.gather(hidden_states)
+            seq_shard.borrow_layer_input(hidden_states)
             if self.shard_shared_expert or self.allreduce_ep or self.use_mega_moe
             else None
         )
@@ -986,12 +1476,21 @@ class ErgoMoEFeedForward(nn.Module):
             shared, _ = self.shared_up_proj(hidden_states)
             shared, _ = self.shared_down_proj(relu2(shared, fast_math=False))
         if self.use_mega_moe:
-            routed = seq_shard.shard(
-                forward_ergo_mega_moe(
-                    self,
-                    all_rows[: seq_shard.num_tokens],
-                    forward_batch=forward_batch,
-                )
+            routed = forward_ergo_mega_moe(
+                self,
+                all_rows[: seq_shard.num_tokens],
+                forward_batch=forward_batch,
+                output_shard=seq_shard,
+                owner_only=(
+                    envs.SGLANG_OPT_ERGO_PREFILL_OWNER.get()
+                    and self.shard_shared_expert
+                    and forward_batch.forward_mode == ForwardMode.EXTEND
+                    and _ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS
+                    <= seq_shard.num_tokens
+                    <= 8192
+                    and current_arch().is_sm(10, 3)
+                    and not is_deterministic_inference_enabled()
+                ),
             )
         elif self.allreduce_ep:
             routed = seq_shard.reduce_scatter(

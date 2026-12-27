@@ -341,6 +341,11 @@ class UnifiedLRUList:
         self._remove_node(node)
         self._add_node(node)
 
+    def reset_node_lru(self, node: UnifiedTreeNode):
+        assert self.mid is None and node.id in self.cache
+        self._remove_node(node)
+        self._add_node_after(self.tail.lru_prev[self._pt], node)
+
     def cursor_begin(self):
         if self.cursor.lru_prev[self._pt] is not None:
             self._remove_node(self.cursor)
@@ -933,6 +938,31 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             node=node, params=None
         )
         self._update_evictable_leaf_sets(node)
+
+    def demote_window_suffix(
+        self, node_id: NodeId, output_len: int, budget: int
+    ) -> None:
+        """Move only complete output fragments to the cold end of the SWA LRU."""
+        slot = self.slot_id(TREE_WINDOW)
+        lru = self.lru_lists[slot]
+        node = self.node_by_id(node_id)
+        if node.children:
+            return
+        while node is not self.root_node and budget > 0:
+            size = len(node.key)
+            data = node.component_data[slot]
+            if (
+                size > output_len
+                or len(node.children) > 1
+                or data.lock_ref > 1
+                or data.host_lock_ref
+            ):
+                break
+            if lru.in_list(node):
+                lru.reset_node_lru(node)
+            output_len -= size
+            budget -= size
+            node = node.parent
 
     def dec_window_lock_only(
         self,
