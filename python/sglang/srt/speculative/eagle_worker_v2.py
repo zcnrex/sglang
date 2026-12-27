@@ -236,8 +236,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             )
         )
         # Only the last target PP stage loads the draft. Capture its TP group
-        # before draft_pp_context hides the target's pipeline topology.
+        # and PP size before draft_pp_context hides the target's pipeline topology.
         load_group = get_pp_stage_load_group()
+        self._target_pp_size = get_parallel().pp_size
         with (
             draft_tp_context(self.parallel_layout),
             draft_pp_context(),
@@ -256,6 +257,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Alias for better readability
         self.draft_runner = self.draft_worker.model_runner
+        if self._target_pp_size != 1:
+            from sglang.srt.models.deepseek_nextn import DeepseekModelNextN
+
+            draft_inner = self.draft_runner.model.model
+            if isinstance(draft_inner, DeepseekModelNextN):
+                draft_inner.exposes_decoder_as_layers = False
         self._init_dsa_index_share_state()
         # Eager draft-extend seed buffer (graph paths use their own static ones).
         self.dsa_extend_topk_buf: Optional[torch.Tensor] = None
@@ -370,7 +377,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             draft_model_scope(),
         ):
             self.draft_worker.init_cuda_graphs(capture_decode_cuda_graph=False)
-            if check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
+            if self._target_pp_size == 1 and check_cuda_graph_backend(
+                Phase.PREFILL, Backend.BREAKABLE
+            ):
                 self.draft_runner.init_prefill_cuda_graph(force_for_draft_worker=True)
             self._capture_cuda_graphs()
 

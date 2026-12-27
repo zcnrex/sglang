@@ -151,6 +151,7 @@ class EagleDraftWorkerBase(ABC):
     cuda_graph_runner_for_draft_extend: Optional[BaseRunner] = None
 
     def __init__(self) -> None:
+        self._target_pp_size = 1
         self._specialized_graph_memory_usage: dict[str, float] = {}
         self._specialized_graph_time_usage: dict[str, float] = {}
 
