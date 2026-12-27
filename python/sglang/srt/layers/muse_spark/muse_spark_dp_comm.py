@@ -45,7 +45,8 @@ _MNNVL_FAILED_LEASE: Optional[WorkspaceLease] = None
 _MNNVL_REGISTERED_GROUP: Optional[object] = None
 _MNNVL_PUSH_TUNING: Optional[object] = None
 _MNNVL_NUM_SM: int = 0
-_NVFP4_SCALE_MATCH_CACHE: dict[tuple[int, int, int], bool] = {}
+_NVFP4_SCALE_MATCH_CACHE: dict[tuple[int, int, int], tuple[bool, float]] = {}
+_NVFP4_CAPTURED_SCALES: dict[int, float] = {}
 
 
 def _all_ranks_agree(group, ok: bool) -> bool:
@@ -62,6 +63,16 @@ def _all_ranks_agree(group, ok: bool) -> bool:
 def invalidate_nvfp4_scale_match_cache(experts) -> None:
     """Drop cached cross-rank NVFP4 static-scale agreement for ``experts``."""
     target_id = id(experts)
+    captured_scale = _NVFP4_CAPTURED_SCALES.get(target_id)
+    if captured_scale is not None:
+        new_scale = float(
+            experts.w13_input_scale_quant.detach().float().reshape(1).cpu().item()
+        )
+        if new_scale != captured_scale:
+            raise RuntimeError(
+                "MuseSpark NVFP4 static input scale changed after CUDA graph "
+                f"capture ({captured_scale} -> {new_scale}); recapture CUDA graphs."
+            )
     stale_keys = [key for key in _NVFP4_SCALE_MATCH_CACHE if key[0] == target_id]
     for key in stale_keys:
         del _NVFP4_SCALE_MATCH_CACHE[key]
@@ -76,7 +87,10 @@ def _nvfp4_input_scales_match(experts, tp_group) -> bool:
     key = (id(experts), id(tp_group), int(scale._version))
     cached = _NVFP4_SCALE_MATCH_CACHE.get(key)
     if cached is not None:
-        return cached
+        matched, cached_val = cached
+        if matched and torch.cuda.is_current_stream_capturing():
+            _NVFP4_CAPTURED_SCALES[id(experts)] = cached_val
+        return matched
     cpu_group = tp_group.cpu_group
     if cpu_group is None or not torch.distributed.is_initialized():
         return False
@@ -94,7 +108,7 @@ def _nvfp4_input_scales_match(experts, tp_group) -> bool:
             lo.item(),
             hi.item(),
         )
-    _NVFP4_SCALE_MATCH_CACHE[key] = matched
+    _NVFP4_SCALE_MATCH_CACHE[key] = (matched, float(val.item()))
     return matched
 
 
@@ -364,10 +378,14 @@ def dp_reduce_scatter_expert_output(
 def pack_routing(
     topk_scores: torch.Tensor,
     topk_ids: torch.Tensor,
-    packed_topk_ids: torch.Tensor,
+    packed_topk_ids: Optional[torch.Tensor],
     *,
     packed_only: bool,
 ) -> torch.Tensor:
+    if packed_topk_ids is None:
+        from sglang.kernels.ops.moe.muse_spark_routing import pack_topk_ids_native
+
+        packed_topk_ids = pack_topk_ids_native(topk_ids, topk_scores)
     if packed_only:
         return packed_topk_ids.to(torch.int32).contiguous()
     return torch.cat(
