@@ -69,7 +69,7 @@ def invalidate_nvfp4_scale_match_cache(experts) -> None:
 
 def _nvfp4_input_scales_match(experts, tp_group) -> bool:
     """Check whether static ``w13_input_scale_quant`` matches across all TP ranks."""
-    world_size = int(getattr(tp_group, "world_size", 1))
+    world_size = int(tp_group.world_size)
     if world_size <= 1:
         return True
     scale = experts.w13_input_scale_quant
@@ -77,7 +77,7 @@ def _nvfp4_input_scales_match(experts, tp_group) -> bool:
     cached = _NVFP4_SCALE_MATCH_CACHE.get(key)
     if cached is not None:
         return cached
-    cpu_group = getattr(tp_group, "cpu_group", None)
+    cpu_group = tp_group.cpu_group
     if cpu_group is None or not torch.distributed.is_initialized():
         return False
     if torch.cuda.is_current_stream_capturing():
