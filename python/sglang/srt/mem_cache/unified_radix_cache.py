@@ -296,6 +296,7 @@ class UnifiedRadixCache(BasePrefixCache):
     # Whether eviction walks every component in one joint LRU order; set from the
     # eviction policy at construction (a cache built piecemeal walks per component).
     evicts_by_joint_lru: bool = False
+    _cold_output_eviction: bool = False
     # Cache-mode PP only: replicates each stage's storage-queue totals to PP0.
     # Kept across detach: a stage's close can block in zmq term once PP0's is gone.
     _pp_ready_store: Optional[PPConsensusStore] = None
@@ -1919,6 +1920,30 @@ class UnifiedRadixCache(BasePrefixCache):
             ]
         )
 
+    def enable_cold_output_eviction(self) -> None:
+        """Prefer newly generated tails over older prompt windows for eviction."""
+        if (
+            self.disable
+            or self.enable_session_radix_cache
+            or self.evicts_by_joint_lru
+            or self.decoder_swa_bounded_replay
+            or self.cache_controller is not None
+            or self.linker is not None
+            or self.tree_core.is_eagle
+            or len(self.tree_components) != 2
+            or len(self.window_slots()) != 1
+            or not callable(getattr(self.tree_core, "demote_window_suffix", None))
+        ):
+            logger.warning(
+                "Ergo cold output eviction unsupported for this %s tree",
+                self._tree_core_backend,
+            )
+            return
+        self._cold_output_eviction = True
+        logger.info(
+            "Ergo cold output SWA eviction enabled (%s)", self._tree_core_backend
+        )
+
     def checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
         """Insert ``[cache_protected_len, up_to)`` of the request's record and
         move its tree lock onto the node the insert ended on."""
@@ -2132,6 +2157,27 @@ class UnifiedRadixCache(BasePrefixCache):
                 insert_result=result,
                 insert_params=cleanup_params,
             )
+
+        # Only a fresh suffix of an already cached prompt is eligible. Reusing
+        # any generated rows promotes the hit through normal window refresh.
+        if (
+            self._cold_output_eviction
+            and is_finished
+            and page_aligned_len > len(req.origin_input_ids)
+            and result.prefix_len == len(prompt_key) == insert_params.prev_prefix_len
+            and not result.swa_branch_inserted
+            and req.session_id is None
+            and req.bidir_prefix_len < 0
+            and not req.priority
+        ):
+            from sglang.srt.managers.req_types import FINISH_ABORT
+
+            if not isinstance(req.finished_reason, FINISH_ABORT):
+                self.tree_core.demote_window_suffix(
+                    new_last_node,
+                    page_aligned_len - len(req.origin_input_ids),
+                    self.component_of(TREE_WINDOW).sliding_window_size + self.page_size,
+                )
 
         if (
             is_finished

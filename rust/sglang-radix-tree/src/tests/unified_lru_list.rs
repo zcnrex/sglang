@@ -16,6 +16,20 @@ fn fresh_list_reads_are_empty() {
 }
 
 #[test]
+fn reset_node_lru_preserves_membership_and_allows_promotion() {
+    let mut list = UnifiedLRUList::new(ValueSlotIdx::device(FULL));
+    for n in 1..=3 {
+        list.insert_mru(NodeIdx_(n));
+    }
+    list.reset_node_lru(NodeIdx_(2));
+    list.reset_node_lru(NodeIdx_(2));
+    assert_eq!(order(&list), vec![NodeIdx_(3), NodeIdx_(1), NodeIdx_(2)]);
+    list.reset_node_mru(NodeIdx_(2));
+    assert_eq!(order(&list), vec![NodeIdx_(2), NodeIdx_(3), NodeIdx_(1)]);
+    list.validate();
+}
+
+#[test]
 fn insert_mru_orders_most_recent_first() {
     let mut list = UnifiedLRUList::new(ValueSlotIdx::device(FULL));
     list.insert_mru(NodeIdx_(10));
