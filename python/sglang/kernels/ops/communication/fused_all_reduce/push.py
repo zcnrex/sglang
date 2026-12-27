@@ -421,9 +421,11 @@ def moe_finalize_all_reduce_norm(
     eps: float,
     *,
     cluster_size: int,
+    two_shot: bool = False,
 ) -> torch.Tensor:
     """``out = rmsnorm(allreduce(finalize))`` on every row of ``out`` viewed as ``[-1, H]``, ``H`` the norm weight's
-    size; top-k from ``expert_weights``."""
+    size; top-k from ``expert_weights``. The optional two-shot reduction assigns
+    rows to ranks and preserves the one-shot result on the return hop."""
     hidden_size = norm_weight.shape[0]
     _module(
         "rms_norm",
@@ -433,6 +435,7 @@ def moe_finalize_all_reduce_norm(
         cluster_size,
         expert_weights.shape[1],
         expert_weights.dtype,
+        two_shot,
     ).run(
         comm,
         out.view(-1, hidden_size),

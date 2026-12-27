@@ -28,7 +28,8 @@ template <
     uint32_t kClusterSize,
     bool kUsePDL,
     uint32_t kTopK,
-    typename WeightT>
+    typename WeightT,
+    bool kTwoShot = false>
 void moe_finalize_all_reduce_norm(
     CommunicatorRef comm,
     TensorView out,
@@ -37,13 +38,14 @@ void moe_finalize_all_reduce_norm(
     TensorView expert_weights,
     TensorView norm_weight,
     float eps) {
-  using Launcher = PushLauncher<kWorldSize, kHiddenSize, kClusterSize, kUsePDL, /*kTwoShot=*/false>;
+  using Launcher = PushLauncher<kWorldSize, kHiddenSize, kClusterSize, kUsePDL, kTwoShot>;
   using Pro = FinalizeSum<kHiddenSize, kTopK, WeightT, SharedExpertMode::NONE>;
   using Epi = RMSNorm<kHiddenSize>;
   CallShape shape;
   const auto pro = Pro::make_params(shape, gemm2_out, expanded_idx_to_permuted_idx, expert_weights, {}, {});
   const auto epi = Epi::make_params(shape, out, norm_weight, eps);
-  Launcher::template launch<ONE_WAVE | TRIGGER_AFTER_PUSH, Pro, Epi>(comm, shape, pro, epi);
+  constexpr uint32_t flags = kTwoShot ? PRESERVE_ZERO : (ONE_WAVE | TRIGGER_AFTER_PUSH);
+  Launcher::template launch<flags, Pro, Epi>(comm, shape, pro, epi);
 }
 
 }  // namespace sglang::host::distributed::push

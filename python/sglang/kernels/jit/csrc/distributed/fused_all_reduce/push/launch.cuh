@@ -20,7 +20,7 @@ namespace sglang::host::distributed::push {
 
 using namespace sglang::device::distributed::push;
 
-// How an entry compiles its 1-shot kernel: bit flags, or-ed into the `kFlags` template argument.
+// Compile-time options for the push kernel.
 enum LaunchFlags : uint32_t {
   EMPTY_FLAG = 0,
   // Release the dependent grid right after the push (Kimi K3); otherwise after the epilogue.
@@ -31,10 +31,11 @@ enum LaunchFlags : uint32_t {
   // Push with one multicast store to the plane's multicast VA instead of one unicast store per rank (the host picks
   // this instantiation when the plane has a multicast VA).
   MULTICAST = 4,
+  // Preserve the owner's reduced BF16 zero bits on the return hop (2-shot only).
+  PRESERVE_ZERO = 8,
 };
 
-// Geometry, workspace and launch of the 1-shot kernel, or with `kTwoShot` the 2-shot kernel (which ignores
-// `kFlags`), for one (world size, hidden, cluster size, PDL).
+// Geometry, workspace and launch for one (world size, hidden, cluster size, PDL).
 template <uint32_t kWorldSize, uint32_t kHiddenSize, uint32_t kClusterSize, bool kUsePDL, bool kTwoShot>
 struct PushLauncher {
   template <uint32_t kFlags, Prologue PrologueT, Epilogue EpilogueT>
@@ -62,6 +63,7 @@ struct PushLauncher {
       LaunchKernel(grid, Tile::kNumThreads, device).enable_pdl(kUsePDL)(kernel, params);
     };
     if constexpr (kTwoShot) {
+      constexpr bool kPreserveZero = kFlags & PRESERVE_ZERO;
       constexpr auto kernel = fused_all_reduce_2shot<
           kWorldSize,
           kHiddenSize,
@@ -71,7 +73,8 @@ struct PushLauncher {
           /*kMulticast=*/false,
           /*kOccupancy=*/0,
           PrologueT,
-          EpilogueT>;
+          EpilogueT,
+          kPreserveZero>;
       launch(kernel);
     } else {
       constexpr bool kTriggerAfterPush = kFlags & TRIGGER_AFTER_PUSH;

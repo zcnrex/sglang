@@ -1,12 +1,14 @@
 #pragma once
 
 #include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/vec.cuh>
 
 #include <sgl_kernel/distributed/communicator.cuh>
 #include <sgl_kernel/distributed/push/epilogue/common.cuh>
 #include <sgl_kernel/distributed/push/port.cuh>
 #include <sgl_kernel/distributed/push/prologue/common.cuh>
 
+#include <bit>
 #include <cstdint>
 
 /// The fused all-reduce kernels, one row per cluster: 1-shot push and 2-shot push. A caller instantiates them with
@@ -87,6 +89,50 @@ AR_PUSH void fused_all_reduce_1shot(const __grid_constant__ PushParams<kWorldSiz
   epoch.commit(blockIdx.x * kClusterSize + blockIdx.y, gridDim.x * kClusterSize);
 }
 
+// A return push maps an all-zero word to kNegZero, which can also be a genuine reduced word. Send tags for
+// either case so receivers can recover the exact bits of the owner's sum. Both tag values must be nonzero.
+struct ReturnZeroTags {
+  using Vec = VecStorage<bf16_t>;
+  using Lamport = VecLamport<bf16_t>;
+  using Words = AlignedStorage<Lamport::Packed, Lamport::kNumPacked>;
+  static constexpr uint32_t kZero = 1;
+  static constexpr uint32_t kKeep = 2;
+
+  SGL_DEVICE static bool encode(const Vec& sum, Vec& tags) {
+    const auto words = std::bit_cast<Words>(sum);
+    Words codes;
+    bool send_tags = false;
+#pragma unroll
+    for (uint32_t i = 0; i < Lamport::kNumPacked; ++i) {
+      const auto word = words.data[i];
+      send_tags |= word == 0 || word == Lamport::kNegZero;
+      codes.data[i] = word == 0 ? kZero : kKeep;
+    }
+    tags = std::bit_cast<Vec>(codes);
+    return send_tags;
+  }
+
+  SGL_DEVICE static bool needed(const Vec& received) {
+    const auto words = std::bit_cast<Words>(received);
+    bool found = false;
+#pragma unroll
+    for (uint32_t i = 0; i < Lamport::kNumPacked; ++i) {
+      found |= words.data[i] == Lamport::kNegZero;
+    }
+    return found;
+  }
+
+  SGL_DEVICE static Vec restore(const Vec& received, const Vec& tags) {
+    auto words = std::bit_cast<Words>(received);
+    const auto codes = std::bit_cast<Words>(tags);
+#pragma unroll
+    for (uint32_t i = 0; i < Lamport::kNumPacked; ++i) {
+      if (codes.data[i] == kZero) words.data[i] = 0;
+    }
+    return std::bit_cast<Vec>(words);
+  }
+};
+
 // The 2-shot kernel: grid and parameters as the 1-shot kernel's, the dependent grid released after the epilogue.
 // Its rows exceed one wave, so it keeps the default launch bounds.
 template <
@@ -98,7 +144,8 @@ template <
     bool kMulticast,
     uint32_t kOccupancy,
     Prologue PrologueT,
-    Epilogue EpilogueT>
+    Epilogue EpilogueT,
+    bool kPreserveZero = false>
 AR_PUSH void fused_all_reduce_2shot(const __grid_constant__ PushParams<kWorldSize, PrologueT, EpilogueT> p) {
   using Tile = RowTile<kHiddenSize, kClusterSize>;
   __shared__ typename EpilogueT::template Smem<kClusterSize, Tile::kNumWarps> smem;
@@ -118,19 +165,34 @@ AR_PUSH void fused_all_reduce_2shot(const __grid_constant__ PushParams<kWorldSiz
   port.store(owner, vid, partial);
   const auto epilogue = EpilogueT{p.epilogue, row, col, vid};
 
-  // owner: every rank's partial, summed in rank order and rounded to bf16, returned to the other ranks with the -0
-  // remap they receive, so every rank runs the epilogue on the same bits; others: the owner's sum
+  // Only the owner receives partials for this vid. On each other rank the reply uses slot owner, leaving
+  // the next slot free for optional tags. Both slots are polled independently and reset before epoch commit.
   const auto poll = PollPort<bf16_t, kWorldSize>{p.ws.workspaces[p.rank] + epoch.slot_offset(), p.ws.slot_bytes};
+  [[maybe_unused]] const auto tag_slot = (owner + 1) % kWorldSize;
+  [[maybe_unused]] bool received_tags = false;
   VecStorage<bf16_t> x;
   if (is_owner) {
     x = poll.wait_reduce(vid);
-    VecLamport<bf16_t>::clear_pos_zero(x.data());
+    if constexpr (kPreserveZero) {
+      VecStorage<bf16_t> tags;
+      if (ReturnZeroTags::encode(x, tags)) {
+        const auto tag_port = PushPort<bf16_t, kWorldSize>{p.ws.workspaces.data(), epoch.slot_offset(tag_slot)};
+        tag_port.store_except(owner, vid, tags);
+      }
+    } else {
+      // Match the zero remap the other ranks receive from port.store.
+      VecLamport<bf16_t>::clear_pos_zero(x.data());
+    }
 #pragma unroll
     for (uint32_t i = 1; i < kWorldSize; ++i) {  // rank-rotated order: measured faster than 0..W-1 on GB300 at 4 ranks
       port.store((p.rank + i) % kWorldSize, vid, x);
     }
   } else {
     x = poll.wait(owner, vid);
+    if constexpr (kPreserveZero) {
+      received_tags = ReturnZeroTags::needed(x);
+      if (received_tags) x = ReturnZeroTags::restore(x, poll.wait(tag_slot, vid));
+    }
   }
 
   epilogue.store(x, smem);
@@ -141,6 +203,9 @@ AR_PUSH void fused_all_reduce_2shot(const __grid_constant__ PushParams<kWorldSiz
     poll.reset(vid);
   } else {
     poll.reset(owner, vid);
+    if constexpr (kPreserveZero) {
+      if (received_tags) poll.reset(tag_slot, vid);
+    }
   }
   __syncthreads();
   epoch.commit(blockIdx.x * kClusterSize + blockIdx.y, gridDim.x * kClusterSize);

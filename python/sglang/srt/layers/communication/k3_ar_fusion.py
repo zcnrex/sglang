@@ -786,7 +786,7 @@ def moe_finalize_all_reduce_norm(
     norm_weight: torch.Tensor,
     eps: float = 1e-6,
 ) -> torch.Tensor:
-    """Deferred MoE finalize fused into the 1-shot push AR + RMSNorm; ``out`` is
+    """Deferred MoE finalize fused into the push AR + RMSNorm; ``out`` is
     output-only. Caller checked :func:`moe_finalize_all_reduce_norm_fits`."""
     state = _get_state()
     assert state is not None
@@ -814,6 +814,7 @@ def _k3_push_moe_finalize_all_reduce_norm(
     norm_weight: torch.Tensor,
     eps: float,
 ) -> None:
+    min_rows = envs.SGLANG_K3_MOE_FINALIZE_TWO_SHOT_MIN_ROWS.get()
     fused_all_reduce.push.moe_finalize_all_reduce_norm(
         kimi_k3_comm.get_comm(world_size),
         out,
@@ -823,4 +824,5 @@ def _k3_push_moe_finalize_all_reduce_norm(
         norm_weight,
         eps,
         cluster_size=ar_fusion.get_cluster_size(norm_weight.shape[0]),
+        two_shot=world_size == 8 and 0 < min_rows <= expert_weights.shape[0],
     )
