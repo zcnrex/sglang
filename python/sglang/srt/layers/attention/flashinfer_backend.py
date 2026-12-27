@@ -178,6 +178,7 @@ class ErgoPrefillPlan:
 
     _logged = False
     _logged_split = False
+    _logged_mixed = False
 
     slots: torch.Tensor
     spans: tuple[tuple[int, int], ...]
@@ -189,6 +190,7 @@ class ErgoPrefillPlan:
     max_kv: int
     num_splits: int = 0
     split_prefix: bool = False
+    mixed_prefill: bool = False
 
     @classmethod
     def prepare(cls, batch, slots, scratch, qo_indptr, prefix_indptr):
@@ -209,7 +211,7 @@ class ErgoPrefillPlan:
             or bs < 1
             or len(prefix) != bs
             or len(extend) != bs
-            or min(extend) < 64
+            or min(extend) < 1
             or sum(extend) > 8192
         ):
             return None
@@ -217,6 +219,30 @@ class ErgoPrefillPlan:
         # second 8K chunk. Shorter extensions need a longer cached prefix.
         spans = tuple(zip(prefix, extend, strict=True))
         n_prefix, n_q = sum(prefix), sum(extend)
+        # A large chunk and one short suffix need different FA4 schedules.
+        # Restrict the exception to the usual minimum suffix length to this
+        # exact pair. Preserve the existing packed path when not eligible.
+        mixed = (
+            bs == 2
+            and min(extend) <= 1024
+            and max(extend) >= 6108
+            and min(prefix) >= 90_000
+            and all(p >= 98_304 for p, n in spans if n >= 6108)
+            and envs.SGLANG_OPT_ERGO_MIXED_PREFILL.get()
+            and slots.ndim == 1
+            and slots.dtype == torch.int32
+            and slots.is_contiguous()
+            and scratch.ndim == 4
+            and scratch.size(0) == 2
+            and scratch.shape[2:] == (1, 128)
+            and scratch.dtype == torch.bfloat16
+            and scratch.is_contiguous()
+            and slots.device == scratch.device
+            and cls._supports_mixed_device(scratch)
+            and cls._can_split_prefix()
+        )
+        if min(extend) < 64 and not mixed:
+            return None
         # A short suffix in a packed batch otherwise sends the entire batch
         # through paged attention. Only widen dispatch with long-context peers.
         packed = 2 <= bs <= 3 and max(prefix) >= 90_000
@@ -258,12 +284,7 @@ class ErgoPrefillPlan:
             bs == 1
             and n_prefix >= 98_304
             and 6108 <= n_q <= 8192
-            and envs.SGLANG_OPT_ERGO_FA4_SPLIT_PREFIX.get()
-            and not torch.compiler.is_compiling()
-            and not is_in_prefill_graph_scope()
-            and not is_in_tc_piecewise_cuda_graph()
-            and not torch.cuda.is_current_stream_capturing()
-            and cls._supports_two_cta()
+            and cls._can_split_prefix()
         )
         return cls(
             slots[:n_prefix],
@@ -276,6 +297,25 @@ class ErgoPrefillPlan:
             max(p + n for p, n in spans),
             num_splits=6 if split_kv else 0,
             split_prefix=split_prefix,
+            mixed_prefill=mixed,
+        )
+
+    @classmethod
+    def _can_split_prefix(cls) -> bool:
+        return (
+            envs.SGLANG_OPT_ERGO_FA4_SPLIT_PREFIX.get()
+            and not torch.compiler.is_compiling()
+            and not is_in_prefill_graph_scope()
+            and not is_in_tc_piecewise_cuda_graph()
+            and not torch.cuda.is_current_stream_capturing()
+            and cls._supports_two_cta()
+        )
+
+    @staticmethod
+    def _supports_mixed_device(scratch: torch.Tensor) -> bool:
+        return scratch.is_cuda and torch.cuda.get_device_capability(scratch.device) == (
+            10,
+            3,
         )
 
     @staticmethod
@@ -307,6 +347,18 @@ class ErgoPrefillPlan:
             and v is not None
             and k.dtype == v.dtype == torch.bfloat16
             and k.shape == v.shape == (self.query_rows, 1, 128)
+            and (
+                not self.mixed_prefill
+                or (
+                    q.shape[1:] in ((8, 128), (1024,))
+                    and q.is_contiguous()
+                    and len(kv_cache) == 2
+                    and all(
+                        t.device == self.scratch.device for t in (q, k, v, *kv_cache)
+                    )
+                    and all(t.stride(-1) == 1 and t.stride(0) >= 128 for t in (k, v))
+                )
+            )
             and all(
                 t.dtype == torch.float8_e4m3fn
                 and t.shape[1:] == (1, 128)
@@ -322,6 +374,8 @@ class ErgoPrefillPlan:
         )
         from sglang.kernels.ops.kvcache.gather_fp8_prefix import gather_fp8_prefix
 
+        if self.mixed_prefill:
+            return self._forward_mixed(q.view(-1, 8, 128), k, v, kv_cache, scale)
         k_all, v_all = self.scratch.unbind()
         if self.split_prefix:
             gather_fp8_prefix(*kv_cache, self.slots, k_all, v_all)
@@ -355,6 +409,44 @@ class ErgoPrefillPlan:
             causal=True,
             num_splits=self.num_splits,
         )
+
+    def _forward_mixed(self, q, k, v, kv_cache, scale):
+        from sglang.kernels.ops.attention.flash_attn.cute import flash_attn_func
+        from sglang.kernels.ops.kvcache.gather_fp8_prefix import gather_fp8_prefix
+
+        # Prefix slots exclude new rows. Scratch includes both, in request
+        # order, with the long chunk's tail unused by its split attention.
+        outputs = []
+        p = i = 0
+        for prefix, count in self.spans:
+            rows = slice(i, i + count)
+            start = p + i
+            keys, values = self.scratch[:, start : start + prefix + count].unbind()
+            gather_fp8_prefix(*kv_cache, self.slots[p : p + prefix], keys, values)
+            if count == self.max_q:
+                out = self._forward_split_prefix(
+                    q[rows], keys[:prefix], values[:prefix], k[rows], v[rows], scale
+                )
+            else:
+                keys[prefix:].copy_(k[rows])
+                values[prefix:].copy_(v[rows])
+                fixed, _ = flash_attn_func(
+                    q[rows].unsqueeze(0),
+                    keys.unsqueeze(0),
+                    values.unsqueeze(0),
+                    softmax_scale=scale,
+                    causal=True,
+                    num_splits=0,
+                    pack_gqa=True,
+                )
+                out = fixed[0]
+            outputs.append(out)
+            p += prefix
+            i += count
+        if not ErgoPrefillPlan._logged_mixed:
+            logger.info("Ergo FA4 mixed prefill dispatched")
+            ErgoPrefillPlan._logged_mixed = True
+        return torch.cat(outputs, dim=0)
 
     @staticmethod
     def _forward_split_prefix(q, prefix_k, prefix_v, k, v, scale):
