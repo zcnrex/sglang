@@ -862,6 +862,13 @@ class DefaultModelLoader(BaseModelLoader):
                                 for name in shard_to_names[shard_name]
                             ):
                                 kept.append(path)
+                            elif any(
+                                not source.is_unused_weight(name)
+                                for name in read_safetensors_tensor_names([path])
+                            ):
+                                # Confirm against the shard header before dropping in
+                                # case the index omits a required tensor.
+                                kept.append(path)
                         else:
                             unindexed.append(path)
                     if unindexed:

@@ -98,10 +98,26 @@ def _should_fuse_qkv_a_proj(
             return False
     q_prefix = add_prefix("q_a_proj", prefix)
     kv_prefix = add_prefix("kv_a_proj_with_mqa", prefix)
-    is_skipped = getattr(quant_config, "is_layer_skipped", None)
-    if callable(is_skipped) and is_skipped(q_prefix) != is_skipped(kv_prefix):
-        return False
-    return True
+    from sglang.srt.layers.quantization.fp8 import Fp8Config
+    from sglang.srt.layers.quantization.humming import HummingConfig
+    from sglang.srt.layers.quantization.utils import is_layer_skipped
+
+    if isinstance(quant_config, Fp8Config):
+        return is_layer_skipped(
+            q_prefix,
+            quant_config.ignored_layers,
+            fused_mapping=quant_config.packed_modules_mapping,
+        ) == is_layer_skipped(
+            kv_prefix,
+            quant_config.ignored_layers,
+            fused_mapping=quant_config.packed_modules_mapping,
+        )
+    if type(quant_config) is HummingConfig:
+        return quant_config.is_layer_skipped(
+            quant_config.full_config, q_prefix
+        ) == quant_config.is_layer_skipped(quant_config.full_config, kv_prefix)
+    # Fall back to unfused when per-layer skip compatibility is unknown.
+    return False
 
 
 class MiniCPM3AttentionMLA(nn.Module):
