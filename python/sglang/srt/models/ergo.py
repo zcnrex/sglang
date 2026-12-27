@@ -52,6 +52,7 @@ from sglang.srt.layers.moe.ergo_mega_moe import (
     allocate_ergo_mega_moe_buffer,
     check_ergo_mega_moe_parallelism,
     forward_ergo_mega_moe,
+    get_ergo_mega_moe_buffer,
     use_ergo_mega_moe,
 )
 from sglang.srt.layers.moe.ergo_persistent_experts import (
@@ -69,7 +70,10 @@ from sglang.srt.layers.moe.host_backed_experts import (
     resolve_ergo_host_backed_plan,
     validate_host_memory_for_experts,
 )
-from sglang.srt.layers.moe.mega_moe import MEGA_MOE_ONLINE_UPDATE_ERROR_DEEPEP_V2
+from sglang.srt.layers.moe.mega_moe import (
+    MEGA_MOE_ONLINE_UPDATE_ERROR_DEEPEP_V2,
+    mega_moe_uses_fp8_combine,
+)
 from sglang.srt.layers.moe.token_dispatcher.base import (
     CombineInput,
     DispatchOutput,
@@ -78,7 +82,11 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
 )
 from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2CombineInput
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
-from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
+from sglang.srt.layers.moe.topk import (
+    TopK,
+    TopKOutputFormat,
+    select_experts_hooks_enabled,
+)
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_backend
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.fp8_utils import mxfp8_group_quantize
@@ -100,10 +108,16 @@ from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.forward_context import (
+    get_attn_backend,
+    get_forward_context,
+    has_forward_context,
+)
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    BreakableCUDAGraphCapture,
     eager_on_graph,
+    get_breakable_capture_recorder,
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
@@ -111,6 +125,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.cont
 )
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_full_prefill_graph,
     is_in_prefill_graph_scope,
 )
 from sglang.srt.runtime_context import get_buffer, get_forward, get_parallel, get_stream
@@ -1050,6 +1065,101 @@ class ErgoDenseFeedForward(nn.Module):
         return output
 
 
+_PREFILL_ROUTE_ROWS = frozenset((128, 256, 384, 512, 768, 1024, 1536, 1792))
+
+
+def _route_capture_segment():
+    # The breakable scope also covers warmup and eager replay callbacks.
+    # Only a live CUDA segment can own the fork and join.
+    capture = get_breakable_capture_recorder()
+    if (
+        isinstance(capture, BreakableCUDAGraphCapture)
+        and getattr(capture, "_stream", None) == torch.cuda.current_stream()
+    ):
+        return getattr(capture, "_current_graph", None)
+    return None
+
+
+def _can_overlap_prefill_route(
+    layer: ErgoMoEFeedForward, hidden: torch.Tensor, batch: ForwardBatch
+) -> bool:
+    if not (
+        layer.use_mega_moe
+        and layer.shard_shared_expert
+        and hidden.is_cuda
+        and hidden.is_contiguous()
+        and hidden.dtype == torch.bfloat16
+        and hidden.shape[0] in _PREFILL_ROUTE_ROWS
+        and hidden.shape[1:] == (8192,)
+        and current_arch().is_sm(10, 3)
+        and is_in_prefill_graph_scope()
+        and not is_in_full_prefill_graph()
+        and torch.cuda.is_current_stream_capturing()
+        and layer.route_stream.device == hidden.device
+        and layer.route_stream != torch.cuda.current_stream()
+        and not get_forward().sp_active
+        and not batch.attn_tp_sequence_sharded
+        and batch.attn_cp_metadata is None
+        and has_forward_context()
+    ):
+        return False
+    # Routing resolves the live padding bound on the side stream. Only the
+    # runner's direct read of the static batch scalar is safe there.
+    ctx = get_forward_context()
+    bound = ctx.moe_num_token_non_padded
+    if (
+        ctx.tbo_parent_token_range is not None
+        or getattr(bound, "__self__", None) is not batch
+        or getattr(bound, "__func__", None) is not ForwardBatch.moe_num_token_non_padded
+        or batch.num_token_non_padded is None
+        or batch.num_token_non_padded.device != hidden.device
+        or batch.num_token_non_padded.numel() != 1
+    ):
+        return False
+    p = get_parallel()
+    up, down, router = layer.shared_up_proj, layer.shared_down_proj, layer.topk_router
+    if not (
+        p.attn_tp_size == p.moe_ep_size == p.shared_experts_tp_size == 8
+        and p.attn_tp_rank == p.moe_ep_rank
+        and type(up) is _lin.ColumnParallelLinear
+        and type(down) is _lin.RowParallelLinear
+        and up.tp_group is down.tp_group is p.attn_tp_group
+        and down.reduce_results
+        and type(up.quant_method) is type(down.quant_method) is UnquantizedLinearMethod
+        and up.weight.shape == (1024, 8192)
+        and down.weight.shape == (8192, 1024)
+        and up.weight.dtype == down.weight.dtype == hidden.dtype
+        and type(router) is TopK
+        and getattr(layer.compute_router_logits, "__func__", None)
+        is ErgoMoEFeedForward.compute_router_logits
+        and router.topk_config.top_k == 8
+        and router.topk_config.custom_routing_function is None
+        and router.topk_config._sigmoid_pad_mask_eligible
+        and not select_experts_hooks_enabled(router.topk_config)
+        and not mega_moe_uses_fp8_combine()
+    ):
+        return False
+    if (
+        nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+        or any(
+            m._forward_hooks or m._forward_pre_hooks or "forward" in vars(m)
+            for m in (up, down, router)
+        )
+    ):
+        return False
+    experts = layer.experts
+    buf = get_ergo_mega_moe_buffer(layer)
+    return (
+        experts.num_experts == 256
+        and experts.top_k == 8
+        and experts.intermediate_size_per_partition == 4096
+        and buf.mma_type == "fp8xfp4"
+        and buf.gathered_y.dtype == hidden.dtype
+        and buf.num_max_tokens_per_rank >= hidden.shape[0] // 8
+    )
+
+
 class ErgoMoEFeedForward(nn.Module):
     dp_allreduce_ep: bool = False
     use_mega_moe: bool = False
@@ -1264,6 +1374,7 @@ class ErgoMoEFeedForward(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         combine_shared = self._should_combine_shared(hidden_states, forward_batch)
         route_ready = None
+        segment = None
         if (
             self.route_stream is not None
             and hidden_states.shape[0] > 0
@@ -1278,6 +1389,18 @@ class ErgoMoEFeedForward(nn.Module):
             # Fork after the previous layer has finished with the symmetric
             # buffer, before the shared projections and their TP all-reduce.
             route_ready = torch.cuda.current_stream().record_event()
+        elif (
+            self.route_stream is not None
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and not torch.compiler.is_compiling()
+            and envs.SGLANG_OPT_ERGO_PREFILL_ROUTE_OVERLAP.get()
+            and is_in_breakable_cuda_graph()
+        ):
+            segment = _route_capture_segment()
+            if segment is not None and _can_overlap_prefill_route(
+                self, hidden_states, forward_batch
+            ):
+                route_ready = torch.cuda.current_stream().record_event()
         if hidden_states.shape[0] == 0:
             shared = hidden_states
         else:
@@ -1286,6 +1409,10 @@ class ErgoMoEFeedForward(nn.Module):
                 relu2(shared, fast_math=False), skip_all_reduce=combine_shared
             )
         if self.use_mega_moe:
+            # Never wait on an event from a previous segment. The route
+            # stream joins the main stream before distributed MegaMoE.
+            if segment is not None and segment is not _route_capture_segment():
+                route_ready = None
             routed = forward_ergo_mega_moe(
                 self,
                 hidden_states,

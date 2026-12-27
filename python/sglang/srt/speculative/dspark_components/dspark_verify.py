@@ -1387,6 +1387,7 @@ def _normalize_draft_logits(
         logits=logits.reshape(bs * gamma_rows, vocab),
         temperatures=temperatures,
         rows_per_request=gamma_rows,
+        ordered_draft=envs.SGLANG_OPT_DSPARK_ORDERED_SOFTMAX.get(),
     ).view(bs, gamma_rows, vocab)
     expect(_VERIFY_DRAFT_PROBS, draft_probs)
     return draft_probs

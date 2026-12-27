@@ -700,6 +700,8 @@ class Envs:
     SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS = EnvInt(36_000_000)
     # Normalize only the requests owned by this rank in split acceptance.
     SGLANG_OPT_DSPARK_SPLIT_DRAFT_SOFTMAX = EnvBool(False)
+    # Parallelize the draft vocabulary tiles while preserving FP32 sum order.
+    SGLANG_OPT_DSPARK_ORDERED_SOFTMAX = EnvBool(False)
     # Skip the unused full-context FlashInfer plan for all-window DSpark drafts.
     SGLANG_OPT_DSPARK_WINDOW_ONLY = EnvBool(False)
     SGLANG_DSPARK_ENABLE_MULTI_STREAM = EnvBool(True)
@@ -1998,6 +2000,8 @@ class Envs:
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
     # Overlap Ergo's local MegaMoE routing with its sharded shared expert.
     SGLANG_OPT_ERGO_MOE_OVERLAP = EnvBool(False)
+    # Overlap routing with the shared expert in short Ergo prefill graphs.
+    SGLANG_OPT_ERGO_PREFILL_ROUTE_OVERLAP = EnvBool(False)
     # Keep prefill MoE outputs on the TP ranks that own their token rows.
     SGLANG_OPT_ERGO_PREFILL_OWNER = EnvBool(False)
     # Project DSpark context on local Ergo prefill shards before gathering.
