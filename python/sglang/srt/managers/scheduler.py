@@ -5716,47 +5716,63 @@ class Scheduler(
                 return None, running_batch
             prefill_delayer_single_pass = None
 
-        adder = self._create_prefill_adder(
-            running_batch=running_batch,
-            prefill_delayer_single_pass=prefill_delayer_single_pass,
-        )
-        # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
         if resumed_req is not None:
             resumed_req.init_next_round_input()
-            chunk_tokens = adder.chunk_budget(resumed_req)
-            if adder.has_chunk_budget:
-                chunk_tokens = self.schedule_planner.next_chunk_tokens(
-                    resumed_req,
-                    self.waiting_queue,
-                    chunk_tokens,
-                    self.page_size,
-                    processed_tokens=self.processed_tokens_counter,
-                )
-            if (
-                adder.add_chunked_req(
-                    resumed_req, chunk_tokens, self.truncation_align_size
-                )
-                is None
-            ):
-                # Its last chunk is in this batch.
-                move([resumed_req], self.prefill_launched_reqs)
-
-        running_loras = (
-            self._prefill_running_loras(adder=adder, running_batch=running_batch)
-            if self.enable_lora
-            else None
-        )
-        with self.tree_cache.prefill_scan(
-            adder.memory_budget, num_candidates=len(self.waiting_queue)
-        ) as scan:
-            self._scan_waiting_queue(
-                adder=adder,
+        for allow_mixed in (True, False):
+            adder = self._create_prefill_adder(
                 running_batch=running_batch,
-                scan=scan,
-                waiting_held_rows=waiting_held_rows,
-                running_loras=running_loras,
+                prefill_delayer_single_pass=prefill_delayer_single_pass,
+                allow_mixed=allow_mixed,
             )
+            # The request between two chunks: in chunked_reqs, not in waiting_queue.
+            if resumed_req is not None:
+                chunk_tokens = adder.chunk_budget(resumed_req)
+                if adder.has_chunk_budget:
+                    chunk_tokens = self.schedule_planner.next_chunk_tokens(
+                        resumed_req,
+                        self.waiting_queue,
+                        chunk_tokens,
+                        self.page_size,
+                        processed_tokens=self.processed_tokens_counter,
+                    )
+                if (
+                    adder.add_chunked_req(
+                        resumed_req, chunk_tokens, self.truncation_align_size
+                    )
+                    is None
+                ):
+                    # Its last chunk is in this batch.
+                    move([resumed_req], self.prefill_launched_reqs)
+
+            running_loras = (
+                self._prefill_running_loras(adder=adder, running_batch=running_batch)
+                if self.enable_lora
+                else None
+            )
+            with self.tree_cache.prefill_scan(
+                adder.memory_budget, num_candidates=len(self.waiting_queue)
+            ) as scan:
+                self._scan_waiting_queue(
+                    adder=adder,
+                    running_batch=running_batch,
+                    scan=scan,
+                    waiting_held_rows=waiting_held_rows,
+                    running_loras=running_loras,
+                )
+            # Retry unmixed when the verify reservation exhausted the chunk budget.
+            if not (
+                allow_mixed
+                and self.is_mixed_chunk
+                and self.verify_merged_mixed
+                and not running_batch.is_empty()
+                and not adder.can_run_list
+                and (
+                    (resumed_req is None and adder.budget_state() == AddReqResult.OTHER)
+                    or (resumed_req is not None and adder.chunked_req_waits)
+                )
+            ):
+                break
 
         return self._finish_prefill_batch(
             adder=adder,
@@ -5830,6 +5846,7 @@ class Scheduler(
         *,
         running_batch: ScheduleBatch,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
+        allow_mixed: bool = True,
     ) -> PrefillAdder:
         # Determine chunked_prefill_size for this batch
         chunked_prefill_size = self.chunked_prefill_size
@@ -5841,7 +5858,8 @@ class Scheduler(
         max_prefill_tokens = self.max_prefill_tokens
         num_mixed_decode_tokens = (
             len(running_batch.reqs) * self.mixed_tokens_per_running_row
-            if self.is_mixed_chunk
+            if allow_mixed
+            and self.is_mixed_chunk
             and (
                 not self.verify_merged_mixed
                 or (
@@ -7332,6 +7350,11 @@ class Scheduler(
             self.total_prefill_steps += 1
         else:
             batch_size = len(batch.reqs)
+            if is_mixed_spec:
+                # Exclude non-generating prefill rows (incl. batch.chunked_req).
+                batch_size = max(batch_size - batch.mixed_num_prefill_rows, 0)
+            elif batch.chunked_req is not None and batch.chunked_req in batch.reqs:
+                batch_size = max(batch_size - 1, 0)
             _accumulate_decode_moment(
                 self.decode_moment_totals,
                 batch_size,

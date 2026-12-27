@@ -771,21 +771,39 @@ class FutureMap:
         n = batch.mixed_num_prefill_rows
         if batch.forward_mode.is_mixed() and n is not None:
             # Verify-merged mixed step: only the running (tail) rows have a
-            # relayed length. Their exact committed lengths stay on the device
-            # (the worker builds positions from them, no D2H); the host mirror
-            # takes an upper bound, as kv_committed_len lags by at most one
-            # verify of W tokens. Prefill rows keep their scheduled lengths.
-            width = int(get_spec().speculative_num_draft_tokens)
+            # relayed length. Keep their exact committed lengths on the device;
+            # resolve exact host tail lengths when the backend requires them,
+            # otherwise use the upper bound [p + width] (with seq_lens_sum=None
+            # so host-length consumers know it is not exact).
             batch.seq_lens = torch.cat([batch.seq_lens[:n], self.new_seq_lens_buf[fi]])
             head_cpu = torch.tensor(
                 [p + e for p, e in zip(batch.prefix_lens[:n], batch.extend_lens[:n])],
                 dtype=torch.int64,
             )
-            tail_cpu = torch.tensor(
-                [p + width for p in batch.prefix_lens[n:]], dtype=torch.int64
-            )
-            batch.seq_lens_cpu = torch.cat([head_cpu, tail_cpu])
-            batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+            if self.needs_cpu_seq_lens:
+                if self.fwd_prepare_d2h_stream is None or self.publish_ready is None:
+                    tail_cpu = self.new_seq_lens_buf[fi].cpu().to(torch.int64)
+                else:
+                    self.fwd_prepare_d2h_stream.wait_event(self.publish_ready)
+                    with torch.get_device_module(self.device).stream(
+                        self.fwd_prepare_d2h_stream
+                    ):
+                        self.new_seq_lens_cpu_pinned.copy_(
+                            self.new_seq_lens_buf, non_blocking=True
+                        )
+                    self.fwd_prepare_d2h_stream.synchronize()
+                    tail_cpu = self.new_seq_lens_cpu_pinned[
+                        batch.req_pool_indices_cpu[n:]
+                    ].to(torch.int64)
+                batch.seq_lens_cpu = torch.cat([head_cpu, tail_cpu])
+                batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+            else:
+                width = int(get_spec().speculative_num_draft_tokens)
+                tail_cpu = torch.tensor(
+                    [p + width for p in batch.prefix_lens[n:]], dtype=torch.int64
+                )
+                batch.seq_lens_cpu = torch.cat([head_cpu, tail_cpu])
+                batch.seq_lens_sum = None
             return
         if self._gathers_bonus_with_seq_lens(batch):
             batch.seq_lens, bonus_tokens = gather_seq_lens_and_bonus(

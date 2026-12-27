@@ -1926,11 +1926,17 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         copies the whole pool.
         """
         seq_lens_cpu = forward_batch.seq_lens_cpu
-        if (
+        if forward_batch.mixed_num_prefill_tokens is not None:
+            # Verify-merged mixed steps keep only upper-bound host lengths for
+            # tail rows; read exact lengths from device to match num_pages.
+            seq_lens_cpu = metadata.cache_seqlens_int32.cpu().to(torch.int64)
+        elif (
             forward_batch.seq_lens_sum is None
             or seq_lens_cpu is None
             or seq_lens_cpu.numel() == 0
         ):
+            return
+        if seq_lens_cpu.numel() == 0:
             return
         host_pages = (seq_lens_cpu + self.page_size - 1) // self.page_size
         total_pages = int(host_pages.sum())
