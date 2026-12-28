@@ -4,11 +4,13 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers import dp_attention
 from sglang.srt.layers.attention import graph_utils
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
     _apply_q_row_plan,
+    _dcp_topk_max_rows,
     _plan_live_rows,
     _restore_live_rows,
     _RowPlan,
@@ -86,6 +88,33 @@ class TestDSABackendDPPadding(CustomTestCase):
                 global_num_tokens=[8, 7, 6, 0],
             )
         self.assertEqual(mode, DpPaddingMode.MAX_LEN)
+
+    def test_dcp_topk_covers_padded_verify_rows(self):
+        # An 11-request pool on TP8/DP2/DCP4 captures a 12-request graph.
+        # Allocate all 72 verify rows, keeping the ordinary TP8/DCP8 case unchanged.
+        cfg = SimpleNamespace(overlap=SimpleNamespace(enable_two_batch_overlap=False))
+        for tp, gather, pool, width, expected in (
+            (4, True, 11, 6, 72),
+            (4, True, 11, None, 12),
+            (4, True, 12, 6, 72),
+            (8, False, 11, 6, 66),
+        ):
+            parallel = SimpleNamespace(
+                attn_tp_size=tp, attn_cp_size=1, attn_dp_enabled=gather
+            )
+            with (
+                self.subTest(tp=tp, pool=pool, width=width),
+                patch.object(dp_attention, "get_parallel", return_value=parallel),
+                patch.object(
+                    dp_attention, "require_gathered_buffer", return_value=gather
+                ),
+                patch.object(dp_attention, "get_exec", return_value=cfg),
+                patch(
+                    "sglang.srt.layers.cp.padding.get_cp_padding_align_size",
+                    return_value=1,
+                ),
+            ):
+                self.assertEqual(_dcp_topk_max_rows(pool, width), expected)
 
     def test_trim_and_restore_active_eager_decode_padding(self):
         q_all = torch.arange(8 * 2 * 3).view(8, 2, 3)

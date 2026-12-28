@@ -661,6 +661,14 @@ def _prims_ts_prefill_max_rows(max_context_len: int) -> int:
     return max(max_context_len, get_schedule().max_prefill_tokens or 0)
 
 
+def _dcp_topk_max_rows(pool_size: int, draft_tokens: Optional[int]) -> int:
+    from sglang.srt.layers.attention.linear.utils import max_verify_batch_size
+
+    # Decode graphs pad requests before expanding each into verify rows.
+    # An undersized merge workspace sends padded batches to dense global top-k.
+    return max_verify_batch_size(max(pool_size, 1)) * (draft_tokens or 1)
+
+
 def _prims_ts_decode_max_rows(max_running_requests: int) -> int:
     """Query rows of the largest decode or target-verify batch: one per draft token."""
     cg_config = get_exec().graph.cuda_graph_config
@@ -1206,8 +1214,8 @@ class DeepseekSparseAttnBackend(
                 "Disabling fused DSA top-k for IndexShare under PD disaggregation."
             )
         if self.dsa_shards_index_k:
-            max_rows = max(model_runner.max_running_requests, 1) * (
-                self.speculative_num_draft_tokens or 1
+            max_rows = _dcp_topk_max_rows(
+                self.req_to_token_pool.size, self.speculative_num_draft_tokens
             )
             # the indexer returns only this rank's local KV slots, which top-k capture can't use
             assert not get_exec().features.enable_return_indexer_topk
