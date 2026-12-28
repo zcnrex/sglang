@@ -230,6 +230,48 @@ def test_vocab_split_matches_classic_bitwise(slots, vocab, batch):
 
 
 @pytest.mark.skipif(DEVICE == "cpu", reason="needs CUDA")
+def test_split_mass_skips_unused_prefixes():
+    """Check the strict first-draw gate and scratch reuse across changed draws."""
+    batch, slots, vocab = 5, 3, 4097
+    candidates = torch.zeros((batch, slots), device=DEVICE, dtype=torch.long)
+    target = torch.zeros((batch, slots, vocab), device=DEVICE)
+    draft = torch.zeros((batch, slots - 1, vocab), device=DEVICE)
+    target[:, 0, 0] = 0.25
+    target[:, 0, 1] = 0.75
+    draft[:, 0, 0] = torch.tensor([0.5, 0.5, 0.5, 0.0, 0.25], device=DEVICE)
+    draft[:, 0, 1] = 1 - draft[:, 0, 0]
+    # Each tile contributes 0.25 when the prefix probability is 0.5.
+    target[:, 1, 0] = target[:, 1, -1] = 0.5
+    draft[:, 1, 1] = 1.0
+    coins = torch.ones((batch, 2 * slots), device=DEVICE)[:, 1::2]
+    mass = torch.full((batch, 1, 2), float("nan"), device=DEVICE)
+    below = 0.5 - 2**-25
+    above = 0.5 + 2**-24
+    for draws, active in [([below, 0.5, above], 0), ([0.5, above, below], 2)]:
+        coins[:, 0] = torch.tensor([*draws, 0.0, 0.0], device=DEVICE)
+        reject_sampling._block_split_mass_kernel[(batch, 1, 2)](
+            candidates,
+            target,
+            draft,
+            mass,
+            coins,
+            *candidates.stride(),
+            *candidates.stride(),
+            *coins.stride(),
+            *target.stride(),
+            *draft.stride(),
+            NUM_SLOTS=slots,
+            VOCAB_SIZE=vocab,
+            BLOCK_REDUCE=4096,
+            MASS_TILES=2,
+            num_warps=4,
+        )
+        expected = torch.full_like(mass, -1.0)
+        expected[active] = 0.25
+        assert torch.equal(mass, expected)
+
+
+@pytest.mark.skipif(DEVICE == "cpu", reason="needs CUDA")
 @pytest.mark.parametrize("batch, split", [(127, True), (128, False)])
 def test_block_accept_takes_the_classic_kernel_from_128_requests(batch, split):
     vocab, slots = 4096, 5

@@ -780,6 +780,7 @@ def _block_split_mass_kernel(
     TargetProbs,
     DraftProbs,
     Mass,
+    UniformSamples,
     stride_cand_b,
     stride_cand_s,
     stride_idx_b,
@@ -802,6 +803,7 @@ def _block_split_mass_kernel(
     pid = tl.program_id(0)
     prefix = tl.program_id(1) + 1
     tile = tl.program_id(2)
+    coin = tl.load(UniformSamples + pid * stride_uni_b + (prefix - 1) * stride_uni_s)
     v_offsets = tile * BLOCK_REDUCE + tl.arange(0, BLOCK_REDUCE)
     mask = v_offsets < VOCAB_SIZE
     prefix_prob = 1.0
@@ -825,25 +827,30 @@ def _block_split_mass_kernel(
         # A constexpr row keeps the classic address form, whose alignment picks the
         # register layout and with it the summation order of tl.sum.
         if prefix == step:
-            p_next = tl.load(
-                TargetProbs
-                + pid * stride_tp_b
-                + step * stride_tp_s
-                + v_offsets * stride_tp_v,
-                mask=mask,
-                other=0.0,
-            )
-            q_next = tl.load(
-                DraftProbs
-                + pid * stride_dp_b
-                + step * stride_dp_s
-                + v_offsets * stride_dp_v,
-                mask=mask,
-                other=0.0,
-            )
+            # _block_accept reads mass only for a fractional prefix that
+            # passed the first coin test. Reuse that draw before scanning
+            # the vocabulary. Fully overwrite scratch on every replay.
+            mass = -1.0
+            if (coin < prefix_prob) & (prefix_prob > 0.0) & (prefix_prob < 1.0):
+                p_next = tl.load(
+                    TargetProbs
+                    + pid * stride_tp_b
+                    + step * stride_tp_s
+                    + v_offsets * stride_tp_v,
+                    mask=mask,
+                    other=0.0,
+                )
+                q_next = tl.load(
+                    DraftProbs
+                    + pid * stride_dp_b
+                    + step * stride_dp_s
+                    + v_offsets * stride_dp_v,
+                    mask=mask,
+                    other=0.0,
+                )
+                mass = tl.sum(tl.maximum(prefix_prob * p_next - q_next, 0.0))
             tl.store(
-                Mass + (pid * (NUM_SLOTS - 2) + step - 1) * MASS_TILES + tile,
-                tl.sum(tl.maximum(prefix_prob * p_next - q_next, 0.0)),
+                Mass + (pid * (NUM_SLOTS - 2) + step - 1) * MASS_TILES + tile, mass
             )
 
 
@@ -1086,6 +1093,7 @@ def _chain_speculative_sampling_block_split(
             target_probs,
             draft_probs,
             mass,
+            uniform_samples,
             *strides,
             **consts,
             BLOCK_REDUCE=block_reduce,
