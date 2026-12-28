@@ -10,11 +10,13 @@ from sglang.srt.entrypoints.openai.kimi_k3_wire import (
     GENERATION_STUB_TOKENS,
     KimiK3ChatWire,
 )
+from sglang.srt.entrypoints.openai.kimi_piece_cache import KimiChatTokenizers
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageGenericParam,
     ChatCompletionRequest,
     ToolChoice,
 )
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from sglang.srt.entrypoints.openai.chat_encoding_adapters import ChatOutputHooks
@@ -116,7 +118,9 @@ class KimiK3ChatEncodingAdapter:
     native_encoder = None
 
     def __init__(self, *, tokenizer: Any, hf_config: Any, chat_hooks: ChatOutputHooks):
-        self._tokenizer = tokenizer
+        self._tokenizers = KimiChatTokenizers(
+            tokenizer, envs.SGLANG_OPT_KIMI_CHAT_CACHE_MIB.get() << 20
+        )
         self._level_by_tier = (
             _KIMI_K31_LEVEL_BY_TIER
             if hf_config.model_type == "kimi_k31"
@@ -231,7 +235,7 @@ class KimiK3ChatEncodingAdapter:
             tool.model_dump(exclude_unset=True, by_alias=True)
             for tool in selected_tools
         ] or None
-        prompt_ids = self._tokenizer.apply_chat_template(
+        prompt_ids = self._tokenizers.for_request(request).apply_chat_template(
             messages,
             tokenize=True,
             add_generation_prompt=True,

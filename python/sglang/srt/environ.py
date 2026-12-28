@@ -2378,6 +2378,9 @@ class Envs:
     # Think tokens budget: negative means unlimited, >= 0 caps thinking tokens
     SGLANG_MAX_THINK_TOKENS = EnvInt(-1)
     SGLANG_PATCH_TOKENIZER = EnvBool(True)
+    # Single-tenant only. Retains Kimi chat text and token IDs in CPU memory
+    # per tokenizer worker. Approximate MiB budget, zero disables reuse.
+    SGLANG_OPT_KIMI_CHAT_CACHE_MIB = EnvInt(0)
     # Group replies by tokenizer worker; disable for per-request delivery.
     SGLANG_BATCH_TOKENIZER_OUTPUTS = EnvBool(True)
     # Encode long rendered chat prompts as chunks on the tokenizers thread pool.
