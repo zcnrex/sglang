@@ -26,7 +26,9 @@ _TP = 8
 _WIDTH = 32768
 _VOCAB = _TP * _WIDTH
 _GAMMA = 8
-_BUCKETS = (3, 6, 12)
+# Only use shapes checked against the dense walk. Intersect this list with
+# the actual graph sizes on every rank before allocating shared buffers.
+_BUCKETS = (*range(1, 9), *range(10, 33, 2), *range(40, 65, 4))
 _PARTS = 32
 
 

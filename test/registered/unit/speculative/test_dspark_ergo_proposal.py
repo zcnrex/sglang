@@ -52,7 +52,7 @@ class TestErgoShardedProposal(CustomTestCase):
         self.enterContext(get_parallel().override(tp_group=self.group))
 
     def test_partial_winners_keep_global_order_and_bits(self):
-        for bs in (3, 6, 12):
+        for bs in proposal._BUCKETS:
             partials = torch.arange(8 * bs * 64, dtype=torch.int32).view(8, bs, 64)
             partials[:, :, 0] = -2147483648  # negative zero
             partials[:, :, 2] = 0x7FC00123  # NaN payload
@@ -189,7 +189,9 @@ class TestErgoShardedProposal(CustomTestCase):
             ),
         )
         config = CudaGraphConfig(
-            decode=PhaseConfig(backend=Backend.FULL, bs=[1, 3, 4, 6, 12])
+            decode=PhaseConfig(
+                backend=Backend.FULL, bs=[1, 3, 4, 6, 9, 12, 14, 32, 36, 40, 64, 68]
+            )
         )
         create = proposal.ErgoShardedProposal.create
         with (
@@ -198,12 +200,36 @@ class TestErgoShardedProposal(CustomTestCase):
             patch.object(proposal, "MultimemAllGatherer", Partial),
         ):
             state = create(sampler)
-            self.assertEqual(state.buckets, (3, 6, 12))
+            self.assertEqual(state.buckets, (1, 3, 4, 6, 12))
             self.assertEqual(state.scratch.shape, (12, 8, 32768))
             self.assertIs(state.gather.full, full.gatherer)
             self.assertFalse(state.gather.partial.skip_entry_sync)
             self.assertEqual(state.gather.partial.width, 12 * 128)
             self.assertIs(state.head.markov_w2, head.markov_w2)
+            # A large graph can use the existing dense verifier only if
+            # the full gather can hold all eight draft rows per request.
+            sampler.max_bs = 68
+            self.assertIsNone(create(sampler))
+            full.max_rows = 68 * 8
+            wide = create(sampler)
+            self.assertEqual(wide.buckets, (1, 3, 4, 6, 12, 14, 32, 40, 64))
+            self.assertEqual(wide.scratch.shape, (64, 8, 32768))
+            self.assertEqual(wide.gather.partial.width, 64 * 128)
+            with model_capture_mode():
+                self.assertTrue(wide.supports(64))
+                for bs in (2, 9, 36, 68):
+                    self.assertFalse(wide.supports(bs))
+
+            # A missing bucket on one rank must disable it on every rank.
+            def omit_largest(t, **kwargs):
+                if t.numel() > 1:
+                    t[-1] = 0
+
+            vote.side_effect = omit_largest
+            narrowed = create(sampler)
+            self.assertEqual(narrowed.buckets, wide.buckets[:-1])
+            self.assertEqual(narrowed.scratch.shape, (40, 8, 32768))
+            vote.side_effect = None
             indices.org_vocab_start_index = 0
             self.assertIsNone(create(sampler))
             indices.org_vocab_start_index = 7 * 32768
