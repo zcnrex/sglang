@@ -181,6 +181,7 @@ class ErgoPrefillPlan:
     _logged_split = False
     _logged_striped = False
     _logged_tail = False
+    _logged_causal_tail = False
     # 74 two-CTA clusters × 2 CTAs × 2 stages × 128 rows / 8 packed heads.
     _PREFIX_WAVE = 4736
     _logged_fixed = False
@@ -200,6 +201,7 @@ class ErgoPrefillPlan:
     mixed_prefill: bool = False
     fixed_prefill: bool = False
     prefix_tail: FwdConfig | None = None
+    causal_tail: FwdConfig | None = None
 
     @classmethod
     def prepare(cls, batch, slots, scratch, qo_indptr, prefix_indptr):
@@ -256,7 +258,14 @@ class ErgoPrefillPlan:
             and n_prefix >= 81920
             and envs.SGLANG_OPT_ERGO_FA4_FIXED_PREFILL.get()
         )
-        if (mixed or short or fixed) and not (
+        causal_tail = (
+            bs == 1
+            and cls._PREFIX_WAVE < n_q < 6108
+            and 303_104 <= n_prefix <= 341_312
+            and n_prefix % 64 == 0
+            and envs.SGLANG_OPT_ERGO_FA4_CAUSAL_TAIL.get()
+        )
+        if (mixed or short or fixed or causal_tail) and not (
             slots.ndim == 1
             and slots.dtype == torch.int32
             and slots.is_contiguous()
@@ -269,7 +278,7 @@ class ErgoPrefillPlan:
             and cls._supports_mixed_device(scratch)
             and cls._can_split_prefix()
         ):
-            mixed = short = fixed = False
+            mixed = short = fixed = causal_tail = False
         if min(extend) < 64 and not mixed:
             return None
         # A short suffix in a packed batch otherwise sends the entire batch
@@ -341,6 +350,9 @@ class ErgoPrefillPlan:
             ),
             mixed_prefill=mixed,
             fixed_prefill=short or fixed,
+            causal_tail=(
+                cls._causal_tail_config(scratch, n_prefix, n_q) if causal_tail else None
+            ),
             prefix_tail=(
                 cls._prefix_tail_config(scratch, n_prefix, n_q)
                 if split_prefix
@@ -353,9 +365,9 @@ class ErgoPrefillPlan:
             ),
         )
 
-    @classmethod
-    def _prefix_tail_config(cls, scratch, n_prefix, n_q):
-        from sglang.kernels.ops.attention.flash_attn.cute import config, interface
+    @staticmethod
+    def _tail_inputs(scratch, tail, n_k, *, causal):
+        from sglang.kernels.ops.attention.flash_attn.cute import interface
 
         device = scratch.device
         if (
@@ -365,8 +377,7 @@ class ErgoPrefillPlan:
             or interface.get_num_sms_for_selection(device.index, 103) != 148
         ):
             return None
-        # Match the dense noncausal call, including FA4's runtime exclusions.
-        tail = n_q - cls._PREFIX_WAVE
+        # Match the dense call, including FA4's runtime exclusions.
         inputs = interface._get_fwd_inputs(
             device_arch=103,
             num_sms=148,
@@ -379,11 +390,12 @@ class ErgoPrefillPlan:
             total_q=tail,
             max_seqlen_q=tail,
             has_max_seqlen_q_hint=False,
-            total_k=n_prefix,
-            max_seqlen_k=n_prefix,
-            seqlen_k_capacity=n_prefix,
+            total_k=n_k,
+            max_seqlen_k=n_k,
+            seqlen_k_capacity=n_k,
             pack_gqa=True,
-            has_lse=True,
+            causal=causal,
+            has_lse=not causal,
             num_splits=1,
         )
         if (
@@ -391,6 +403,61 @@ class ErgoPrefillPlan:
             or inputs.disable_s_ping_pong
             or inputs.requested_use_swapab is not None
         ):
+            return None
+        return inputs
+
+    @classmethod
+    def _causal_tail_cut(cls, n_q):
+        # 148 SMs × 2 stages × 128 packed rows / 8 heads. Move one
+        # aligned tile to the tail to avoid FA4's tiny-query path.
+        return (
+            cls._PREFIX_WAVE - 128 if n_q <= cls._PREFIX_WAVE + 16 else cls._PREFIX_WAVE
+        )
+
+    @classmethod
+    def _causal_tail_config(cls, scratch, n_prefix, n_q):
+        from sglang.kernels.ops.attention.flash_attn.cute import config
+
+        inputs = cls._tail_inputs(
+            scratch, n_q - cls._causal_tail_cut(n_q), n_prefix + n_q, causal=True
+        )
+        if inputs is None:
+            return None
+
+        def matches(cfg, stage):
+            return (
+                cfg.tile_m == cfg.tile_n == 128
+                and cfg.pack_gqa
+                and cfg.num_splits == 1
+                and not cfg.use_2cta_instrs
+                and not cfg.use_swapab
+                and cfg.ex2_emu_freq == 0
+                and cfg.use_tma_o
+                and cfg.use_clc_scheduler
+                and cfg.q_stage == stage
+                and cfg.use_s_ping_pong == (stage == 1)
+            )
+
+        base = config.select_fwd_config(inputs)
+        if not matches(base, 2):
+            return None
+        try:
+            tail = config.derive_fwd_config(
+                base, inputs, q_stage=1, use_s_ping_pong=True
+            )
+        except ValueError:
+            # The derived schedule is validated against the installed FA4.
+            return None
+        return tail if matches(tail, 1) else None
+
+    @classmethod
+    def _prefix_tail_config(cls, scratch, n_prefix, n_q):
+        from sglang.kernels.ops.attention.flash_attn.cute import config
+
+        inputs = cls._tail_inputs(
+            scratch, n_q - cls._PREFIX_WAVE, n_prefix, causal=False
+        )
+        if inputs is None:
             return None
         base = config.select_fwd_config(inputs)
         if not (
@@ -457,6 +524,7 @@ class ErgoPrefillPlan:
                     or self.fixed_prefill
                     or self.striped_prefix
                     or self.prefix_tail is not None
+                    or self.causal_tail is not None
                 )
                 or (
                     q.shape[1:] in ((8, 128), (1024,))
@@ -516,6 +584,10 @@ class ErgoPrefillPlan:
             k_all[tail].copy_(k[i : i + count])
             v_all[tail].copy_(v[i : i + count])
             i += count
+        if self.causal_tail is not None:
+            return self._forward_causal_tail(
+                q.view(-1, 8, 128), k_all, v_all, scale, tail_config=self.causal_tail
+            )
         return flash_attn_varlen_func(
             q=q.view(-1, 8, 128),
             k=k_all,
@@ -528,6 +600,35 @@ class ErgoPrefillPlan:
             causal=True,
             num_splits=self.num_splits,
         )
+
+    @staticmethod
+    def _forward_causal_tail(q, k_all, v_all, scale, *, tail_config):
+        from sglang.kernels.ops.attention.flash_attn.cute import flash_attn_func
+
+        # FA4 aligns causal masks at the bottom right. Truncate only the
+        # first call's future keys so both chunks keep their original offsets.
+        prefix = k_all.size(0) - q.size(0)
+        cut = ErgoPrefillPlan._causal_tail_cut(q.size(0))
+
+        def attend(first, end, **options):
+            out, _ = flash_attn_func(
+                q[None, first:end],
+                k_all[None, : prefix + end],
+                v_all[None, : prefix + end],
+                softmax_scale=scale,
+                causal=True,
+                num_splits=1,
+                pack_gqa=True,
+                **options,
+            )
+            return out[0]
+
+        head = attend(0, cut)
+        tail = attend(cut, q.size(0), config=tail_config)
+        if not ErgoPrefillPlan._logged_causal_tail:
+            logger.info("Ergo FA4 causal tail dispatched")
+            ErgoPrefillPlan._logged_causal_tail = True
+        return torch.cat((head, tail))
 
     def _forward_mixed(self, q, k, v, kv_cache, scale):
         from sglang.kernels.ops.attention.flash_attn.cute import flash_attn_func

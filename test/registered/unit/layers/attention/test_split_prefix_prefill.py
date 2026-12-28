@@ -64,6 +64,7 @@ class TestSplitPrefixPrefill(CustomTestCase):
                     ErgoPrefillPlan, "_supports_mixed_device", return_value=True
                 ),
             ):
+                self._check_causal_tail_boundaries(plan)
                 self.assertTrue(plan([98304], [8192]).striped_prefix)
                 for remainder in range(64, 512, 64):
                     self.assertTrue(plan([98304 + remainder], [8192]).striped_prefix)
@@ -114,6 +115,42 @@ class TestSplitPrefixPrefill(CustomTestCase):
             capture.return_value = False
             utils._get_disable_2cta_default = lambda is_fwd: is_fwd
             self.assertFalse(plan([98304], [8192]).split_prefix)
+
+    def _check_causal_tail_boundaries(self, plan):
+        with (
+            envs.SGLANG_OPT_ERGO_FA4_CAUSAL_TAIL.override(True),
+            envs.SGLANG_OPT_ERGO_FA4_PREFIX_TAIL.override(False),
+            patch.object(ErgoPrefillPlan, "_causal_tail_config", return_value=object()),
+        ):
+            for p, n in ((303104, 4737), (303168, 4753), (341312, 6107)):
+                selected = plan([p], [n])
+                self.assertIsNotNone(selected.causal_tail)
+                self.assertFalse(selected.split_prefix)
+                self.assertEqual(selected.cu_kv.tolist(), [0, p + n])
+            for p, n in (
+                (147456, 4737),
+                (147456, 4753),
+                (303040, 5000),
+                (303105, 5000),
+                (341376, 5000),
+                (303104, 4736),
+                (303104, 6108),
+            ):
+                self.assertIsNone(plan([p], [n]).causal_tail)
+            self.assertTrue(plan([303104], [6108]).split_prefix)
+            packed = plan([98304, 98304], [2500, 2500])
+            self.assertIsNone(packed.causal_tail)
+            self.assertEqual(packed.cu_kv.tolist(), [0, 100804, 201608])
+            with prefill_graph_scope(full_graph=True):
+                self.assertIsNone(plan([303104], [5000]).causal_tail)
+            with patch.object(
+                ErgoPrefillPlan, "_supports_mixed_device", return_value=False
+            ):
+                self.assertIsNone(plan([303104], [5000]).causal_tail)
+            with envs.SGLANG_OPT_ERGO_FA4_SPLIT_PREFIX.override(False):
+                self.assertIsNone(plan([303104], [5000]).causal_tail)
+            with envs.SGLANG_OPT_ERGO_FA4_CAUSAL_TAIL.override(False):
+                self.assertIsNone(plan([303104], [5000]).causal_tail)
 
     def test_tail_respects_selector_overrides(self):
         from unittest.mock import Mock
@@ -176,6 +213,38 @@ class TestSplitPrefixPrefill(CustomTestCase):
             interface.get_num_sms_for_selection.return_value = 132
             self.assertIsNone(select())
             self.assertEqual(config.derive_fwd_config.call_count, 1)
+            self.assertIsNone(
+                ErgoPrefillPlan._causal_tail_config(scratch, 147456, 4752)
+            )
+            interface.get_num_sms_for_selection.return_value = 148
+            self._check_causal_selector(scratch, config, interface)
+
+    def _check_causal_selector(self, scratch, config, interface):
+        base = config.select_fwd_config.return_value
+        base.use_2cta_instrs = base.use_s_ping_pong = False
+        base.pack_gqa = base.use_tma_o = base.use_clc_scheduler = True
+        base.num_splits = 1
+        config.derive_fwd_config.side_effect = lambda cfg, inputs, **changes: (
+            SimpleNamespace(**(vars(cfg) | changes))
+        )
+
+        def select(n):
+            return ErgoPrefillPlan._causal_tail_config(scratch, 147456, n)
+
+        # A tail of 16 rows or fewer would select a different attention kernel.
+        for n, tail in ((4737, 129), (4752, 144), (4753, 17), (6107, 1371)):
+            self.assertIsNotNone(select(n))
+            facts = interface._get_fwd_inputs.call_args.kwargs
+            self.assertEqual(facts["total_q"], tail)
+            self.assertEqual(facts["total_k"], 147456 + n)
+            self.assertTrue(facts["causal"])
+            self.assertFalse(facts["has_lse"])
+        with patch.object(base, "use_swapab", True):
+            self.assertIsNone(select(4753))
+        with patch.object(base, "num_splits", 2):
+            self.assertIsNone(select(4753))
+        config.derive_fwd_config.side_effect = ValueError
+        self.assertIsNone(select(4753))
 
     def test_split_matches_dense_causal_attention(self):
         self._check_against_dense(striped=False)
@@ -187,7 +256,11 @@ class TestSplitPrefixPrefill(CustomTestCase):
         with patch.object(ErgoPrefillPlan, "_PREFIX_WAVE", 3):
             self._check_against_dense(striped=False, tail=object())
 
-    def _check_against_dense(self, striped, tail=None):
+    def test_split_queries_keep_bottom_right_causal_alignment(self):
+        with patch.object(ErgoPrefillPlan, "_causal_tail_cut", return_value=3):
+            self._check_against_dense(striped=False, causal_tail=object())
+
+    def _check_against_dense(self, striped, tail=None, causal_tail=None):
         # The suffix is a strided BF16 projection. Its keys and values must
         # never round through the prefix cache. Poison the unused scratch tail.
         gen = torch.Generator().manual_seed(123)
@@ -204,9 +277,10 @@ class TestSplitPrefixPrefill(CustomTestCase):
             query_rows=5,
             max_q=5,
             max_kv=9,
-            split_prefix=True,
+            split_prefix=causal_tail is None,
             striped_prefix=striped,
             prefix_tail=tail,
+            causal_tail=causal_tail,
         )
 
         def gather(kc, vc, rows, ko, vo):
@@ -228,7 +302,10 @@ class TestSplitPrefixPrefill(CustomTestCase):
             scores *= softmax_scale
             if causal:
                 scores.masked_fill_(
-                    torch.ones(scores.shape[-2:], dtype=torch.bool).triu(1), -torch.inf
+                    torch.ones(scores.shape[-2:], dtype=torch.bool).triu(
+                        k.size(1) - q.size(1) + 1
+                    ),
+                    -torch.inf,
                 )
             out = (scores.softmax(-1) @ v.float().transpose(1, 2)).transpose(1, 2)
             return out.to(q.dtype), scores.logsumexp(-1)
@@ -263,8 +340,12 @@ class TestSplitPrefixPrefill(CustomTestCase):
             patch.object(ErgoPrefillPlan, "_logged_split", False),
             patch.object(ErgoPrefillPlan, "_logged_striped", False),
             patch.object(ErgoPrefillPlan, "_logged_tail", False),
+            patch.object(ErgoPrefillPlan, "_logged_causal_tail", False),
         ):
-            out = plan.forward(q, k, v, cache.unbind(), 128**-0.5)
+            scale = 0.125 if causal_tail is not None else 128**-0.5
+            out = plan.forward(q, k, v, cache.unbind(), scale)
+        if causal_tail is not None:
+            self.assertEqual(calls, [(3, 7, True, None), (2, 9, True, causal_tail)])
         if tail is not None:
             self.assertEqual(
                 calls,
@@ -275,6 +356,7 @@ class TestSplitPrefixPrefill(CustomTestCase):
             q.float().transpose(0, 1),
             *dense.transpose(1, 2).unbind(),
             attn_mask=torch.ones(5, 9, dtype=torch.bool).tril(diagonal=4),
+            scale=scale,
         ).transpose(0, 1)
         self.assertEqual(out.dtype, q.dtype)
         torch.testing.assert_close(out.float(), expected, atol=0.005, rtol=0.01)
