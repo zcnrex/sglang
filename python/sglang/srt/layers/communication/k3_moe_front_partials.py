@@ -20,7 +20,7 @@ class MoeFrontPartials:
         self.hidden_size = hidden_size
         width = latent_size + hidden_size
         self._all_reduce_buffer = (
-            k3_ar_fusion.request_buffer("moe_latent_shared", width)
+            k3_ar_fusion.request_buffer(k3_ar_fusion.MOE_LATENT_SHARED, width)
             if k3_ar_fusion.enabled()
             else None
         )

@@ -25,6 +25,50 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
+
+class TestKimiK3MoeBuffer(CustomTestCase):
+    def test_gathered_prefill_rows(self):
+        from sglang.srt.layers import dp_attention
+        from sglang.srt.layers.communication import k3_ar_fusion
+
+        # The two DP replicas each own an 8192-row chunk. The latent and
+        # shared partials are reduced over all 16384 rows by the TP group.
+        rows = k3_ar_fusion._max_buffer_rows.__wrapped__
+        cfg = SimpleNamespace(overlap=SimpleNamespace(enable_two_batch_overlap=False))
+        for dp, chunk, expected in (
+            (1, 16384, 16384),
+            (2, 8192, 16384),
+            (2, 513, 1032),
+        ):
+            parallel = SimpleNamespace(
+                attn_dp_enabled=dp > 1,
+                attn_tp_size=8 // dp,
+                attn_cp_size=1,
+                max_ep_size=None,
+            )
+            schedule = SimpleNamespace(chunked_prefill_size=chunk)
+            with (
+                self.subTest(dp=dp, chunk=chunk),
+                patch.object(k3_ar_fusion.ctx, "get_schedule", return_value=schedule),
+                patch.object(k3_ar_fusion.ctx, "get_parallel", return_value=parallel),
+                patch.object(
+                    k3_ar_fusion.ctx, "max_prefill_buffer_tokens", return_value=chunk
+                ),
+                patch.object(dp_attention, "get_parallel", return_value=parallel),
+                patch.object(dp_attention, "get_exec", return_value=cfg),
+                patch.object(dp_attention, "dp_gather_width", return_value=dp),
+                patch.object(
+                    dp_attention, "require_gathered_buffer", return_value=True
+                ),
+                patch(
+                    "sglang.srt.layers.cp.padding.get_cp_padding_align_size",
+                    return_value=1,
+                ),
+            ):
+                self.assertEqual(rows(k3_ar_fusion.MOE_LATENT_SHARED), expected)
+                self.assertEqual(rows(k3_ar_fusion.ATTN_O_PROJ), chunk)
+
+
 # A latent MoE on every layer after the first.
 CONFIG = SimpleNamespace(
     is_moe=True,

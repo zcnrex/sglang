@@ -75,6 +75,7 @@ _LOW_SM_PULL_UNROLL = 8
 
 # :class:`SymmBuffer` name of o_proj's [rows, hidden_size] output.
 ATTN_O_PROJ = "attn_o_proj"
+MOE_LATENT_SHARED = "moe_latent_shared"
 
 
 class _State(NamedTuple):
@@ -174,9 +175,24 @@ _BUFS: List[_Buffer] = []
 
 
 @cache_once
-def _max_buffer_rows() -> int:
+def _max_buffer_rows(name: str) -> int:
     """Rows to reserve per buffer: the largest batch the server args allow."""
     schedule = ctx.get_schedule()
+    if name == MOE_LATENT_SHARED and ctx.get_parallel().attn_dp_enabled:
+        from sglang.srt.layers.dp_attention import (
+            dp_capacity_for,
+            dp_gather_width,
+            get_cuda_graph_max_batch_size,
+            get_eager_max_batch_size,
+        )
+
+        # The scheduler's chunk is per attention replica. The fused MoE
+        # reduces the gathered rows, including each replica's padding.
+        local = ctx.max_prefill_buffer_tokens() or schedule.max_prefill_tokens or 0
+        padded = max(
+            get_eager_max_batch_size(local), get_cuda_graph_max_batch_size(local)
+        )
+        return padded * dp_capacity_for(dp_gather_width())
     chunked = schedule.chunked_prefill_size
     if chunked is not None and chunked > 0:
         return int(chunked)
@@ -192,7 +208,7 @@ def _create_buffer(
     from torch._C._distributed_c10d import _SymmetricMemory
     from torch.distributed.distributed_c10d import _resolve_process_group
 
-    max_rows = _max_buffer_rows()
+    max_rows = _max_buffer_rows(name)
     # outside inference mode on purpose: created inside it the buffer would be an
     # inference tensor, and the in-place write from a no_grad path (CUDA graph
     # capture) is then rejected
@@ -282,7 +298,7 @@ class SymmBuffer:
         return self._mapped
 
     def fits(self, n: int) -> bool:
-        return n <= _max_buffer_rows() and self.bind()
+        return n <= _max_buffer_rows(self.name) and self.bind()
 
     def rows(self, n: int, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
         mapped = self.bind()
