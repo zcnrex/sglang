@@ -94,6 +94,32 @@ for name, result, args in [
     graphs.__dict__[name] = fn
 
 
+def capture(step, stream):
+    graphs.begin_capture(stream)
+    step()
+    c = graphs.end_capture(stream)
+    sym = graphs.symbol(c)
+    cache = Path(os.environ["DG_JIT_CACHE_DIR"])
+    dist.barrier()
+    (src,) = [p for p in cache.rglob("kernel.cubin") if sym + b"\x00" in p.read_bytes()]
+    return c, src
+
+
+def original_runs(c, src, count):
+    if not dist.get_rank():
+        print(count, "captured", src)
+        paths = variants(src, count)
+    else:
+        paths = None
+    data = [paths]
+    dist.broadcast_object_list(data)
+    paths = {"ptxas": None, "reload": src, **data[0]}
+    return {
+        name: graphs.make_replay(c, os.fsencode(path) if path else None)
+        for name, path in paths.items()
+    }
+
+
 def measure(buf, weights, count, writer, seed):
     step, out = workload(buf, weights, count)
     stream = torch.cuda.current_stream().cuda_stream
@@ -103,25 +129,19 @@ def measure(buf, weights, count, writer, seed):
     ref = out.clone()
     if not ref.isfinite().all() or not ref.count_nonzero():
         raise ValueError("Expected finite, nonzero output")
-    graphs.begin_capture(stream)
-    step()
-    c = graphs.end_capture(stream)
-    sym = graphs.symbol(c)
-    cache = Path(os.environ["DG_JIT_CACHE_DIR"])
-    dist.barrier()
-    (src,) = [p for p in cache.rglob("kernel.cubin") if sym + b"\x00" in p.read_bytes()]
-    if not dist.get_rank():
-        print(count, "captured", src)
-        paths = variants(src, count)
+    captures = []
+
+    def add_capture():
+        c, src = capture(step, stream)
+        captures.append(c)
+        return c, src
+
+    if os.environ.get("MEGA_STUDY") == "joint":
+        from mega_search import joint_runs
+
+        runs = joint_runs(graphs, step, add_capture, count)
     else:
-        paths = None
-    data = [paths]
-    dist.broadcast_object_list(data)
-    paths = {"ptxas": None, "reload": src, **data[0]}
-    runs = {
-        name: graphs.make_replay(c, os.fsencode(path) if path else None)
-        for name, path in paths.items()
-    }
+        runs = original_runs(*add_capture(), count)
     for name, r in runs.items():
         out.fill_(float("nan"))
         graphs.replay(r, stream)
@@ -180,7 +200,8 @@ def measure(buf, weights, count, writer, seed):
                 writer.writerow((count, i, name, duration, ratio))
     for r in runs.values():
         graphs.release_replay(r)
-    graphs.release_capture(c)
+    for c in captures:
+        graphs.release_capture(c)
 
 
 if __name__ == "__main__":

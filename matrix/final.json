@@ -1,0 +1,47 @@
+{
+  "8": {
+    "tuned": "list-stock-mid",
+    "list": "list-f-pack",
+    "net": "net-f-pack_3"
+  },
+  "64": {
+    "tuned": "list-stock-far",
+    "list": "list-tile-32-8-issue",
+    "net": "net-tile-32-8-pack_2"
+  },
+  "256": {
+    "tuned": "list-stock-far",
+    "list": "list-af-issue",
+    "net": "net-af-mid_1"
+  },
+  "768": {
+    "tuned": "list-stock-alu",
+    "list": "list-a-role",
+    "net": "net-a-color_6"
+  },
+  "896": {
+    "tuned": "list-stock-base",
+    "list": "list-b-pack",
+    "net": "net-b-near_3"
+  },
+  "1024": {
+    "tuned": "list-stock-role",
+    "list": "list-tile-240-24-base",
+    "net": "net-tile-240-24-base_7"
+  },
+  "1152": {
+    "tuned": "list-stock-near",
+    "list": "list-tile-192-32-role",
+    "net": "net-tile-192-32-alu_5"
+  },
+  "1280": {
+    "tuned": "list-stock-role",
+    "list": "list-tile-192-32-alu",
+    "net": "net-tile-192-32-color_5"
+  },
+  "4096": {
+    "tuned": "list-stock-base",
+    "list": "list-p-base",
+    "net": "net-p-base_5"
+  }
+}

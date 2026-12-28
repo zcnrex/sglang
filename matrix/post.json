@@ -1,0 +1,47 @@
+{
+  "8": {
+    "tuned": "list-stock-mid",
+    "list": "list-afzd-postissue",
+    "net": "net-fzd-postpack"
+  },
+  "64": {
+    "tuned": "list-stock-far",
+    "list": "list-tile-32-8-issue",
+    "net": "net-tile-32-8-pack_2"
+  },
+  "256": {
+    "tuned": "list-stock-far",
+    "list": "list-96:24:fzd-postbase",
+    "net": "net-96:24:fzd-postpack"
+  },
+  "768": {
+    "tuned": "list-stock-alu",
+    "list": "list-192:32:ad-postalu",
+    "net": "net-a-color_6"
+  },
+  "896": {
+    "tuned": "list-stock-base",
+    "list": "list-b-pack",
+    "net": "net-b-near_3"
+  },
+  "1024": {
+    "tuned": "list-stock-role",
+    "list": "list-240:24:p-postissue",
+    "net": "net-240:24:p-source"
+  },
+  "1152": {
+    "tuned": "list-stock-near",
+    "list": "list-tile-192-32-role",
+    "net": "net-tile-192-32-alu_5"
+  },
+  "1280": {
+    "tuned": "list-stock-role",
+    "list": "list-tile-192-32-alu",
+    "net": "net-tile-192-32-color_5"
+  },
+  "4096": {
+    "tuned": "list-stock-base",
+    "list": "list-pbf-source",
+    "net": "net-p-base_5"
+  }
+}

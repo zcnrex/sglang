@@ -1,10 +1,12 @@
 # Looped attention across six optimization tasks
 
+The [joint MegaMoE experiment](JOINT.md) extends all six decisions to the fused kernel. This page describes the earlier scheduling study.
+
 At **1,024 tokens per GPU**, the transformer-selected schedule reduced DeepGEMM MegaMoE kernel time by **4.161% against ptxas** and **0.337% against an independently tuned critical-path list scheduler** on two new SM107 evaluation seeds. A separate run with the previously selected schedules reproduced the win. The advantage shrinks or disappears at other token counts.
 
 ## What the transformer does
 
-All six programs use [the same saturated attention primitive](../schedule.py) and fixed projections. Repeated steps share parameters. Host code decodes operands, provides legal candidates and boundaries, checks outputs and emits binaries. These are hand-programmed task-specific heads, with no trained weights. The first two tasks apply to GEMM and MegaMoE. The other four apply to GEMM, while MegaMoE keeps the library's register allocation, layout, pipeline and tile.
+All six programs use [the same saturated attention primitive](../schedule.py) and fixed projections. Repeated steps share parameters. Host code decodes operands, provides legal candidates and boundaries, checks outputs and emits binaries. These are hand-programmed task-specific heads, with no trained weights. In this earlier experiment the first two tasks apply to GEMM and MegaMoE. The other four apply to GEMM, while MegaMoE keeps the library's register allocation, layout, pipeline and tile.
 
 | Task | Transformer decision | Conventional control | Observed outcome |
 | --- | --- | --- | --- |

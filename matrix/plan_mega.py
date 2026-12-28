@@ -21,7 +21,7 @@ IMAGES = {
 }
 
 
-def groups(ops, words):
+def groups(ops, words, separate_hints=False):
     # Two transfers feed a common consumer. Retain the ordered pair of
     # reductions and the following NOP and commit instructions.
     for i, op in enumerate(ops[:-4]):
@@ -60,7 +60,7 @@ def groups(ops, words):
         if (
             op.startswith("UTMALDG.4D.2CTA ")
             and ops[i + 1].startswith("UTMALDG.2D.2CTA ")
-            and op.split("desc")[-1] == ops[i + 1].split("desc")[-1]
+            and (separate_hints or op.split("desc")[-1] == ops[i + 1].split("desc")[-1])
         ):
             if (
                 "USYNCS.ARRIVE." in ops[i + 2]
@@ -69,7 +69,7 @@ def groups(ops, words):
                 yield i, "tma"
 
 
-def order(kind, model, attention_graph=False):
+def order(kind, model, attention_graph=False, reverse=True):
     n = {"tc": 4, "tc3": 5, "tma": 3}[kind]
     # Two copies produce distinct virtual resources. The join reads both.
     # Each following node consumes the ordered effect of the previous one.
@@ -81,7 +81,9 @@ def order(kind, model, attention_graph=False):
         analyze = dependencies
     g = np.minimum(analyze(effects), 1)
     slots = (
-        transformer(g, priority=[0, 4] + [0] * (n - 2)) if model else list_schedule(g)
+        transformer(g, priority=[0, 4 * int(reverse)] + [0] * (n - 2))
+        if model
+        else list_schedule(g)
     )
     ids = [x for _, x in slots]
     if sorted(ids[:2]) != [0, 1] or ids[2:] != list(range(2, n)):
@@ -89,13 +91,39 @@ def order(kind, model, attention_graph=False):
     return ids[:2]
 
 
-def rewrite(ops, words, windows, model, hint, attention_graph=False):
+def activation(ops, words, new):
+    # The X and X-scale loads have disjoint shared destinations and
+    # complete on the same barrier. Preserve the original slot controls.
+    (i,) = [
+        j
+        for j, op in enumerate(ops[:-1])
+        if op.startswith("UTMALDG.2D.") and ops[j + 1].startswith("UTMALDG.2D.")
+    ]
+    if (
+        ops[i - 1] != "UMOV UR5, UR9"
+        or not ops[i].startswith("UTMALDG.2D.2CTA [UR8], [UR26],")
+        or not ops[i + 1].startswith("UTMALDG.2D.2CTA [UR4], [UR24],")
+        or "USYNCS.ARRIVE." not in ops[i + 2]
+        or words[i] >> 110 != 15
+        or words[i + 1] >> 110 != 15
+    ):
+        raise ValueError("Unexpected activation pair")
+    delay = sum((words[k] >> 105) & 15 for k in (i - 1, i))
+    if delay != 9:
+        raise ValueError("Changed activation descriptor timing")
+    new[i - 1] = field(new[i - 1], 105, 4, delay)
+    for j, k in enumerate(order("tma", True, True)):
+        new[i + j] = field(words[i + k], 105, 5, (new[i + j] >> 105) & 31)
+
+
+def rewrite(ops, words, windows, model, hint, attention_graph=False, mask=3):
     out = words.copy()
     eligible = []
     priority = []
     radius = {"near": 2, "mid": 4, "far": 8}.get(hint, 0)
     for i, kind in windows:
-        a, b = order(kind, model, attention_graph)
+        bit = 1 if kind == "tma" else 2
+        a, b = order(kind, model, attention_graph, bool(mask & bit))
         if a and kind == "tma":
             prev = (words[i - 1] >> 105) & 15
             out[i - 1] = field(words[i - 1], 105, 4, prev + ((words[i] >> 105) & 15))
@@ -125,6 +153,8 @@ def rewrite(ops, words, windows, model, hint, attention_graph=False):
         eligible = handoffs(eligible, priority, radius, model)
     for i in eligible:
         out[i] = field(out[i], 109, 1, 0)
+    if model and mask & 4:
+        activation(ops, words, out)
     return out
 
 
