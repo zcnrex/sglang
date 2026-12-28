@@ -37,6 +37,9 @@ class ErgoTokenizer:
     is_fast, chat_template = False, None
 
     def __init__(self, tokenizer_path: str, model_vocab_size: int | None = None):
+        from sglang.srt.environ import envs
+
+        self._raw_output = envs.SGLANG_ERGO_DISABLE_OUTPUT_PARSERS.get()
         self.name_or_path, self.model_vocab_size = tokenizer_path, model_vocab_size
         sp = self.sp_model = spm.SentencePieceProcessor(model_file=tokenizer_path)
         p = self.control_protocol = ErgoControlProtocol.from_sentencepiece(sp)
@@ -78,7 +81,22 @@ class ErgoTokenizer:
         ids = [token_ids] if isinstance(token_ids, int) else token_ids
         skip = self._all_special_ids_set if skip_special_tokens else ()
         v = self.vocab_size
-        return self.sp_model.decode([t for t in ids if 0 <= t < v and t not in skip])
+        ids = [t for t in ids if 0 <= t < v and t not in skip]
+        if self._raw_output and not skip_special_tokens:
+            # SentencePiece drops CONTROL ids even when the caller requests raw
+            # output. Emit their native spelling between intact text spans.
+            start, parts = 0, []
+            for i, token in enumerate(ids):
+                if token in self.control_token_ids:
+                    if start < i:
+                        parts.append(self.sp_model.decode(ids[start:i]))
+                    parts.append(self.sp_model.id_to_piece(token))
+                    start = i + 1
+            if parts:
+                if start < len(ids):
+                    parts.append(self.sp_model.decode(ids[start:]))
+                return "".join(parts)
+        return self.sp_model.decode(ids)
 
     def batch_decode(self, batch, skip_special_tokens: bool = False, **_) -> list[str]:
         items = [[t] for t in batch] if batch and isinstance(batch[0], int) else batch

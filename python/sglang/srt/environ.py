@@ -701,6 +701,12 @@ class Envs:
     # threshold. Deterministic inference keeps the full batch on each rank.
     # On GB300 at 2-8 ranks, vocab 129k-164k and block 5-8, all broke even below 36M.
     SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS = EnvInt(36_000_000)
+    # Normalize only the requests owned by this rank in split acceptance.
+    SGLANG_OPT_DSPARK_SPLIT_DRAFT_SOFTMAX = EnvBool(False)
+    # Parallelize the draft vocabulary tiles while preserving FP32 sum order.
+    SGLANG_OPT_DSPARK_ORDERED_SOFTMAX = EnvBool(False)
+    # Skip the unused full-context FlashInfer plan for all-window DSpark drafts.
+    SGLANG_OPT_DSPARK_WINDOW_ONLY = EnvBool(False)
     SGLANG_DSPARK_ENABLE_MULTI_STREAM = EnvBool(True)
     SGLANG_DSPARK_CONFIDENCE_RELAY_LAG_STEPS = EnvInt(2)
     # DSpark static verify: the verify graph scatters new seq lens and the bonus into
@@ -1948,6 +1954,54 @@ class Envs:
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
+    # Overlap Ergo's local MegaMoE routing with its sharded shared expert.
+    SGLANG_OPT_ERGO_MOE_OVERLAP = EnvBool(False)
+    # Overlap routing with the shared expert in short Ergo prefill graphs.
+    SGLANG_OPT_ERGO_PREFILL_ROUTE_OVERLAP = EnvBool(False)
+    # Keep prefill MoE outputs on the TP ranks that own their token rows.
+    SGLANG_OPT_ERGO_PREFILL_OWNER = EnvBool(False)
+    # Project DSpark context on local Ergo prefill shards before gathering.
+    SGLANG_OPT_ERGO_LOCAL_AUX = EnvBool(False)
+    # Read cached FP8 prefixes into BF16 scratch for Ergo global prefill.
+    SGLANG_OPT_ERGO_FA4_PREFILL = EnvBool(False)
+    # Attend to a long prefix and the current causal chunk separately.
+    SGLANG_OPT_ERGO_FA4_SPLIT_PREFIX = EnvBool(False)
+    SGLANG_OPT_ERGO_FA4_STRIPED_PREFIX = EnvBool(False)
+    # Shorten the last query wave of split-prefix attention on SM103.
+    SGLANG_OPT_ERGO_FA4_PREFIX_TAIL = EnvBool(False)
+    # Use a single-stage final wave for dense causal prefill on SM103.
+    SGLANG_OPT_ERGO_FA4_CAUSAL_TAIL = EnvBool(False)
+    SGLANG_OPT_ERGO_FA4_SHORT_PREFILL = EnvBool(False)
+    SGLANG_OPT_ERGO_FA4_FIXED_PREFILL = EnvBool(False)
+    # Use separate FA4 plans for a long prefill chunk and a short waiter.
+    SGLANG_OPT_ERGO_MIXED_PREFILL = EnvBool(False)
+    # Reduce global attention split counts for larger Ergo verification batches.
+    SGLANG_OPT_ERGO_ADAPTIVE_KV_SPLITS = EnvBool(False)
+    # Capture an extra global-attention variant for sorted B16 verification.
+    SGLANG_OPT_ERGO_SORTED_KV_SPLITS = EnvBool(False)
+    # Gather target and draft vocabulary shards by multicast during graph replay.
+    SGLANG_OPT_ERGO_MULTICAST_LOGITS = EnvBool(False)
+    # Sample draft candidates across vocabulary shards before gathering logits.
+    SGLANG_OPT_ERGO_SHARDED_PROPOSAL = EnvBool(False)
+    # Evict fresh output-only windows ahead of cached prompt windows.
+    SGLANG_OPT_ERGO_COLD_OUTPUT = EnvBool(False)
+    SGLANG_OPT_ERGO_SWA_SECOND_CHANCE = EnvBool(False)
+    # Fuse large BF16 prefill projections and TP8 reduce-scatter on B300.
+    SGLANG_OPT_ERGO_GEMM_RS = EnvBool(False)
+    # Reuse stable CUTLASS workspace bindings on Ergo prefill projections.
+    SGLANG_OPT_ERGO_CACHE_RS_DESCRIPTORS = EnvBool(False)
+    # Allow the fused projection to pad each shard to a full tile.
+    SGLANG_OPT_ERGO_PADDED_GEMM_RS = EnvBool(False)
+    # Reduce smaller BF16 Ergo prefill projections via FP32 multicast sums.
+    SGLANG_OPT_ERGO_PULL_RS = EnvBool(False)
+    # Use a symmetric gather buffer for TP8 Ergo prefill.
+    SGLANG_OPT_ERGO_MULTICAST_GATHER = EnvBool(False)
+    # Enable separate BF16 target and draft windows in Ergo's unified KV pool.
+    SGLANG_OPT_ERGO_UNIFIED_KV = EnvBool(False)
+    # Space out intermediate prefill checkpoints with independent Ergo windows.
+    SGLANG_OPT_ERGO_SPARSE_CHECKPOINTS = EnvBool(False)
+    # Retain the branch and final chunk checkpoints for independent Ergo windows.
+    SGLANG_OPT_ERGO_TERMINAL_CHECKPOINTS = EnvBool(False)
 
     # ===================================================================
     # Top-k kernels
@@ -2285,6 +2339,10 @@ class Envs:
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
+    # Raw text output for parser-free replay. Keep Ergo's CONTROL prompt encoding.
+    SGLANG_ERGO_DISABLE_OUTPUT_PARSERS = EnvBool(False)
+    # Allow up to 16M tokens / 96 MiB per Ergo tokenizer for long chat histories.
+    SGLANG_OPT_ERGO_LARGE_TOKEN_CACHE = EnvBool(False)
 
     # ===================================================================
     # Encoder pipeline and disaggregation

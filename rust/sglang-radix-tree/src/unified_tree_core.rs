@@ -1339,6 +1339,122 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         Ok(DecLockRefResult::default())
     }
 
+    /// Move only complete output fragments to the cold end of the window LRU.
+    pub fn demote_window_suffix(
+        &mut self,
+        node_id: NodeId,
+        mut output_len: usize,
+        mut budget: usize,
+    ) -> Result<(), NodeAccessError> {
+        let mut cur = self.arena.resolve(node_id)?;
+        let Some(window) = self.slot_of_family(Family::Window) else {
+            return Ok(());
+        };
+        if self.joint_lru.is_some() || !self.arena.node(cur).children.is_empty() {
+            return Ok(());
+        }
+        let (lru, arena) = self.device_lru_list_mut_with_arena(window);
+        while budget > 0 {
+            let node = arena.node(cur);
+            let Some(parent) = node.try_parent() else {
+                break;
+            };
+            let size = node.key.atom_len();
+            if size > output_len
+                || node.children.len() > 1
+                || node.device_lock_ref(window) > 1
+                || node.host_lock_ref(window) > 0
+            {
+                break;
+            }
+            if lru.in_list(Some(cur)) {
+                lru.reset_node_lru(cur);
+            }
+            output_len -= size;
+            budget = budget.saturating_sub(size);
+            cur = parent;
+        }
+        Ok(())
+    }
+
+    /// Give a complete, already published window a bounded number of LRU
+    /// reprieves. Never materialize a missing value or change lock ownership.
+    pub fn mark_window_checkpoint(
+        &mut self,
+        node_id: NodeId,
+        window_size: usize,
+        chances: u8,
+    ) -> Result<(), NodeAccessError> {
+        let Some(window) = self.slot_of_family(Family::Window) else {
+            return Ok(());
+        };
+        if self.joint_lru.is_some() || window_size == 0 || chances == 0 {
+            return Ok(());
+        }
+        let first = self.arena.resolve(node_id)?;
+        let slot = ValueSlotIdx::device(window);
+        let mut cur = first;
+        let mut remaining = window_size;
+        // Verify the entire tail before tagging any part of it.
+        loop {
+            let node = self.arena.node(cur);
+            if !node.has_device_value(window) || !self.device_lru_list(window).in_list(Some(cur)) {
+                return Ok(());
+            }
+            remaining = remaining.saturating_sub(node.key.atom_len());
+            if remaining == 0 {
+                break;
+            }
+            let Some(parent) = node.try_parent() else {
+                return Ok(());
+            };
+            cur = parent;
+        }
+        let mut next = Some(first);
+        while let Some(idx) = next {
+            let node = self.arena.node_mut(idx);
+            node.state_mut_(slot).second_chances = chances;
+            if idx == cur {
+                break;
+            }
+            next = node.try_parent();
+        }
+        Ok(())
+    }
+
+    /// Reorder a bounded prefix of the window victim list. The normal walk
+    /// still selects and frees victims, even if every entry has a reprieve.
+    pub fn rank_window_victims(&mut self, mut shortfall: usize) {
+        let Some(window) = self.slot_of_family(Family::Window) else {
+            return;
+        };
+        if self.joint_lru.is_some() || shortfall == 0 {
+            return;
+        }
+        let slot = ValueSlotIdx::device(window);
+        let lru = &mut self.lru_lists[slot.idx()];
+        let mut cursor = lru.get_lru_where(|_| true);
+        // Count locked entries too. Never visit a promoted entry twice.
+        for _ in 0..lru.len().min(128) {
+            let Some(idx) = cursor else { break };
+            cursor = lru.get_prev_where(idx, |_| true);
+            let node = self.arena.node_mut(idx);
+            if node.device_lock_ref(window) != 0 || node.host_lock_ref(window) != 0 {
+                continue;
+            }
+            let state = node.state_mut_(slot);
+            if state.second_chances > 0 {
+                state.second_chances -= 1;
+                lru.reset_node_mru(idx);
+            } else {
+                shortfall = shortfall.saturating_sub(node.key.atom_len());
+                if shortfall == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
     /// Release one window's lock without releasing other components.
     pub fn dec_window_lock_only(
         &mut self,
@@ -6390,10 +6506,12 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     ) -> Result<(), NodeAccessError> {
         let node_id = self.arena.resolve(node_id)?;
         self.assert_component_enabled_(component_type);
-        self.arena
+        let state = self
+            .arena
             .node_mut(node_id)
-            .state_mut_(ValueSlotIdx::device(component_type))
-            .value = value;
+            .state_mut_(ValueSlotIdx::device(component_type));
+        state.second_chances = 0;
+        state.value = value;
         Ok(())
     }
 

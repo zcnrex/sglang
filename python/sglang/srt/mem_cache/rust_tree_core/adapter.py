@@ -778,6 +778,19 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         )
         return DecLockRefResult()
 
+    @property
+    def mark_window_checkpoint(self) -> Optional[Callable[[NodeId, int, int], None]]:
+        return getattr(self._binding, "mark_window_checkpoint", None)
+
+    @property
+    def rank_window_victims(self) -> Optional[Callable[[int], None]]:
+        return getattr(self._binding, "rank_window_victims", None)
+
+    @property
+    def demote_window_suffix(self) -> Optional[Callable[[NodeId, int, int], None]]:
+        # Older prebuilt extensions lack this optional recency operation.
+        return getattr(self._binding, "demote_window_suffix", None)
+
     def dec_window_lock_only(
         self,
         node_id: NodeId,

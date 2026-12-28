@@ -704,7 +704,9 @@ impl<K: ChildKeyType> Node<K> {
     /// (internal slot-keyed lookup).
     pub(crate) fn take_value_(&mut self, slot: ValueSlotIdx) -> Tensor {
         let node_id = self.id;
-        self.state_mut_(slot).value.take().unwrap_or_else(|| {
+        let state = self.state_mut_(slot);
+        state.second_chances = 0;
+        state.value.take().unwrap_or_else(|| {
             panic!(
                 "take_value: {:?}/{} slot has no value on node {node_id}",
                 slot.component_type(),
@@ -840,6 +842,8 @@ pub struct ValueState {
     pub value: Option<Tensor>,
     /// In-flight request refcount; a host slot's own `lock_ref` IS the host lock.
     pub lock_ref: u32,
+    /// Optional LRU reprieves for this exact value. A split takes and replaces it.
+    pub(crate) second_chances: u8,
 }
 
 // Tree-core runtime errors.

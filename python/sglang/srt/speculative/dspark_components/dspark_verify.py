@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from functools import partial
 from typing import Optional
 
 import msgspec
@@ -15,6 +16,7 @@ from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     AcceptGreedy,
     AcceptSampling,
+    DraftProbs,
     FinalizeAcceptLens,
     SelectMixedAccept,
     SoftmaxTemp,
@@ -107,6 +109,31 @@ class TargetVerifyResult(msgspec.Struct, frozen=True):
     can_run_cuda_graph: bool
 
 
+def _verify_kv_longest_first(reqs, batch_size: int, width: int) -> bool:
+    """Check scheduler order without synchronizing device-resident KV lengths.
+
+    One overlapping result can add up to a whole block to the shorter row.
+    Require the rows to stay longest-first even in that case.
+    """
+    if not reqs or len(reqs) != batch_size:
+        return False
+    previous = None
+    for req in reqs:
+        length = getattr(req, "seqlen", None)
+        if (
+            type(length) is not int
+            or length < 1
+            or (previous is not None and length + width > previous)
+            or getattr(req, "input_embeds", None) is not None
+            or getattr(req, "multimodal_inputs", None) is not None
+            or getattr(req, "to_finish", None) is not None
+            or getattr(req, "eviction_request", None) is not None
+        ):
+            return False
+        previous = length
+    return True
+
+
 def candidate_request_length_bound(
     reqs, pending_verify_tokens: int = 0
 ) -> Optional[int]:
@@ -143,6 +170,7 @@ class ShardVerify(msgspec.Struct, frozen=True):
 class TargetVerifyExecutor:
     _rejection_noise = None
     _split_accept_group = None
+    _check_kv_order = False
 
     def __init__(
         self,
@@ -167,6 +195,7 @@ class TargetVerifyExecutor:
         self._target_is_dsv41 = target_model_type(target_worker) == "deepseek_v41"
         self.gamma = int(gamma)
         self.verify_num_draft_tokens = verify_num_draft_tokens
+        self._check_kv_order = envs.SGLANG_OPT_ERGO_SORTED_KV_SPLITS.get()
         self.model_runner = model_runner
         self.kv_injector = kv_injector
         self._tp_sync = tp_sync
@@ -474,6 +503,10 @@ class TargetVerifyExecutor:
             live_seq_lens_cpu=batch.seq_lens_cpu,
             iteration_ids=verify_window.iteration_ids,
         )
+        if self._check_kv_order and verify_w == 9 and batch.batch_size() == 16:
+            verify_input.kv_longest_first = _verify_kv_longest_first(
+                batch.reqs, batch.batch_size(), verify_w
+            )
         batch.out_cache_loc = verify_cache_loc
         if batch.hisparse_coordinator is not None and not batch.forward_mode.is_idle():
             batch.hisparse_coordinator.prepare_spec_verify(batch)
@@ -1472,7 +1505,9 @@ def _blockwise_rejection_applies(
     )
 
 
-def _draft_probs(draft_block: DraftBlockResult, vocab: int, device) -> torch.Tensor:
+def _draft_probs(
+    draft_block: DraftBlockResult, vocab: int, device, *, defer: bool = False
+) -> DraftProbs:
     if draft_block.greedy_draft:
         # An argmax draft is one-hot: rejection accepts at the target probability.
         draft_tokens = draft_block.draft_tokens
@@ -1482,11 +1517,32 @@ def _draft_probs(draft_block: DraftBlockResult, vocab: int, device) -> torch.Ten
         draft_probs.scatter_(-1, draft_tokens.unsqueeze(-1), 1.0)
         return draft_probs
     corrected_logits = _whole_vocab_logits(draft_block, vocab)
-    bs, gamma_rows, vocab = corrected_logits.shape
+    # CUDA's BF16 softmax uses a fixed reduction per row. Other backends
+    # and FP32 FlashInfer can choose reductions based on the batch shape.
+    if (
+        defer
+        and corrected_logits.is_cuda
+        and torch.version.cuda is not None
+        and corrected_logits.dtype == torch.bfloat16
+        and getattr(draft_block, "vocab_shard", None) is None
+    ):
+        return partial(
+            _normalize_draft_logits, corrected_logits, draft_block.temperatures
+        )
+    return _normalize_draft_logits(corrected_logits, draft_block.temperatures)
+
+
+def _normalize_draft_logits(
+    logits: torch.Tensor, temperatures: torch.Tensor, rows: Optional[slice] = None
+) -> torch.Tensor:
+    if rows is not None:
+        logits, temperatures = logits[rows], temperatures[rows]
+    bs, gamma_rows, vocab = logits.shape
     draft_probs = SoftmaxTemp.execute(
-        logits=corrected_logits.reshape(bs * gamma_rows, vocab),
-        temperatures=draft_block.temperatures,
+        logits=logits.reshape(bs * gamma_rows, vocab),
+        temperatures=temperatures,
         rows_per_request=gamma_rows,
+        ordered_draft=envs.SGLANG_OPT_DSPARK_ORDERED_SOFTMAX.get(),
     ).view(bs, gamma_rows, vocab)
     expect(_VERIFY_DRAFT_PROBS, draft_probs)
     return draft_probs
@@ -1563,7 +1619,15 @@ def accept_draft_tokens(
             candidates=candidates,
             target_logits=target_logits,
             draft_probs=_draft_probs(
-                draft_block, target_logits.shape[-1], target_logits.device
+                draft_block,
+                target_logits.shape[-1],
+                target_logits.device,
+                defer=(
+                    split_group is not None
+                    and block_verification
+                    and not sampling_info.facts.any_greedy
+                    and envs.SGLANG_OPT_DSPARK_SPLIT_DRAFT_SOFTMAX.get()
+                ),
             ),
             sampling_info=sampling_info,
             draft_input=draft_input,

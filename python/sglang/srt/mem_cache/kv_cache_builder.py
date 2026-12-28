@@ -39,7 +39,10 @@ from sglang.srt.configs.hybrid_arch import (
 from sglang.srt.configs.model_config import ModelImpl, is_deepseek_dsa
 from sglang.srt.environ import envs
 from sglang.srt.managers.mm_schedule import init_mm_embedding_cache
-from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
+from sglang.srt.mem_cache.allocator.swa import (
+    SWATokenToKVPoolAllocator,
+    is_swa_req_ring,
+)
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.events import KvEventLoraNames
@@ -638,6 +641,33 @@ def build_kv_cache(
                 "UnifiedRadixCache with HiCache attached."
             )
         tree_cache.validate_retraction_host_capacity()
+
+    cold_output = envs.SGLANG_OPT_ERGO_COLD_OUTPUT.get()
+    second_chance = envs.SGLANG_OPT_ERGO_SWA_SECOND_CHANCE.get()
+    if (
+        (cold_output or second_chance)
+        and getattr(model_config.hf_config, "model_type", None) == "ergo"
+        and spec_algorithm.is_dspark()
+        and type(tree_cache) is UnifiedRadixCache
+        and type(token_to_kv_pool_allocator) is SWATokenToKVPoolAllocator
+        and get_disagg().disaggregation_mode == "null"
+        and not enable_hierarchical_cache
+        and not parallel.dcp_enabled
+        and params.pp_size == params.attn_cp_size == 1
+        and params.swa_gates_prefix_match
+        and params.page_size == 64
+        and params.swa_retain_window in (511, 512)
+        and params.eviction_policy == "lru"
+    ):
+        if cold_output:
+            tree_cache.enable_cold_output_eviction()
+        elif (
+            parallel.tp_size == 8
+            and not get_schedule().enable_priority_scheduling
+            and effective_chunked_prefill_size == 8192
+            and envs.SGLANG_SWA_RESUME_POINT_INTERVAL.get() == 0
+        ):
+            tree_cache.enable_window_second_chance()
 
     if is_pure_pd_decode():
         init_mm_embedding_cache(0, 0)

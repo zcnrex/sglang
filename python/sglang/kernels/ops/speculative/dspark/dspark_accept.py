@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import partial
 from typing import TYPE_CHECKING, Optional
 
@@ -8,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.speculative.dflash import (
     compute_dflash_correct_drafts_and_bonus,
@@ -45,11 +47,16 @@ else:
     )
 
 
+# A deferred source normalizes only the requests this rank verifies. It must
+# be RNG-free and collective-free, since trailing ranks can have no rows.
+DraftProbs = torch.Tensor | Callable[[slice], torch.Tensor]
+
+
 def accept_sampling(
     *,
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
-    draft_probs: torch.Tensor,
+    draft_probs: DraftProbs,
     sampling_info: SamplingBatchInfo,
     draft_input: DFlashDraftInputV2,
     gamma: int,
@@ -83,7 +90,7 @@ def accept_sampling_triton(
     *,
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
-    draft_probs: torch.Tensor,
+    draft_probs: DraftProbs,
     sampling_info: SamplingBatchInfo,
     draft_input: DFlashDraftInputV2,
     gamma: int,
@@ -361,7 +368,7 @@ def _dispatch_accept_sampling(
     gather_bonus,
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
-    draft_probs: torch.Tensor,
+    draft_probs: DraftProbs,
     sampling_info: SamplingBatchInfo,
     draft_input: DFlashDraftInputV2,
     gamma: int,
@@ -398,7 +405,7 @@ def _dispatch_accept_sampling(
         gather_bonus=gather_bonus,
         candidates=candidates,
         target_logits=target_logits,
-        draft_probs=draft_probs,
+        draft_probs=draft_probs(slice(None)) if callable(draft_probs) else draft_probs,
         sampling_info=sampling_info,
         draft_input=draft_input,
         gamma=gamma,
@@ -486,7 +493,7 @@ def _accept_sampling_rows(
     end: int,
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
-    draft_probs: torch.Tensor,
+    draft_probs: DraftProbs,
     sampling_info: SamplingBatchInfo,
     draft_input: DFlashDraftInputV2,
     gamma: int,
@@ -507,7 +514,11 @@ def _accept_sampling_rows(
         target_logits=target_logits[
             start * verify_num_draft_tokens : end * verify_num_draft_tokens
         ],
-        draft_probs=draft_probs[start:end],
+        draft_probs=(
+            draft_probs(slice(start, end))
+            if callable(draft_probs)
+            else draft_probs[start:end]
+        ),
         sampling_info=_RequestSlice(
             temperatures=sampling_info.temperatures[start:end],
             top_ps=sampling_info.top_ps[start:end],
@@ -533,7 +544,7 @@ def _accept_sampling_split(
     group,
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
-    draft_probs: torch.Tensor,
+    draft_probs: DraftProbs,
     sampling_info: SamplingBatchInfo,
     draft_input: DFlashDraftInputV2,
     gamma: int,
@@ -647,6 +658,7 @@ class SoftmaxTemp:
         logits: torch.Tensor,
         temperatures: torch.Tensor,
         rows_per_request: int,
+        ordered_draft: bool = False,
     ) -> torch.Tensor:
         if not inputs_on_cuda(logits=logits, temperatures=temperatures):
             return cls.torch(
@@ -661,6 +673,10 @@ class SoftmaxTemp:
                 temperatures=temperatures,
                 rows_per_request=rows_per_request,
             )
+        if ordered_draft and _can_use_ordered_softmax(
+            logits, temperatures, rows_per_request
+        ):
+            return _ordered_softmax(logits, temperatures, rows_per_request)
         return cls.triton(
             logits=logits,
             temperatures=temperatures,
@@ -726,6 +742,143 @@ def softmax_temp(
     )
     scaled = logits.to(torch.float32) / temp_per_row[:, None]
     return torch.softmax(scaled, dim=-1)
+
+
+def _can_use_ordered_softmax(
+    logits: torch.Tensor, temperatures: torch.Tensor, rows_per_request: int
+) -> bool:
+    # These are local request counts after any TP split. Restrict the
+    # three-pass path to validated eager CUDA layouts and full vocabularies.
+    return (
+        not torch.compiler.is_compiling()
+        and logits.is_cuda
+        and logits.dtype == torch.bfloat16
+        and temperatures.dtype == torch.float32
+        and temperatures.device == logits.device
+        and rows_per_request == 8
+        and temperatures.ndim == 1
+        and temperatures.numel() in (1, 2, 3, 4, 6, 8, 15)
+        and logits.shape == (temperatures.numel() * rows_per_request, 262144)
+        and logits.is_contiguous()
+        and temperatures.is_contiguous()
+        and logits.storage_offset() % 8 == 0
+        and current_arch().is_sm(10, 3)
+        and logits.device.index == torch.cuda.current_device()
+        and not torch.cuda.is_current_stream_capturing()
+    )
+
+
+def _ordered_softmax(
+    logits: torch.Tensor, temperatures: torch.Tensor, rows_per_request: int
+) -> torch.Tensor:
+    # A single program per draft row underfills the device at small batches.
+    # Parallelize across the same 4096-wide tiles as _softmax_temp_kernel.
+    # Each row stores tile maxima, tile sums and one global maximum. The
+    # ascending folds in passes two and three keep the original FP32 order.
+    rows, vocab = logits.shape
+    block = 4096
+    tiles = vocab // block
+    out = torch.empty_like(logits, dtype=torch.float32)
+    stats = torch.empty(
+        (rows, 2 * tiles + 1), device=logits.device, dtype=torch.float32
+    )
+    grid = (rows, tiles)
+    args = (vocab, rows_per_request, logits.stride(0), block, tiles)
+    _ordered_softmax_max_kernel[grid](logits, temperatures, stats, *args, num_warps=4)
+    _ordered_softmax_sum_kernel[grid](logits, temperatures, stats, *args, num_warps=4)
+    _ordered_softmax_write_kernel[grid](
+        logits, temperatures, stats, out, *args, num_warps=4
+    )
+    return out
+
+
+@triton.jit
+def _ordered_softmax_max_kernel(
+    x_ptr,
+    temp_ptr,
+    stats,
+    vocab,
+    gamma,
+    stride,
+    BLOCK_V: tl.constexpr,
+    TILES: tl.constexpr,
+):
+    row = tl.program_id(0)
+    tile = tl.program_id(1)
+    temp = tl.load(temp_ptr + row // gamma).to(tl.float32)
+    base = x_ptr + row.to(tl.int64) * stride
+    offs = tile * BLOCK_V + tl.arange(0, BLOCK_V)
+    x = tl.load(base + offs, mask=offs < vocab, other=-float("inf")).to(tl.float32)
+    x = x / temp
+    tl.store(stats + row * (2 * TILES + 1) + tile, tl.max(x, axis=0))
+
+
+@triton.jit
+def _ordered_softmax_sum_kernel(
+    x_ptr,
+    temp_ptr,
+    stats,
+    vocab,
+    gamma,
+    stride,
+    BLOCK_V: tl.constexpr,
+    TILES: tl.constexpr,
+):
+    row = tl.program_id(0)
+    tile = tl.program_id(1)
+    temp = tl.load(temp_ptr + row // gamma).to(tl.float32)
+    base = x_ptr + row.to(tl.int64) * stride
+    s = stats + row * (2 * TILES + 1)
+    row_max = tl.full((), -float("inf"), tl.float32)
+    # Match the reference's ascending maximum fold, including ties.
+    for i in tl.static_range(TILES):
+        row_max = tl.maximum(row_max, tl.load(s + i))
+    offs = tile * BLOCK_V + tl.arange(0, BLOCK_V)
+    vmask = offs < vocab
+    x = tl.load(base + offs, mask=vmask, other=-float("inf")).to(tl.float32)
+    x = x / temp
+    e = tl.exp(x - row_max)
+    e = tl.where(vmask, e, 0.0)
+    tl.store(s + TILES + tile, tl.sum(e, axis=0))
+    tl.store(s + 2 * TILES, row_max, mask=tile == 0)
+
+
+@triton.jit
+def _ordered_softmax_write_kernel(
+    x_ptr,
+    temp_ptr,
+    stats,
+    out_ptr,
+    vocab,
+    gamma,
+    stride,
+    BLOCK_V: tl.constexpr,
+    TILES: tl.constexpr,
+):
+    row = tl.program_id(0)
+    tile = tl.program_id(1)
+    temp = tl.load(temp_ptr + row // gamma).to(tl.float32)
+    base = x_ptr + row.to(tl.int64) * stride
+    s = stats + row * (2 * TILES + 1)
+    row_max = tl.load(s + 2 * TILES)
+    total = tl.full((), 0.0, tl.float32)
+    # Deliberately serialize these adds, even in the unrolled loop.
+    # The source values already underwent the original 4096-wide tl.sum.
+    for i in tl.static_range(TILES):
+        total = tl.inline_asm_elementwise(
+            "add.rn.f32 $0, $1, $2;",
+            "=f,f,f",
+            [total, tl.load(s + TILES + i)],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    offs = tile * BLOCK_V + tl.arange(0, BLOCK_V)
+    vmask = offs < vocab
+    x = tl.load(base + offs, mask=vmask, other=-float("inf")).to(tl.float32)
+    x = x / temp
+    e = tl.exp(x - row_max)
+    tl.store(out_ptr + row.to(tl.int64) * vocab + offs, e / total, mask=vmask)
 
 
 @triton.jit

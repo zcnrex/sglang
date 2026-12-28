@@ -1402,6 +1402,32 @@ macro_rules! __tree_core_methods {
                 Ok(())
             }
 
+            fn mark_window_checkpoint(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                window_size: usize,
+                chances: u8,
+            ) -> PyResult<()> {
+                py.detach(|| self.core().mark_window_checkpoint(node_id, window_size, chances))
+                    .map_err(node_access_error)
+            }
+
+            fn rank_window_victims(&self, py: Python<'_>, shortfall: usize) {
+                py.detach(|| self.core().rank_window_victims(shortfall))
+            }
+
+            fn demote_window_suffix(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                output_len: usize,
+                budget: usize,
+            ) -> PyResult<()> {
+                py.detach(|| self.core().demote_window_suffix(node_id, output_len, budget))
+                    .map_err(node_access_error)
+            }
+
             /// Release one window's lock, retaining other component locks.
             fn dec_window_lock_only(
                 &self,
@@ -3045,6 +3071,36 @@ macro_rules! tree_core_binding {
                 skip_swa: bool,
             ) -> PyResult<()> {
                 catch_native_panic(|| self.inner.dec_lock_ref(py, node_id, params, skip_swa))
+            }
+
+            fn mark_window_checkpoint(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                window_size: usize,
+                chances: u8,
+            ) -> PyResult<()> {
+                catch_native_panic(|| self.inner.mark_window_checkpoint(py, node_id, window_size, chances))
+            }
+
+            fn rank_window_victims(&self, py: Python<'_>, shortfall: usize) -> PyResult<()> {
+                catch_native_panic(|| {
+                    self.inner.rank_window_victims(py, shortfall);
+                    Ok(())
+                })
+            }
+
+            fn demote_window_suffix(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                output_len: usize,
+                budget: usize,
+            ) -> PyResult<()> {
+                catch_native_panic(|| {
+                    self.inner
+                        .demote_window_suffix(py, node_id, output_len, budget)
+                })
             }
 
             /// Release one window's lock, retaining other component locks.

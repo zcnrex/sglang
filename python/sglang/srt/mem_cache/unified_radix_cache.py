@@ -297,6 +297,8 @@ class UnifiedRadixCache(BasePrefixCache):
     # Whether eviction walks every component in one joint LRU order; set from the
     # eviction policy at construction (a cache built piecemeal walks per component).
     evicts_by_joint_lru: bool = False
+    _cold_output_eviction: bool = False
+    _window_checkpoint_spacing: int = 0
     # Cache-mode PP only: replicates each stage's storage-queue totals to PP0.
     # Kept across detach: a stage's close can block in zmq term once PP0's is gone.
     _pp_ready_store: Optional[PPConsensusStore] = None
@@ -1076,6 +1078,10 @@ class UnifiedRadixCache(BasePrefixCache):
         short = {ct: n for ct, n in shortfall.items() if n > 0}
         if not short:
             return EvictResult()
+        if self._window_checkpoint_spacing and len(short) == 1:
+            window = self.slot_id(TREE_WINDOW)
+            if window in short:
+                self.tree_core.rank_window_victims(short[window])
         return self._evict(
             EvictParams(
                 num_tokens=short.get(self.slot_id(TREE_TOKEN), 0),
@@ -2277,6 +2283,52 @@ class UnifiedRadixCache(BasePrefixCache):
             ]
         )
 
+    def _supports_window_ranking(self) -> bool:
+        return (
+            not self.disable
+            and not self.enable_session_radix_cache
+            and not self.evicts_by_joint_lru
+            and not self.decoder_swa_bounded_replay
+            and self.cache_controller is None
+            and self.linker is None
+            and not self.tree_core.is_eagle
+            and len(self.tree_components) == 2
+            and len(self.window_slots()) == 1
+        )
+
+    def enable_window_second_chance(self) -> None:
+        """Keep a few existing window checkpoints on long prompt paths."""
+        if (
+            not self._supports_window_ranking()
+            or self._cold_output_eviction
+            or not callable(getattr(self.tree_core, "mark_window_checkpoint", None))
+            or not callable(getattr(self.tree_core, "rank_window_victims", None))
+        ):
+            logger.warning(
+                "Ergo SWA second chance unsupported for this %s tree",
+                self._tree_core_backend,
+            )
+            return
+        self._window_checkpoint_spacing = 16384
+        logger.info("Ergo SWA second chance enabled (%s)", self._tree_core_backend)
+
+    def enable_cold_output_eviction(self) -> None:
+        """Prefer newly generated tails over older prompt windows for eviction."""
+        if (
+            not self._supports_window_ranking()
+            or self._window_checkpoint_spacing
+            or not callable(getattr(self.tree_core, "demote_window_suffix", None))
+        ):
+            logger.warning(
+                "Ergo cold output eviction unsupported for this %s tree",
+                self._tree_core_backend,
+            )
+            return
+        self._cold_output_eviction = True
+        logger.info(
+            "Ergo cold output SWA eviction enabled (%s)", self._tree_core_backend
+        )
+
     def checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
         """Insert ``[cache_protected_len, up_to)`` of the request's record and
         move its tree lock onto the node the insert ended on."""
@@ -2536,6 +2588,49 @@ class UnifiedRadixCache(BasePrefixCache):
                 insert_params=cleanup_params,
             )
 
+        spacing = self._window_checkpoint_spacing
+        if (
+            spacing
+            and not is_finished
+            and not interior
+            and up_to <= len(req.origin_input_ids)
+            and req.session_id is None
+            and req.bidir_prefix_len < 0
+            and not req.priority
+        ):
+            # Favor existing windows near regularly spaced cuts. Deeper
+            # multiples of two get more chances so that old paths retain
+            # coarse fallback points without reserving any physical rows.
+            boundary = page_aligned_len // spacing
+            if boundary > insert_params.prev_prefix_len // spacing:
+                chances = min(15, 2 * (boundary & -boundary) - 1)
+                self.tree_core.mark_window_checkpoint(
+                    new_last_node,
+                    self.component_of(TREE_WINDOW).sliding_window_size,
+                    chances,
+                )
+
+        # Only a fresh suffix of an already cached prompt is eligible. Reusing
+        # any generated rows promotes the hit through normal window refresh.
+        if (
+            self._cold_output_eviction
+            and is_finished
+            and page_aligned_len > len(req.origin_input_ids)
+            and result.prefix_len == len(prompt_key) == insert_params.prev_prefix_len
+            and not result.swa_branch_inserted
+            and req.session_id is None
+            and req.bidir_prefix_len < 0
+            and not req.priority
+        ):
+            from sglang.srt.managers.req_types import FINISH_ABORT
+
+            if not isinstance(req.finished_reason, FINISH_ABORT):
+                self.tree_core.demote_window_suffix(
+                    new_last_node,
+                    page_aligned_len - len(req.origin_input_ids),
+                    self.component_of(TREE_WINDOW).sliding_window_size + self.page_size,
+                )
+
         if (
             is_finished
             and result.swa_branch_inserted
@@ -2614,6 +2709,48 @@ class UnifiedRadixCache(BasePrefixCache):
             return page_aligned_len, last_node
         req.kv.record_insert(len(state_key))
         return len(state_key), state_result.last_device_node
+
+    def can_defer_window_checkpoint(
+        self, req: Req, *, terminal_chunk_size: Optional[int] = None
+    ) -> bool:
+        """Keep a partial prefill private while retiring both windows normally.
+
+        Publishing chunks shorter than the longer window pins every draft row
+        in the tree. By default, space checkpoints by four windows. Terminal
+        mode keeps a checkpoint within one chunk of the end for rollbacks.
+        Both modes publish the final prefill and release normally.
+        """
+        if (
+            self.disable
+            or self.supports_mamba()
+            or len(self.window_slots()) != 2
+            or self.cache_controller is not None
+            or self.linker is not None
+            or self.enable_session_radix_cache
+            or req.session is not None
+            or req.skip_radix_cache_insert
+            or req.bidir_prefix_len >= 0
+            or not req.kv.holds_kv
+            or not envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
+        ):
+            return False
+        branch = req.swa_branching_seqlen
+        if terminal_chunk_size is not None:
+            if terminal_chunk_size <= 0 or self.tree_core.is_eagle:
+                return False
+            if branch is not None:
+                # A future fork needs only the moving windows. On the first
+                # chunk reaching it, ordinary checkpointing protects exactly
+                # the branch and leaves any overshoot owned by the request.
+                return req.extend_end < branch <= len(req.origin_input_ids)
+            return len(req.origin_input_ids) - req.extend_end > terminal_chunk_size
+        if branch is not None:
+            return False
+        window = max(size for _, size in self.window_lengths())
+        return (
+            len(req.origin_input_ids) - req.extend_end > (window + 1) // 2
+            and req.extend_end - req.kv.cache_protected_len < 4 * window
+        )
 
     @rank_consensus(same_params=["req.rid"])
     def advance_unpublished_req(self, req: Req) -> None:

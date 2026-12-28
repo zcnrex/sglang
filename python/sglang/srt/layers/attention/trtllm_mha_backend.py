@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Optional
 import msgspec
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.fixup_zero_kv import fixup_zero_kv_rows
 from sglang.kernels.ops.attention.trtllm_mha_graph_metadata import (
     Q_MODE_NONE,
@@ -37,6 +38,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     SharedReadEnds,
+    mixed_window_dtype,
     resolve_window_kv_pool,
 )
 from sglang.srt.layers.attention.flashinfer_backend import (
@@ -73,7 +75,6 @@ from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKVPool,
     window_write_locs,
 )
-from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -169,6 +170,31 @@ def _native_fp4_prefill_output_capacity(
 # Query rows per CTA (upper bound) whose partial O (FP32) and (max, sum) float2 a
 # trtllm-gen multi-CTA KV split keeps in the workspace.
 _KV_SPLIT_SCRATCH_ROWS_PER_CTA = 128
+
+
+class SortedVerifyGraphVariants:
+    """Only a full, ordered verify bucket uses the reduced split count."""
+
+    batch_size = 16
+    width = 9
+    sorted_label = "trtllm_verify_sorted_32"
+    capture_labels = ("trtllm_verify_default", sorted_label)
+    _logged = False
+
+    def select(self, forward_batch: ForwardBatch) -> str:
+        spec = forward_batch.spec_info
+        if (
+            forward_batch.batch_size == self.batch_size
+            and forward_batch.forward_mode.is_target_verify()
+            and getattr(spec, "kv_longest_first", False)
+            and spec.draft_token_num == self.width
+            and spec.ragged_verify_layout is None
+        ):
+            if not self._logged:
+                logger.info("Selecting sorted Ergo verification graph at batch size 16")
+                self._logged = True
+            return self.sorted_label
+        return self.capture_labels[0]
 
 
 def _full_attn_kv_split_sm_count(
@@ -279,6 +305,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     needs_cpu_seq_lens: bool = False
     # Layers that --kv-cache-dtype-skip-layers keeps in the model dtype.
     _model_dtype_kv_layer_ids: frozenset = frozenset()
+    _keep_bf16_q: bool = False
+    _adaptive_full_attn_kv_splits: bool = False
+    _sorted_verify_splits: bool = False
 
     supports_ragged_verify_graph: bool = True
     # Set in __init__ when decode length-group plans are reused within a forward.
@@ -471,11 +500,18 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         self._model_dtype_kv_layer_ids = frozenset()
         if (
             not model_runner.is_draft_worker
-            and isinstance(self._swa_kv_pool, SWAKVPool)
-            and self._swa_kv_pool.swa_dtype != self._swa_kv_pool.dtype
+            and mixed_window_dtype(self._swa_kv_pool) is not None
         ):
             self._model_dtype_kv_layer_ids = frozenset(
-                self._swa_kv_pool.swa_kv_pool.model_layer_ids
+                self._swa_kv_pool.layer_router.sub_pool(
+                    IdSpaceKind.SLIDING_WINDOW
+                ).layer_ids
+            )
+            # Mixed SWA precision with FlashInfer prefill keeps BF16 queries
+            # end to end. GenMHA supports BF16 Q + FP8 KV only in decode.
+            self._keep_bf16_q = (
+                model_runner.prefill_attention_backend_str == "flashinfer"
+                and self.q_data_type == torch.bfloat16
             )
         # Raw full->swa index mapping tensor for the fused cuda-graph
         # metadata kernel (gather + // page_size happen on device). The unified
@@ -588,8 +624,28 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         self._full_attn_kv_splits = (
             0 if self.is_xqa_impl else envs.SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS.get()
         )
+        self._adaptive_full_attn_kv_splits = (
+            envs.SGLANG_OPT_ERGO_ADAPTIVE_KV_SPLITS.get()
+            and self._keep_bf16_q
+            and self.data_type == torch.float8_e4m3fn
+            and getattr(getattr(config, "hf_config", None), "model_type", None)
+            == "ergo"
+            and current_arch().is_sm(10, 3)
+        )
         if self._full_attn_kv_splits > 1:
             self._init_full_attn_kv_splits(v_head_dim=config.v_head_dim)
+        self._sorted_verify_splits = (
+            self._adaptive_full_attn_kv_splits
+            and envs.SGLANG_OPT_ERGO_SORTED_KV_SPLITS.get()
+            and self._full_attn_kv_splits == 64
+            and self._full_attn_kv_split_min_bs == 1
+            and self._full_attn_kv_split_max_ctas
+            >= 32 * SortedVerifyGraphVariants.batch_size
+            and self.decode_seq_len_splits == 1
+            and getattr(self, "dcp_size", 1) == 1
+            and not model_runner.is_draft_worker
+            and self.page_size == 64
+        )
         self.decode_split_hoist = (
             self.decode_seq_len_splits > 1
             and envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
@@ -650,6 +706,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             or not torch.cuda.is_available()
             or not self.speculative_num_draft_tokens
             or self.is_xqa_impl
+            or self._keep_bf16_q
             or torch.cuda.get_device_capability(self.device)
             not in _PRIMS_TS_COMPUTE_CAPABILITIES
             or self.data_type != torch.float8_e4m3fn
@@ -747,13 +804,20 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             self.workspace_buffer.numel() // 2 // scratch_bytes_per_cta,  # uint8
             self._multi_ctas_kv_counter_buffer.numel() // 4 // 8 * 8,
         )
+        adaptive = (
+            " Adaptive splitting enabled for nine-row verification with one KV head."
+            if self._adaptive_full_attn_kv_splits and self._full_attn_kv_splits == 64
+            else ""
+        )
         print_info_once(
             f"TRTLLM MHA full-attention decode: {self._full_attn_kv_splits} KV "
             f"splits per (request, KV head) at batch >= "
-            f"{self._full_attn_kv_split_min_bs}."
+            f"{self._full_attn_kv_split_min_bs}.{adaptive}"
         )
 
-    def _full_attn_kv_split_scope(self, *, window_left: int, batch_size: int, kv_cache):
+    def _full_attn_kv_split_scope(
+        self, *, window_left: int, batch_size: int, query: torch.Tensor, kv_cache
+    ):
         """The SM-count scope of one trtllm-gen decode call under
         SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS; a no-op on sliding-window layers."""
         if (
@@ -763,10 +827,44 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         ):
             return contextlib.nullcontext()
         k_cache = kv_cache[0] if isinstance(kv_cache, (tuple, list)) else kv_cache
+        num_kv_heads = k_cache.shape[-3]  # HND paged cache
+        splits = self._full_attn_kv_splits
+        # As more requests supply parallelism, use fewer partials per KV head.
+        # Apply the workspace and counter limits to the selected split count.
+        if (
+            self._adaptive_full_attn_kv_splits
+            and splits == 64
+            and num_kv_heads == 1
+            and 24 <= batch_size <= 64
+            and query.shape[0] == 9 * batch_size
+            and query.dtype == torch.bfloat16
+            and k_cache.dtype == torch.float8_e4m3fn
+        ):
+            splits = 32 if batch_size < 40 else 24
+        elif (
+            self._sorted_verify_splits
+            and batch_size == SortedVerifyGraphVariants.batch_size
+            and window_left == -1
+            and query.shape == (batch_size * SortedVerifyGraphVariants.width, 8, 128)
+            and query.dtype == torch.bfloat16
+            and k_cache.shape[-3:] == (1, 64, 128)
+            and k_cache.dtype == torch.float8_e4m3fn
+        ):
+            from sglang.srt.model_executor.runner_utils.capture_mode import (
+                get_capture_attention_variant,
+            )
+
+            # The override is baked into a separate graph. Eager calls and the
+            # default graph (including a padded replay) keep the original split.
+            if (
+                get_capture_attention_variant()
+                == SortedVerifyGraphVariants.sorted_label
+            ):
+                splits = 32
         sm_count = _full_attn_kv_split_sm_count(
-            splits=self._full_attn_kv_splits,
+            splits=splits,
             batch_size=batch_size,
-            num_kv_heads=k_cache.shape[-3],  # HND paged cache
+            num_kv_heads=num_kv_heads,
             device_sm_count=self._device_sm_count,
             max_split_ctas=self._full_attn_kv_split_max_ctas,
         )
@@ -1652,7 +1750,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             cache_loc=self._get_layer_cache_loc(layer, forward_batch),
             k_scale=k_scale.to(torch.float32).reshape(1),
             v_scale=v_scale.to(torch.float32).reshape(1),
-            quantize_q=not self.is_xqa_impl,
+            quantize_q=not self.is_xqa_impl and not self._keep_bf16_q,
         )
 
     def init_forward_metadata_out_graph(
@@ -2137,6 +2235,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             with self._full_attn_kv_split_scope(
                 window_left=window_left,
                 batch_size=group_query.shape[0] // q_len_per_req,  # as FlashInfer
+                query=group_query,
                 kv_cache=kv_cache,
             ):
                 result = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
@@ -2280,7 +2379,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         use_fused_fp8_path = self._should_use_fused_fp8_path(
             save_kv_cache, k, forward_batch, layer, kv_dtype
         )
-        use_fused_qkv = use_fused_fp8_path and not self.is_xqa_impl
+        use_fused_qkv = (
+            use_fused_fp8_path and not self.is_xqa_impl and not self._keep_bf16_q
+        )
 
         if use_fused_fp8_path:
             fused_q = self._fused_fp8_qkv_kv_cache(
@@ -2316,8 +2417,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     **kv_write_kwargs,
                 )
 
-        # For XQA, q_dtype should be bf16. For trtllm-gen,
-        # q_dtype should be FP8 when KV is in FP8.
+        # XQA and mixed-precision BF16-query runs only quantize K/V.
         q_scale = 1.0
         if self.dcp_size > 1:
             q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
@@ -2333,6 +2433,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             elif (
                 kv_dtype == torch.float8_e4m3fn
                 and not self.is_xqa_impl
+                and not self._keep_bf16_q
                 and not use_fused_qkv
             ):
                 q = q.to(torch.float8_e4m3fn)
@@ -2437,7 +2538,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         use_fused_fp8_path = self._should_use_fused_fp8_path(
             save_kv_cache, k, forward_batch, layer, kv_dtype
         )
-        use_fused_qkv = use_fused_fp8_path and not self.is_xqa_impl
+        use_fused_qkv = (
+            use_fused_fp8_path and not self.is_xqa_impl and not self._keep_bf16_q
+        )
 
         if use_fused_fp8_path:
             fused_q = self._fused_fp8_qkv_kv_cache(
@@ -2486,6 +2589,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         elif (
             kv_dtype == torch.float8_e4m3fn
             and (not self.is_xqa_impl or not uses_decode_kernel)
+            and not self._keep_bf16_q
             and not use_fused_qkv
         ):
             q = q.to(torch.float8_e4m3fn)
