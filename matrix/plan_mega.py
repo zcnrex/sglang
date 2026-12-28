@@ -1,14 +1,14 @@
 """Schedule closed copy/compute groups in JIT-compiled DeepGEMM."""
 
+import os
 import re
 from hashlib import sha256
 from pathlib import Path
 
 import numpy as np
-from binary import emit, field, read, pack
+from binary import emit, field, pack, read
 
-from schedule import list_schedule, transformer
-
+from schedule import dependencies, list_schedule, transformer
 
 # Audited sm_107a EP4 instruction images. Different JIT configurations need
 # their own checks of branch targets, descriptor lifetimes and TMEM layout.
@@ -69,12 +69,17 @@ def groups(ops, words):
                 yield i, "tma"
 
 
-def order(kind, model):
+def order(kind, model, attention_graph=False):
     n = {"tc": 4, "tc3": 5, "tma": 3}[kind]
-    g = np.zeros((n, n), dtype=int)
-    g[:2, 2] = 1
-    for i in range(2, n - 1):
-        g[i, i + 1] = 1
+    # Two copies produce distinct virtual resources. The join reads both.
+    # Each following node consumes the ordered effect of the previous one.
+    # A unit edge enforces precedence, not a latency prediction for async ops.
+    effects = [(0,), (1,), (2, 0, 1)] + [(j, j - 1) for j in range(3, n)]
+    if model and attention_graph:
+        from graph_heads import dependencies as analyze
+    else:
+        analyze = dependencies
+    g = np.minimum(analyze(effects), 1)
     slots = (
         transformer(g, priority=[0, 4] + [0] * (n - 2)) if model else list_schedule(g)
     )
@@ -84,10 +89,13 @@ def order(kind, model):
     return ids[:2]
 
 
-def rewrite(ops, words, windows, model, hint):
+def rewrite(ops, words, windows, model, hint, attention_graph=False):
     out = words.copy()
+    eligible = []
+    priority = []
+    radius = {"near": 2, "mid": 4, "far": 8}.get(hint, 0)
     for i, kind in windows:
-        a, b = order(kind, model)
+        a, b = order(kind, model, attention_graph)
         if a and kind == "tma":
             prev = (words[i - 1] >> 105) & 15
             out[i - 1] = field(words[i - 1], 105, 4, prev + ((words[i] >> 105) & 15))
@@ -100,14 +108,23 @@ def rewrite(ops, words, windows, model, hint):
             continue
         if ((out[i] >> 105) & 15) not in range(1, 12):
             continue
-        if hint in ("alu", "role") and op.startswith(
+        if (radius or hint in ("alu", "role")) and op.startswith(
             ("FFMA ", "FMUL ", "FADD ", "FSEL ", "MUFU.")
         ):
-            out[i] = field(out[i], 109, 1, 0)
-        if hint == "role" and (
+            eligible.append(i)
+            priority.append(
+                1 + ((out[i] >> 105) & 15) + 4 * int(op.startswith(("FFMA ", "MUFU.")))
+            )
+        if (radius or hint == "role") and (
             op.startswith("U") or " USYNCS." in op or " UTMALDG." in op
         ):
             out[i] = field(out[i], 109, 1, 1)
+    if attention_graph or radius:
+        from policy import handoffs
+
+        eligible = handoffs(eligible, priority, radius, model)
+    for i in eligible:
+        out[i] = field(out[i], 109, 1, 0)
     return out
 
 
@@ -123,13 +140,31 @@ def variants(src, count):
     folder = Path(f"variants/{count}")
     folder.mkdir(parents=True, exist_ok=True)
     paths = {}
-    for hint in ("base", "alu", "role"):
+    study = os.environ.get("MEGA_STUDY", "legacy")
+    hints = ["base", "alu", "role"]
+    if study in ("sweep", "deploy"):
+        hints += ["near", "mid", "far"]
+    elif study not in ("legacy", "replay"):
+        raise ValueError("Unknown MegaMoE study")
+    if study == "deploy":
+        from compare_mega import load, plan
+
+        selected = plan(load(Path(os.environ["MEGA_CALIBRATION"])), count)
+        if any(k.split("-", 1)[1] not in hints for k in selected):
+            raise ValueError("Unknown selected policy")
+    else:
+        selected = None
+    for hint in hints:
         for name in ("list", "net"):
-            new = rewrite(ops, words, windows, name == "net", hint)
+            if selected is not None and f"{name}-{hint}" not in selected:
+                continue
+            new = rewrite(ops, words, windows, name == "net", hint, study != "legacy")
             key = f"{name}-{hint}"
             dest = folder / (key + ".cubin")
             emit(src, dest, words, new)
             paths[key] = dest
+    if selected is not None:
+        return paths
     dest = folder / "alu-only.cubin"
     emit(src, dest, words, rewrite(ops, words, [], False, "alu"))
     paths["alu-only"] = dest

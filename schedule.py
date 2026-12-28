@@ -93,9 +93,21 @@ ONE, REAL, ID, HEIGHT, FAN, PENDING, COOL, AGE, TMP, READY, WIN, HITS, PRIOR = n
 )
 
 
+def attend(scores, values=None):
+    """Constant-query attention on the last axis with integer logits.
+
+    A unique integer maximum saturates in float64. Without explicit values
+    the value vectors are the positions' one-hot basis.
+    """
+    weights = np.exp(1024.0 * (scores - scores.max(axis=-1, keepdims=True)))
+    if values is None:
+        return weights / weights.sum(axis=-1, keepdims=True)
+    return (weights * values).sum(axis=-1) / weights.sum(axis=-1)
+
+
 def head(h, key, value, mask=None):
     q = h @ ONE
-    k = 1024 * (h @ key)
+    k = h @ key
     v = h @ value
     if mask is None:
         scores = q[:1, None] * k
@@ -103,8 +115,7 @@ def head(h, key, value, mask=None):
     else:
         scores = q[:, None] * k[mask]
         values = v[mask]
-    weights = np.exp(scores - scores.max(axis=1, keepdims=True))
-    return (weights * values).sum(1) / weights.sum(1)
+    return attend(scores, values)
 
 
 def neighbors(edges):

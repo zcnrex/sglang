@@ -64,7 +64,15 @@ def plan(ops, words):
     return tail, mma, regs
 
 
-def schedule_region(regs, mode):
+def region_operands(regs):
+    # Include both registers of each B fragment. Accumulators are tied
+    # but disjoint and A is read-only in this region.
+    ops = [(r,) for r in range(204, 210)]
+    ops.extend((d, a, b, b + 1, c) for d, a, b, c in regs[4:28])
+    return ops
+
+
+def schedule_region(regs, mode, graph_builder=None):
     # Each load produces half of one B fragment. The two phases have a fixed
     # boundary with loop bookkeeping, so retain their relative order on emission.
     nodes = list(range(4, 28))
@@ -73,6 +81,11 @@ def schedule_region(regs, mode):
         b = regs[j][2]
         if 204 <= b < 210:
             g[b - 204 : b - 202, 6 + j - 4] = 4
+    if graph_builder is not None:
+        predicted = graph_builder(region_operands(regs))
+        if not np.array_equal(predicted, g):
+            raise ValueError("Different GEMM operand dependencies")
+        g = predicted
     if mode == "list":
         result = list_schedule(g)
     else:
@@ -89,9 +102,9 @@ def schedule_region(regs, mode):
     ] + list(range(28, 32))
 
 
-def variant(ops, words, mode, split, issue, spacing):
+def variant(ops, words, mode, split, issue, spacing, *, graph_builder=None):
     tail, mma, regs = plan(ops, words)
-    ld_order, order = schedule_region(regs, mode)
+    ld_order, order = schedule_region(regs, mode, graph_builder)
     if sorted(order) != list(range(32)) or sorted(ld_order) != list(range(6)):
         raise ValueError("Not a permutation")
     out = words.copy()

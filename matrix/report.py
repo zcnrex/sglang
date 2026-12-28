@@ -53,6 +53,10 @@ def main():
                 controls.append("reload")
             if name.startswith("net") and name.replace("net", "list", 1) in names:
                 controls.append(name.replace("net", "list", 1))
+            elif name.startswith("net-"):
+                lists = [key for key in names if key.startswith("list-")]
+                if len(lists) == 1:
+                    controls.append(lists[0])
             print(name, *(f"vs {ref} {compare(runs, name, ref)}" for ref in controls))
 
 

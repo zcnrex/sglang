@@ -2,6 +2,8 @@
 
 The SASS scheduling comparisons keep CUDA source, compilation, arithmetic, launch geometry and register allocation fixed. Separate experiments vary physical register assignment and the CUDA implementation. The original optimized machine code is the baseline. A critical-path list scheduler and a programmed looped transformer choose legal instruction orders within selected windows. A host pass assigns controls. Both schedulers get the same control policies. [Results](RESULTS.md) separate the effects of those policies from the instruction order.
 
+[Replay the list and transformer comparison on the saved MegaMoE trials](ATTENTION.md#replay-the-paired-measurements).
+
 ## Coverage
 
 | Task | Implementation | Limits |
@@ -13,7 +15,7 @@ The SASS scheduling comparisons keep CUDA source, compilation, arithmetic, launc
 | Software pipelining | [Single and double buffering](tiled.cu) and a [SASS pass](pipeline.py) on the double-buffered loop | One tile of lookahead, one CTA barrier per steady-state iteration in the two-stage variant |
 | Tile selection | [Measured discrete search](select_tiles.py) with compilation and spill checks | Four CTA tiles × two stage counts × two layouts |
 
-The transformer participates in instruction selection. Host code constructs constraints, colors registers, searches layouts and selects configurations. The physical coloring and shared-memory experiments target GEMM. MegaMoE retains DeepGEMM's allocator, tiles and software pipeline.
+The [looped attention extension](ATTENTION.md) implements all six decisions. It compares [dependency and coloring heads](GRAPH.md) with graph algorithms and [layout, pipeline and tile heads](CHOICES.md) with conventional search. The original commands below retain their baseline implementations. The physical coloring and shared-memory experiments target GEMM. MegaMoE retains DeepGEMM's allocator, tiles and software pipeline.
 
 ## Reproduction
 
