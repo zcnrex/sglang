@@ -31,7 +31,7 @@ The real kernel has 38 groups, all mutually interfering. Three groups reused for
 
 ## Checks and CPU time
 
-64 randomized FFMA blocks across four sizes matched the reference graph and the same-policy list schedule, including an independent pairwise hazard check. Both GEMM schedules matched the conventional graph builder's emitted words. For the original and rescheduled kernels, all 384 words in each recolored image matched the previously benchmarked conventional images. Thus the existing [coloring GPU results](RESULTS.md#register-allocation) apply to both implementations.
+64 randomized FFMA blocks across four sizes matched the reference graph and the same-policy list schedule, including an independent pairwise hazard check. Both GEMM schedules matched the conventional graph builder's emitted words. For the original and rescheduled kernels, all 384 words in each recolored image matched the previously benchmarked conventional images. The [original coloring results](RESULTS.md#register-allocation) therefore apply to both implementations. A fresh SM107 run with `TASK=search ATTENTION=1` repeated the word checks and measured the recolored transformer schedule against the same schedule without recoloring. Time savings ranged from −0.03% to +0.07% across five shapes. Physical renaming added little here. Replay these ratios with `python3 matrix/report.py matrix/paired/registers.csv`.
 
 | Task | Conventional µs | Transformer µs |
 | --- | ---: | ---: |

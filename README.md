@@ -6,7 +6,7 @@ The reuse-aware priority improved large-grid GPU time by 2.08% on 30 fresh kerne
 
 ## Matrix kernels
 
-The [six-task extension](matrix/ATTENTION.md) includes an offline replay of paired SM107 MegaMoE measurements. At 1,024 tokens per GPU, a separately calibrated transformer schedule saved 4.215% against ptxas and 0.460% against a tuned list scheduler. Results depend on token count. The replay uses existing measurements and requires only NumPy.
+The [six-task extension](matrix/ATTENTION.md) ran on SM107. At 1,024 tokens per GPU the transformer schedule reduced **DeepGEMM MegaMoE** time by **4.161% vs ptxas** and **0.337% vs independently tuned list scheduling** on two held-out seeds. A second four-GPU run using a previously selected policy measured 4.242% and 0.434% respectively. Most of the compiler gap comes from warp yield hints. Results vary by token count. The [paired data](matrix/paired/) can be replayed with NumPy.
 
 The [matrix experiment](matrix/README.md) extends the scheduler to two tensor-core GEMMs and a four-GPU DeepGEMM MegaMoE launch. See the [matrix comparisons and controls](matrix/RESULTS.md) for results against ptxas and list scheduling. The remaining sections describe the original FFMA study.
 

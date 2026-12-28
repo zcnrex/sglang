@@ -4,7 +4,13 @@
 
 ## Reproduce
 
-Run from the branch root. Use the [single-GPU tile sweep](README.md#register-assignment-and-tiled-gemm-search) to produce `tiles-501.csv` and `tiles-502.csv`. Replaying the decisions requires only NumPy and those two files.
+From the branch root, replay the fresh shortlist with Python and NumPy. The [CSV files](paired/) contain ratios relative to each round’s reference kernel.
+
+```bash
+PYTHONPATH=. python3 matrix/choices.py --data matrix/paired
+```
+
+For the full grid, use the [single-GPU tile sweep](README.md#register-assignment-and-tiled-gemm-search) to produce `tiles-501.csv` and `tiles-502.csv`. Replaying the decisions requires only NumPy and those two files.
 
 ```bash
 export PYTHONPATH="$PWD:${PYTHONPATH:-}" OPENBLAS_NUM_THREADS=1
@@ -44,14 +50,14 @@ CPU values are median host microseconds over 51 repetitions on a local Apple Sil
 | Two six-panel DAGs and stage choice | 59.3 | 2330.2 |
 | 16 candidates × 31 paired trials | 29.5 | 156.3 |
 
-All five shapes selected the 32×32 warp tile, 64×64 CTA, two stages and XOR mask 3. Limiting the original timing rows to four analytically shortlisted candidates produced the same winner on every shape. This is a replay of the full sweep. A fresh reduced sweep may differ due to launch order and device variation.
+All five shapes selected the 32×32 warp tile, 64×64 CTA, two stages and XOR mask 3. Limiting the original timing rows to four analytically shortlisted candidates produced the same winner on every shape. A separate SM107 run with `TASK=search ATTENTION=1` compiled and timed just those four candidates and the reference. It repeated the same five choices. Both runs used seed 501 for selection and seed 502 for validation, with 31 paired rounds per shape and seed.
 
-| M × N × K | Seed 502 selected time / reference | Transformer / conventional |
-| --- | ---: | ---: |
-| 256 × 512 × 8192 | 0.66608 | 1.00000 |
-| 512 × 2048 × 8192 | 0.62272 | 1.00000 |
-| 1024 × 4096 × 4096 | 0.38503 | 1.00000 |
-| 2048 × 2048 × 2048 | 0.41520 | 1.00000 |
-| 4096 × 4096 × 4096 | 0.35887 | 1.00000 |
+| M × N × K | Full sweep, selected / reference | Fresh shortlist, selected / reference | Transformer / conventional |
+| --- | ---: | ---: | ---: |
+| 256 × 512 × 8192 | 0.66608 | 0.66579 | 1.00000 |
+| 512 × 2048 × 8192 | 0.62272 | 0.62098 | 1.00000 |
+| 1024 × 4096 × 4096 | 0.38503 | 0.38518 | 1.00000 |
+| 2048 × 2048 × 2048 | 0.41520 | 0.42255 | 1.00000 |
+| 4096 × 4096 × 4096 | 0.35887 | 0.35777 | 1.00000 |
 
 The reference is the 64×64 CTA with one stage and mask 0. The transformer/conventional ratio follows from selecting the same binary. Layout and staging account for the measured improvement against the reference.

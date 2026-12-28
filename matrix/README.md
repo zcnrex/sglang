@@ -2,7 +2,7 @@
 
 The SASS scheduling comparisons keep CUDA source, compilation, arithmetic, launch geometry and register allocation fixed. Separate experiments vary physical register assignment and the CUDA implementation. The original optimized machine code is the baseline. A critical-path list scheduler and a programmed looped transformer choose legal instruction orders within selected windows. A host pass assigns controls. Both schedulers get the same control policies. [Results](RESULTS.md) separate the effects of those policies from the instruction order.
 
-[Replay the list and transformer comparison on the saved MegaMoE trials](ATTENTION.md#replay-the-paired-measurements).
+See [the fresh four-GPU comparison](ATTENTION.md) or [replay the paired MegaMoE trials](ATTENTION.md#replay-the-paired-measurements) with NumPy.
 
 ## Coverage
 

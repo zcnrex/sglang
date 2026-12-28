@@ -47,16 +47,19 @@ def plan(train, count):
     return choose(rows, "list", False), choose(rows, "net", True)
 
 
-def evaluate(train, tests):
+def evaluate(train, tests, selected_only=False):
     if not train or not tests[0] or any(d.keys() != tests[0].keys() for d in tests):
         raise ValueError("Inconsistent shapes")
     for n in tests[0]:
         left, right = plan(train, int(n))
         runs = [d[n] for d in tests]
-        expected = set(next(iter(train.values()))[0]) - {"alu-only"}
-        if any(
-            set(row) - {"alu-only"} != expected for run in runs for row in run.values()
-        ):
+        expected = (
+            {"ptxas", "reload", left, right}
+            if selected_only
+            else set(next(iter(train.values()))[0]) - {"alu-only"}
+        )
+        optional = set() if selected_only else {"alu-only"}
+        if any(set(row) - optional != expected for run in runs for row in run.values()):
             raise ValueError("Different sweep candidates")
 
         def stats(a, b):
@@ -84,12 +87,17 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("calibration", type=Path)
     p.add_argument("test", type=Path, nargs="+")
+    p.add_argument(
+        "--selected-only",
+        action="store_true",
+        help="Require evaluation runs to contain just the two calibrated schedules and both controls",
+    )
     args = p.parse_args()
     files = [args.calibration, *args.test]
     if len({p.resolve() for p in files}) != len(files):
         raise ValueError("Use distinct calibration and evaluation files")
     train = load(args.calibration)
-    evaluate(train, [load(path) for path in args.test])
+    evaluate(train, [load(path) for path in args.test], args.selected_only)
     for fn in (select, conventional):
         times = []
         for rows in train.values():
