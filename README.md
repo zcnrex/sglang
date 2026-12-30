@@ -6,7 +6,9 @@ The reuse-aware priority improved large-grid GPU time by 2.08% on 30 fresh kerne
 
 ## Matrix kernels
 
-The [joint six-task MegaMoE experiment](matrix/JOINT.md) reduced kernel time against **ptxas and the original tuned list scheduler at all nine tested counts** on four SM107 GPUs. Geometric mean time savings were **2.846% and 1.762%** respectively across the nine counts. At 1,024 tokens per GPU the reductions were 10.881% and 7.282%. A stronger list scheduler with the expanded kernel search won three counts. The transformer's geometric mean advantage against it was 0.124%.
+The [latest MegaMoE comparison](matrix/REFINEMENT.md) beat all three published baselines at all nine measured token counts on SM107. Geometric mean kernel time savings were **0.571% vs joint list**, **2.128% vs tuned list** and **3.254% vs ptxas**. Only the transformer received additional tuning. The [two selection stages and both evaluations](matrix/REFINEMENT.md#numpy-replay) replay with NumPy.
+
+The [earlier joint six-task MegaMoE experiment](matrix/JOINT.md) reduced kernel time against **ptxas and the original tuned list scheduler at all nine tested counts** on four SM107 GPUs. Geometric mean time savings were **2.846% and 1.762%** respectively across the nine counts. At 1,024 tokens per GPU the reductions were 10.881% and 7.282%. A stronger list scheduler with the expanded kernel search won three counts. The transformer's geometric mean advantage against it was 0.124%.
 
 The [paired measurements](matrix/paired/joint/) include every search and evaluation round. [Replay the decisions and comparisons](matrix/JOINT.md#replay-with-numpy) without a GPU. The [earlier scheduling study](matrix/ATTENTION.md) isolates local SASS changes on fixed DeepGEMM templates.
 

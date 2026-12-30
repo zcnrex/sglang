@@ -1,0 +1,344 @@
+{
+  "8": {
+    "list": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 6,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 4408,
+      "sha256": "635c4d1135eb9a349f78f5c84482e46620fde4a1e58dddb8aa06dec4aa06c4cb"
+    },
+    "net": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 14,
+      "UTCQMMA.": 14,
+      "UTMALDG.": 20,
+      "instructions": 4544,
+      "sha256": "31be613548c7da9c7bf5972048c003bec596063ac6a0193acbd16e56c1bd3a21"
+    },
+    "ptxas": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 6,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 4416,
+      "sha256": "e5ba1ab10570b1703a9b1b7d0ea07644bd2e5e0f5c0ec1a6c194a5634fb531c2"
+    },
+    "tuned": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 6,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 4416,
+      "sha256": "7177e34987a831c7a9fb17facfe8749221ba2937183c574ac64fc5a896190810"
+    }
+  },
+  "64": {
+    "list": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 6,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 4728,
+      "sha256": "0097ef433fd4480c72587aa5cd44a477e21c07f50175999a40fb7f3be89500c5"
+    },
+    "net": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 6,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 4704,
+      "sha256": "ab97074a66597772c9c36a4852332ed532b5c80eb75ff06b959cc4d937db992f"
+    },
+    "ptxas": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 6,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 5264,
+      "sha256": "e8cc577ed17bde90d3cd1122c242f5315793b297a6ceb0e590505c12daca6965"
+    },
+    "tuned": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 6,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 5264,
+      "sha256": "335aec9d9eb454ba3d2d38b403f6f39a75fcd6715a66a61a958f790cd06159db"
+    }
+  },
+  "256": {
+    "list": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 6,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 5848,
+      "sha256": "eb101b2b31e5b86082392e65dc6ede3591f38d5959dddf784f7eb5252aa6ca7a"
+    },
+    "net": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 6,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 20,
+      "instructions": 5904,
+      "sha256": "7f2f216fa57181ff400988cafff027abda5043f901295d600bf4b162b65293e8"
+    },
+    "ptxas": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 6,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 6384,
+      "sha256": "750ca5f387575d8107fcb72e14a5313bc5fd94ae798ea543adccfde313d39b4b"
+    },
+    "tuned": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 6,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 6384,
+      "sha256": "7aa2b8aa6841b450d1d1a27155e84fbca3416c0ef9bef0caf1a47823a17f311b"
+    }
+  },
+  "768": {
+    "list": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 9,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 7616,
+      "sha256": "2381821cb24bbb15910bd0e1cc3f97b1563a28c859c9ed51947476251199f66f"
+    },
+    "net": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 9,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 8,
+      "instructions": 7416,
+      "sha256": "03c22d0e401aadf30f5e664cec90b170c33bca96fe121d041784388f6d072751"
+    },
+    "ptxas": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 9,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 7544,
+      "sha256": "a6ac675a05e44189d723b02ebe22247f668fbdc350e1dd12e7af7db5f490d46e"
+    },
+    "tuned": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 9,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 7544,
+      "sha256": "36eaa3a47bdb870458b4b9b4e7b1ba17c7cfa4ce15f6178505ba93889528ce56"
+    }
+  },
+  "896": {
+    "list": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 9,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 8520,
+      "sha256": "877227c7313bd94dcd968f1c85a3136e5e8cc0e146955519a734d5471d75e02f"
+    },
+    "net": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 9,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 8,
+      "instructions": 8272,
+      "sha256": "5ce9a1770fadc5c479d1ee7a421e1644aaf1ae24b8f538cbfba292e472abe3d9"
+    },
+    "ptxas": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 9,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 8704,
+      "sha256": "05f6171248f291fd7974886c3e25f29488ba193275e692f606a13cfce0c72c21"
+    },
+    "tuned": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 9,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 8704,
+      "sha256": "8013ad24a0ad7c7bc22508e20a9a1c3b767eeb57d1db6580cc3220c8b4a2b777"
+    }
+  },
+  "1024": {
+    "list": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 9,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 8520,
+      "sha256": "5017482a9aaeb2864a7bbcb7619d0728219200788eb93300394ba8aa8c3fa2df"
+    },
+    "net": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 9,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 8448,
+      "sha256": "1027899cc3f9f8468a85fc39f89cc2bc244d867c3d6d9e6f3b518871eca9e0d1"
+    },
+    "ptxas": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 6,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 6384,
+      "sha256": "750ca5f387575d8107fcb72e14a5313bc5fd94ae798ea543adccfde313d39b4b"
+    },
+    "tuned": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 6,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 6384,
+      "sha256": "de2cc6529436137575d4736887275fa072441a09943bb89c0978220d3be1df2b"
+    }
+  },
+  "1152": {
+    "list": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 9,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 7608,
+      "sha256": "6bd15c80dc4f30467c9f988ae40c2f9dba0ca650ffbf1f03126f24f5e81623c8"
+    },
+    "net": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 9,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 8,
+      "instructions": 7416,
+      "sha256": "74cda3c844afa9b9535ca6ed6f7120f8b4ec223dbfb8552883f092c89266fdba"
+    },
+    "ptxas": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 9,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 7544,
+      "sha256": "a6ac675a05e44189d723b02ebe22247f668fbdc350e1dd12e7af7db5f490d46e"
+    },
+    "tuned": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 9,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 7544,
+      "sha256": "4035313c5dc22a33792a9c5bb08681f50bd7b633fc26f0e5df84d46b6b4b124f"
+    }
+  },
+  "1280": {
+    "list": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 9,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 7608,
+      "sha256": "7fce8a3413469e725bb9c08990da2a142858fd3dfb462c7f405234443fc01550"
+    },
+    "net": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 9,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 8,
+      "instructions": 7416,
+      "sha256": "74cda3c844afa9b9535ca6ed6f7120f8b4ec223dbfb8552883f092c89266fdba"
+    },
+    "ptxas": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 9,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 7544,
+      "sha256": "a6ac675a05e44189d723b02ebe22247f668fbdc350e1dd12e7af7db5f490d46e"
+    },
+    "tuned": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 9,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 7544,
+      "sha256": "f7c510c82a70de00c3ea1e3acf9e9021b800bd8c6516160333cc6f0f7d7c0ab6"
+    }
+  },
+  "4096": {
+    "list": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 9,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 8632,
+      "sha256": "d885dcc6bd86df5f1d0d6f832fdb4d4100fb4fbcd8b8cbcc348ac0f55bde4515"
+    },
+    "net": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 9,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 8,
+      "instructions": 8424,
+      "sha256": "6734681aa6b0875654b8c8078562ad4143be0f48872c27203c2334800a1b9a62"
+    },
+    "ptxas": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 9,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 8704,
+      "sha256": "05f6171248f291fd7974886c3e25f29488ba193275e692f606a13cfce0c72c21"
+    },
+    "tuned": {
+      "LDL": 0,
+      "STL": 36,
+      "UTCCP.": 9,
+      "UTCQMMA.": 6,
+      "UTMALDG.": 16,
+      "instructions": 8704,
+      "sha256": "8013ad24a0ad7c7bc22508e20a9a1c3b767eeb57d1db6580cc3220c8b4a2b777"
+    }
+  }
+}

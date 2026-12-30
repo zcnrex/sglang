@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 from mega_layout import layout
+from mega_routes import combine, route_dispatch
 
 from schedule import list_schedule, transformer
 
@@ -60,7 +61,7 @@ def pipeline(blocks, ahead, model):
     return int(blocks > 1 and seq[2] == 3)
 
 
-def before_compile(header, model, activation=False):
+def before_compile(header, model, activation=False, reverse=True):
     from plan_mega import order
 
     # Each operand and its scales occupy disjoint stage arrays. Both
@@ -70,7 +71,7 @@ def before_compile(header, model, activation=False):
             "if (is_split_k) {",
             header.index("L2KBlockDependency l2_k_block_dependency"),
         )
-        scale = header.index("tma::copy<SF_BLOCK_M, 1, 0>(", start)
+        scale = header.index("tma::copy<SF_BLOCK_M, 1, 0", start)
     else:
         start = header.index(
             "if constexpr (kPackedFP4Weights) {\n                            tma::copy_nd<BLOCK_K,"
@@ -80,7 +81,7 @@ def before_compile(header, model, activation=False):
     parts = (header[start:scale], header[scale:end])
     if any("full_barriers[stage_idx]" not in x for x in parts):
         raise ValueError("Missing stage barrier")
-    sequence = order("tma", model, True)
+    sequence = order("tma", model, True, reverse)
     return header[:start] + "".join(parts[i] for i in sequence) + header[end:]
 
 
@@ -88,6 +89,45 @@ def transform(header, dims, config, model):
     m, l1, l2, stages = dims
     if sha256(header.encode()).hexdigest() != DIGEST:
         raise ValueError("Unrecognized MegaMoE header")
+    header = route_dispatch(header, config)
+    header = combine(header, config)
+    if "g" in config:
+        for name in ("acts", "acts_sf", "weights", "weights_sf"):
+            key = f"task_info.block_phase == sched::BlockPhase::Linear2 ? &tensor_map_l2_{name} :"
+            start = header.index(key)
+            end = header.index(";", start)
+            header = header[:start] + f"&tensor_map_l2_{name}" + header[end:]
+        header = header.replace(
+            "else if (task_info.block_phase == sched::BlockPhase::SharedLinear2)",
+            "else if (kHasShared and task_info.block_phase == sched::BlockPhase::SharedLinear2)",
+        )
+    if "h" in config:
+        # The EP4 specialization has no shared experts. Keep routed
+        # descriptors and remove the unused shared descriptor prefetch.
+        header = header.replace(
+            "task_info.is_shared()", "(kHasShared and task_info.is_shared())"
+        )
+        header = header.replace(
+            "cute::prefetch_tma_descriptor(&tensor_map_shared_",
+            "if constexpr (kHasShared) cute::prefetch_tma_descriptor(&tensor_map_shared_",
+        )
+    if "u" in config:
+        header = header.replace(
+            "#pragma unroll 2\n                for (uint32_t k_block_idx",
+            "#pragma unroll 4\n                for (uint32_t k_block_idx",
+        )
+    if "v" in config:
+        index = header.index(
+            "for (uint32_t k_block_idx",
+            header.index("L2KBlockDependency l2_k_block_dependency"),
+        )
+        header = header[:index] + "#pragma unroll 2\n            " + header[index:]
+    if "t" in config or "e" in config:
+        hint = "EVICT_LAST" if "t" in config else "EVICT_FIRST"
+        header = header.replace(
+            "tma::copy<SF_BLOCK_M, 1, 0>(",
+            f"tma::copy<SF_BLOCK_M, 1, 0, uint32_t, false, static_cast<uint64_t>(cute::TMA::CacheHintSm100::{hint})>(",
+        )
     if "z" in config:
         key = "tma::copy<BLOCK_N, 1, 0>("
         header = header.replace(
@@ -145,7 +185,7 @@ def build(source, include, folder, config, schedule=None):
     if header != transform(original, dims, config, False) or header == original:
         raise ValueError("Invalid template transformation")
     if schedule is not None:
-        header = before_compile(header, schedule, "d" in config)
+        header = before_compile(header, schedule, "d" in config, "o" not in config)
     dest = folder / HEADER
     dest.parent.mkdir(exist_ok=True, parents=True)
     dest.write_text(header)

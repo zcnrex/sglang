@@ -1,0 +1,53 @@
+{
+  "8": [
+    "afzdhij7",
+    "afzdhij14",
+    "afzdhij28",
+    "afzdhgij7",
+    "afzdhgij14",
+    "afzdhgij28",
+    "afzdhgvij7",
+    "afzdhgvij14",
+    "afzdhgvij28",
+    "afzdhvij7",
+    "afzdhvij14",
+    "afzdhvij28",
+    "afzdhgvuij7",
+    "afzdhgvuij14",
+    "afzdhgvuij28"
+  ],
+  "64": [
+    "32:8:afzdhij7",
+    "32:8:afzdhij14",
+    "32:8:afzdhij28",
+    "32:8:afzdhgij7",
+    "32:8:afzdhgij14",
+    "32:8:afzdhgij28",
+    "32:8:afzdhgvij7",
+    "32:8:afzdhgvij14",
+    "32:8:afzdhgvij28",
+    "32:8:afzdhvij7",
+    "32:8:afzdhvij14",
+    "32:8:afzdhvij28",
+    "32:8:afzdhgvuij7",
+    "32:8:afzdhgvuij14",
+    "32:8:afzdhgvuij28"
+  ],
+  "256": [
+    "96:24:fzdhij7",
+    "96:24:fzdhij14",
+    "96:24:fzdhij28",
+    "96:24:fzdhgij7",
+    "96:24:fzdhgij14",
+    "96:24:fzdhgij28",
+    "96:24:fzdhgvij7",
+    "96:24:fzdhgvij14",
+    "96:24:fzdhgvij28",
+    "96:24:fzdhvij7",
+    "96:24:fzdhvij14",
+    "96:24:fzdhvij28",
+    "96:24:fzdhgvuij7",
+    "96:24:fzdhgvuij14",
+    "96:24:fzdhgvuij28"
+  ]
+}

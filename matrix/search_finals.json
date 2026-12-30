@@ -1,0 +1,97 @@
+{
+  "8": [
+    "afzdhgvu7",
+    "afzdhgvu7/issue",
+    "afzdhgvu7/alu",
+    "afzdhgvu7/role",
+    "afzdhgv7/issue",
+    "afzdhgv7/role",
+    "afzdhgvu/issue",
+    "afzdhgvu",
+    "afzdhgvu4",
+    "afzdhgvu14",
+    "afzdhgwvu7",
+    "afzdhgwvu7/issue",
+    "afzdohgvu7",
+    "afzdohgvu7/issue",
+    "afzdohgv7/issue",
+    "afzdoh/issue",
+    "afzdohg/issue",
+    "afzdohw7/issue",
+    "afzdohgw7/issue",
+    "afzdohgvu/issue"
+  ],
+  "64": [
+    "32:8:afzdh",
+    "32:8:afzdh7",
+    "32:8:afzdhw",
+    "32:8:afzdhw7",
+    "32:8:afzdhgv",
+    "32:8:afzdhgv7"
+  ],
+  "256": [
+    "96:24:fzdhgvb",
+    "96:24:fzdhgvb/alu",
+    "96:24:fzdhgvb/issue",
+    "96:24:fzdhv/alu",
+    "96:24:fzdhvt",
+    "96:24:fzdhvq",
+    "96:24:fzdv",
+    "96:24:fzdhw",
+    "96:24:fzdhgvbu",
+    "96:24:fzdhgvbw"
+  ],
+  "768": [
+    "192:32:hbq/alu",
+    "192:32:hgq/alu",
+    "192:32:hq/alu",
+    "192:32:hq/role",
+    "192:32:adh/alu",
+    "192:32:adhgw/alu",
+    "192:32:adhgq/alu",
+    "192:32:adhgq/role",
+    "192:32:adhgwb/alu",
+    "192:32:adhgb/alu",
+    "192:32:adhb/alu",
+    "192:32:adhgbq/alu"
+  ],
+  "896": [
+    "240:24:phgq4",
+    "240:24:phg",
+    "240:24:phge",
+    "240:24:phgqe",
+    "240:24:phgwt",
+    "240:24:phq"
+  ],
+  "1024": [
+    "240:24:phgq4",
+    "240:24:phg",
+    "240:24:phge",
+    "240:24:phgw",
+    "240:24:phgwt",
+    "240:24:phq"
+  ],
+  "1152": [
+    "192:32:hq/alu",
+    "192:32:hq/role",
+    "192:32:hwq/role",
+    "192:32:hwq/alu",
+    "192:32:hbq/role",
+    "192:32:h/role"
+  ],
+  "1280": [
+    "192:32:hq/alu",
+    "192:32:hq/role",
+    "192:32:hwq/role",
+    "192:32:hwq/alu",
+    "192:32:hbq/role",
+    "192:32:h/role"
+  ],
+  "4096": [
+    "phq",
+    "phgqe",
+    "phgq",
+    "phg",
+    "phe"
+  ]
+}

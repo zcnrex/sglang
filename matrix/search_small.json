@@ -1,0 +1,44 @@
+{
+  "8": [
+    "afzdh",
+    "afzdv",
+    "afzdu",
+    "afzdt",
+    "afzde",
+    "afzdhv",
+    "afzdhu",
+    "afzdhq",
+    "afzdhs",
+    "afzdht",
+    "afzdhe",
+    "afzdhvu"
+  ],
+  "64": [
+    "32:8:afzdh",
+    "32:8:afzdv",
+    "32:8:afzdu",
+    "32:8:afzdt",
+    "32:8:afzde",
+    "32:8:afzdhv",
+    "32:8:afzdhu",
+    "32:8:afzdhq",
+    "32:8:afzdhs",
+    "32:8:afzdht",
+    "32:8:afzdhe",
+    "32:8:afzdhvu"
+  ],
+  "256": [
+    "96:24:fzdh",
+    "96:24:fzdv",
+    "96:24:fzdu",
+    "96:24:fzdt",
+    "96:24:fzde",
+    "96:24:fzdhv",
+    "96:24:fzdhu",
+    "96:24:fzdhq",
+    "96:24:fzdhs",
+    "96:24:fzdht",
+    "96:24:fzdhe",
+    "96:24:fzdhvu"
+  ]
+}

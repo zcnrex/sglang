@@ -1,5 +1,7 @@
 # Six optimization tasks on four-GPU DeepGEMM MegaMoE
 
+See the [follow-up against the frozen joint list](REFINEMENT.md) for the expanded search on disjoint rank streams.
+
 ## Final five-seed comparison
 
 On real DeepGEMM MegaMoE the [final transformer schedules](transfer.json) reduced median paired GPU time against **ptxas and the original tuned list scheduler at all nine tested counts**. The geometric mean of the nine per-count time ratios gives **2.846% less time vs ptxas** and **1.762% vs the original tuned list**. Against a stronger list scheduler that also searches templates, register budgets, layouts, pipeline depths and cache hints, the transformer won six counts and saved 0.124% by that measure.

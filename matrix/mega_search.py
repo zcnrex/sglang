@@ -50,9 +50,17 @@ TRANSFER = {
     256: (("96:24:fzd",), ("mid_4", "issue_4", "pack_4", "near_4", "role_4")),
     896: (("240:24:p",), ("issue", "base", "pack", "far")),
 }
+SEARCHES = {
+    path.stem: {int(n): tags for n, tags in json.loads(path.read_text()).items()}
+    for path in Path(__file__).parent.glob("search_*.json")
+}
+EXTRA = defaultdict(set)
+for menu in SEARCHES.values():
+    for count, items in menu.items():
+        EXTRA[count].update(item.partition("/")[0] for item in items)
 COMPOSED = {
     tag.split(":")[-1]
-    for menu in (COMBINATIONS, ACTIVATIONS)
+    for menu in (COMBINATIONS, ACTIVATIONS, EXTRA)
     for tags in menu.values()
     for tag in tags
 }
@@ -131,9 +139,10 @@ def joint_runs(graphs, step, capture, count):
         print(count, "default", shape(src), src)
         if not src.with_suffix(".sass").exists():
             read(src)
-    if study in (
+    if study in SEARCHES or study in (
         "calibrate",
         "validate",
+        "verify",
         "refine",
         "compose",
         "balance",
@@ -164,6 +173,20 @@ def joint_runs(graphs, step, capture, count):
                 read(source)
         runs[f"tile-{m}-{store}"] = graphs.make_replay(variant, None)
     return runs
+
+
+def issue_hints(ops, words, policy):
+    for i, op in enumerate(ops):
+        if (words[i] >> 122) & 15 or (words[i] >> 105) & 15 not in range(1, 12):
+            continue
+        if policy == "broad" and op.startswith(
+            ("F2", "FSET", "FMNMX", "PRMT", "SHF", "LOP3")
+        ):
+            words[i] = field(words[i], 109, 1, 0)
+        if policy in ("issue", "pack") and op.startswith(("U", "IADD", "IMAD", "LEA")):
+            words[i] = field(words[i], 109, 1, 1)
+        if policy == "pack" and op.startswith(("F2", "PRMT", "SHF", "LOP3")):
+            words[i] = field(words[i], 109, 1, 0)
 
 
 @cache
@@ -197,19 +220,7 @@ def schedule_image(src, model, policy):
     )
     new = rewrite(ops, words, windows, model, hint, True, mask)
     if policy in ("broad", "issue", "pack"):
-        for i, op in enumerate(ops):
-            if (new[i] >> 122) & 15 or (new[i] >> 105) & 15 not in range(1, 12):
-                continue
-            if policy == "broad" and op.startswith(
-                ("F2", "FSET", "FMNMX", "PRMT", "SHF", "LOP3")
-            ):
-                new[i] = field(new[i], 109, 1, 0)
-            if policy in ("issue", "pack") and op.startswith(
-                ("U", "IADD", "IMAD", "LEA")
-            ):
-                new[i] = field(new[i], 109, 1, 1)
-            if policy == "pack" and op.startswith(("F2", "PRMT", "SHF", "LOP3")):
-                new[i] = field(new[i], 109, 1, 0)
+        issue_hints(ops, new, policy)
     if policy == "color":
         before = new
         new = recolor(ops, before, model)
@@ -220,8 +231,44 @@ def schedule_image(src, model, policy):
     return out
 
 
+@cache
+def inspect_image(path):
+    ops, words = listing(path.with_suffix(".sass"))
+    return {
+        "sha256": sha256(pack(words)).hexdigest(),
+        "instructions": len(ops),
+        **{
+            op: sum(x.startswith(op) for x in ops)
+            for op in ("UTCQMMA.", "UTMALDG.", "UTCCP.", "LDL", "STL")
+        },
+    }
+
+
+@cache
+def yield_image(src, policy):
+    if policy not in ("alu", "role", "issue"):
+        raise ValueError("Unknown warp policy")
+    ops, words = listing(src.with_suffix(".sass"))
+    new = rewrite(ops, words, [], True, policy, True)
+    if policy == "issue":
+        issue_hints(ops, new, policy)
+    if any((a ^ b) & ~(1 << 109) for a, b in zip(words, new)):
+        raise ValueError("Unexpected instruction edit")
+    dest = src.with_name(f"{policy}.cubin")
+    if not cached(dest):
+        emit(src, dest, words, new)
+        record(dest)
+    return dest
+
+
 def candidates(graphs, step, capture, c, src, count, runs, study):
     selected = json.loads(Path(os.environ["JOINT_PLAN"]).read_text())[str(count)]
+    images = {}
+    check_images = study == "verify"
+    if check_images:
+        study = "validate"
+    if check_images and not dist.get_rank():
+        images["ptxas"] = inspect_image(src)
     wanted = defaultdict(list)
     if study == "refine":
         # Reconsider both finalists with both schedulers. Critical-path
@@ -229,7 +276,13 @@ def candidates(graphs, step, capture, c, src, count, runs, study):
         for side in ("list", "net"):
             config, hint = selected[side].split("-", 1)[1].rsplit("-", 1)
             wanted[config].append(hint)
-    elif study in ("validate", "compose", "balance", "post", "transfer"):
+    elif study in SEARCHES or study in (
+        "validate",
+        "compose",
+        "balance",
+        "post",
+        "transfer",
+    ):
         for key in ("tuned", "list", "net"):
             name, rest = selected[key].split("-", 1)
             config, hint = rest.rsplit("-", 1)
@@ -253,23 +306,29 @@ def candidates(graphs, step, capture, c, src, count, runs, study):
                 for side in ("list", "net"):
                     key = f"{side}-{tag}-post{hint}"
                     wanted[tag].append((key, side == "net", "post" + hint))
+    if study in SEARCHES:
+        for item in SEARCHES[study][count]:
+            tag, _, policy = item.partition("/")
+            hint = "source" + policy
+            wanted[tag].append((f"net-{tag}-{hint}", True, hint))
     captures = {}
     compiled = {}
     if study not in ("calibrate", "refine"):
         with ThreadPoolExecutor(max_workers=4) as pool:
             for config, requests in wanted.items():
                 for _, model, hint in requests:
-                    if hint != "source" and not hint.startswith("post"):
+                    if not hint.startswith(("source", "post")):
                         continue
-                    if config not in COMBINATIONS.get(count, ()) + ACTIVATIONS.get(
-                        count, ()
+                    if not any(
+                        config in menu.get(count, ())
+                        for menu in (COMBINATIONS, ACTIVATIONS, EXTRA)
                     ):
                         raise ValueError("Unexpected template combination")
                     *pair, tag = config.split(":")
                     pair = tuple(pair)
                     if pair and pair not in captures:
                         captures[pair] = capture_tile(step, capture, *map(int, pair))
-                    slot = (config, model if hint == "source" else False)
+                    slot = (config, model if hint.startswith("source") else False)
                     if not dist.get_rank() and slot not in compiled:
                         _, source = captures.get(pair, (c, src))
                         compiled[slot] = pool.submit(compile_one, source, tag, slot[1])
@@ -281,7 +340,7 @@ def candidates(graphs, step, capture, c, src, count, runs, study):
         paths = [None]
         if not dist.get_rank():
             scheduled = study in ("calibrate", "refine") or any(
-                h != "source" and not h.startswith("post") for _, _, h in wanted[config]
+                not h.startswith(("source", "post")) for _, _, h in wanted[config]
             )
             if scheduled and config != "stock" and not config.startswith("tile-"):
                 source = compile_one(src, config)
@@ -310,8 +369,10 @@ def candidates(graphs, step, capture, c, src, count, runs, study):
                 ]
             paths[0] = {}
             for key, model, hint in wanted[config]:
-                if hint == "source":
+                if hint.startswith("source"):
                     path = compiled[config, model].result()
+                    if hint != "source":
+                        path = yield_image(path, hint[6:])
                 elif hint.startswith("post"):
                     path = schedule_image(
                         compiled[config, False].result(), model, hint[4:]
@@ -319,8 +380,24 @@ def candidates(graphs, step, capture, c, src, count, runs, study):
                 else:
                     path = schedule_image(source, model, hint)
                 paths[0][key] = path
+                if check_images:
+                    images[key] = inspect_image(path)
             print(count, config, len(paths[0]), "scheduled")
         dist.broadcast_object_list(paths)
         for key, path in paths[0].items():
             runs[key] = graphs.make_replay(variant, os.fsencode(path))
+    if check_images and not dist.get_rank():
+        controls = json.loads(Path(__file__).with_name("controls.json").read_text())[
+            str(count)
+        ]
+        prior = json.loads(Path(__file__).with_name("transfer.json").read_text())[
+            str(count)
+        ]
+        if any(selected[k] != prior[k] for k in ("tuned", "list")):
+            raise ValueError("Changed list plan")
+        if any(images[k]["sha256"] != v for k, v in controls.items()):
+            raise ValueError("Changed baseline instruction stream")
+        if images["net"]["sha256"] in controls.values():
+            raise ValueError("Candidate identical to a baseline")
+        print("images", count, json.dumps(images, sort_keys=True))
     return runs
