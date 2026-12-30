@@ -19,8 +19,8 @@ def _domino_gru_cell(
     )
 
 
-# A full-vocab gather is one collective; the candidate pool takes four
-# all-gathers and an all-reduce. Eager stays launch bound until the gathered
+# A full-vocab gather is one collective. The candidate pool needs
+# multiple collectives. Eager stays launch bound until the gathered
 # logits are large, while a captured graph pays only GPU time.
 _DOMINO_TP_FULL_BASE_LOGITS_MAX_BYTES = 96 * 1024 * 1024
 
@@ -70,6 +70,49 @@ def _domino_tp_first_ids(
     return torch.gather(gathered_ids, 0, best_rank).squeeze(0)
 
 
+def _domino_packed_candidate_ids(
+    local_scores: torch.Tensor,
+    local_positions: torch.Tensor,
+    *,
+    org_vocab_start: int,
+    tp_group,
+) -> torch.Tensor:
+    """Gather BF16 scores and shard-local positions in one collective."""
+    batch_size, local_k = local_scores.shape
+    tp_size = int(tp_group.world_size)
+    # Store the original score bits and a signed 16-bit position. Include the
+    # actual shard origin as int64 and round the payload up to 16 bytes.
+    count = batch_size * local_k
+    # Each 16-byte block stores four candidates. Reserve two additional
+    # candidate words at the end for the origin.
+    blocks = (count + 2 + 3) // 4
+    payload = local_positions.new_full((blocks * 2,), org_vocab_start)
+    words = payload.view(torch.int32)[:count].view(torch.int16)
+    torch.stack(
+        (local_scores.view(torch.int16), local_positions.to(torch.int16)),
+        dim=-1,
+        out=words.view(batch_size, local_k, 2),
+    )
+    gathered = payload.new_empty(tp_size * payload.numel())
+    tp_group.all_gather_into_tensor(gathered, payload)
+    gathered = gathered.view(tp_size, -1)
+    origins = gathered[:, -1]
+    words = (
+        gathered.view(torch.int32)[:, :count]
+        .view(tp_size, batch_size, local_k)
+        .transpose(0, 1)
+        .reshape(batch_size, tp_size * local_k)
+        .contiguous()
+    )
+    # Sort the scores alone. A packed integer comparison would break ties by
+    # token position instead of preserving rank and local topk order.
+    scores = words.view(torch.bfloat16)[:, ::2].contiguous()
+    order = _domino_pool_positions(scores, local_k, tp_size=tp_size)
+    owners = torch.div(order, local_k, rounding_mode="floor")
+    positions = words.gather(1, order) >> 16
+    return origins[owners] + positions
+
+
 def _domino_tp_candidate_state(
     local_feedback_logits: torch.Tensor,
     *,
@@ -91,34 +134,53 @@ def _domino_tp_candidate_state(
     local_scores, local_positions = torch.topk(
         pool_scores, k=local_k, dim=-1, sorted=False
     )
-    local_ids = local_positions.to(torch.int64) + int(org_vocab_start)
+    # Branch only on properties shared by every rank. In particular, num_org
+    # can be smaller for the final shard even when the padded widths match.
+    # Small pools do not amortize the extra packing and unpacking kernels.
+    if (
+        local_scores.is_cuda
+        and torch.version.cuda is not None
+        and local_scores.dtype == torch.bfloat16
+        and tp_size == 8
+        and candidate_pool_size == local_k == 2048
+        and batch_size > 16
+        and local_vocab_size <= 32768
+    ):
+        candidate_ids = _domino_packed_candidate_ids(
+            local_scores,
+            local_positions,
+            org_vocab_start=org_vocab_start,
+            tp_group=tp_group,
+        )
+    else:
+        local_ids = local_positions.to(torch.int64) + int(org_vocab_start)
 
-    gathered_scores = torch.empty(
-        (tp_size * batch_size, local_k),
-        dtype=local_scores.dtype,
-        device=local_scores.device,
-    )
-    gathered_ids = torch.empty(
-        (tp_size * batch_size, local_k),
-        dtype=torch.int64,
-        device=local_scores.device,
-    )
-    tp_group.all_gather_into_tensor(gathered_scores, local_scores.contiguous())
-    tp_group.all_gather_into_tensor(gathered_ids, local_ids.contiguous())
-    gathered_scores = (
-        gathered_scores.view(tp_size, batch_size, local_k)
-        .permute(1, 0, 2)
-        .reshape(batch_size, tp_size * local_k)
-    )
-    gathered_ids = (
-        gathered_ids.view(tp_size, batch_size, local_k)
-        .permute(1, 0, 2)
-        .reshape(batch_size, tp_size * local_k)
-    )
-    global_positions = _domino_pool_positions(
-        gathered_scores, int(candidate_pool_size), tp_size=tp_size
-    )
-    candidate_ids = torch.gather(gathered_ids, 1, global_positions).contiguous()
+        gathered_scores = torch.empty(
+            (tp_size * batch_size, local_k),
+            dtype=local_scores.dtype,
+            device=local_scores.device,
+        )
+        gathered_ids = torch.empty(
+            (tp_size * batch_size, local_k),
+            dtype=torch.int64,
+            device=local_scores.device,
+        )
+        tp_group.all_gather_into_tensor(gathered_scores, local_scores.contiguous())
+        tp_group.all_gather_into_tensor(gathered_ids, local_ids.contiguous())
+        gathered_scores = (
+            gathered_scores.view(tp_size, batch_size, local_k)
+            .permute(1, 0, 2)
+            .reshape(batch_size, tp_size * local_k)
+        )
+        gathered_ids = (
+            gathered_ids.view(tp_size, batch_size, local_k)
+            .permute(1, 0, 2)
+            .reshape(batch_size, tp_size * local_k)
+        )
+        global_positions = _domino_pool_positions(
+            gathered_scores, int(candidate_pool_size), tp_size=tp_size
+        )
+        candidate_ids = torch.gather(gathered_ids, 1, global_positions).contiguous()
 
     owned = (candidate_ids >= int(org_vocab_start)) & (
         candidate_ids < int(org_vocab_start + num_org)
