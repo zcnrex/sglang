@@ -316,6 +316,45 @@ def _cases(shape: Shape):
     return [(0, 0.0), (0, 0.05)]
 
 
+def test_situ_negative_gate() -> None:
+    """A large negative gate still has a representable MXFP8 block scale."""
+    experts, hidden, inter = 32, 3584, 384
+    gate = torch.tensor([-20.0, -24.0, -32.0], device="cuda")
+    x = torch.zeros(len(gate), hidden, device="cuda")
+    x[:, 0], x[:, 1] = 1, gate
+    ids = torch.arange(16, dtype=torch.int32, device="cuda").repeat(len(gate), 1)
+
+    # In the interleaved layout logical up and gate rows 0 and 1 map to
+    # physical rows 0 and 8. E2M1 +1 is nibble 2 and E8M0 unity is byte 127.
+    def scales(rows, cols):
+        return torch.full(
+            (experts, rows, cols // 32), 127, dtype=torch.uint8, device="cuda"
+        )
+
+    w13 = torch.zeros(experts, 2 * inter, hidden // 2, dtype=torch.uint8, device="cuda")
+    w13[:, 0, 0] = 0x02
+    w13[:, 8, 0] = 0x20
+    w2 = torch.zeros(experts, hidden, inter // 2, dtype=torch.uint8, device="cuda")
+    w2[:, :, 0] = 0x02  # Broadcast the first activated channel to every output.
+    rows, idx, _ = _op().mxfp4_decode_moe(
+        x.to(torch.float8_e4m3fn),
+        torch.full((len(gate), hidden // 32), 127, dtype=torch.uint8, device="cuda"),
+        ids,
+        w13,
+        scales(2 * inter, hidden),
+        w2,
+        scales(hidden, inter),
+        activation="situ",
+        activation_constants=(4.0, 25.0),
+    )
+    activated = _situ(gate.double(), torch.ones_like(gate, dtype=torch.float64))
+    ref = _quant_dequant_mxfp8(activated[:, None].expand(-1, 32))[:, 0]
+    actual = rows[idx.long()].reshape(len(gate), -1)
+    torch.testing.assert_close(
+        actual, ref.to(actual.dtype)[:, None].expand_as(actual), rtol=0, atol=0
+    )
+
+
 @pytest.mark.parametrize("block_n", BLOCK_NS)
 @pytest.mark.parametrize("num_tokens", TOKENS)
 @pytest.mark.parametrize("shape", SHAPES, ids=SHAPE_IDS)

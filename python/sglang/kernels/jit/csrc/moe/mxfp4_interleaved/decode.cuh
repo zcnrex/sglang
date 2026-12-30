@@ -24,6 +24,7 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/activation.cuh>
 #include <sgl_kernel/atomic.cuh>
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
@@ -980,13 +981,13 @@ __global__ __launch_bounds__(kNumThreads, 1) void moe_kernel(
 }  // namespace device::mxfp4_moe
 
 // Kimi-K3.1 SiTU: beta tanh(gate / beta) sigmoid(gate) lb tanh(up / lb) (K3.1: beta 4, lb 25),
-// sigmoid(x) = (1 + tanh(x / 2)) / 2
+// Computing sigmoid with 1 + tanh(gate / 2) loses the negative tail before MXFP8 requantization.
 template <float kBeta, float kLinearBeta>
 SGL_DEVICE float situ(float gate, float up) {
   namespace ptx = device::mxfp4_moe::ptx;
   static_assert(kBeta > 0.0f && kLinearBeta > 0.0f);
-  constexpr float kHalfBeta = 0.5f * kBeta, kInvBeta = 1.0f / kBeta, kInvLinearBeta = 1.0f / kLinearBeta;
-  const float g = kHalfBeta * ptx::tanh_approx(gate * kInvBeta) * (1.0f + ptx::tanh_approx(gate * 0.5f));
+  constexpr float kInvBeta = 1.0f / kBeta, kInvLinearBeta = 1.0f / kLinearBeta;
+  const float g = kBeta * ptx::tanh_approx(gate * kInvBeta) * device::activation::sigmoid(gate);
   const float u = kLinearBeta * ptx::tanh_approx(up * kInvLinearBeta);
   return g * u;
 }
