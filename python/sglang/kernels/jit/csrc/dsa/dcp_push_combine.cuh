@@ -144,6 +144,26 @@ __global__ __launch_bounds__(kBlockSize, 1) void push_combine_kernel(const __gri
     const uint32_t j = row - b * hpr;
     const uint32_t h_local = r * hpr + j;
 
+    // Issue independent peer reads before waiting for LSE. Each vector has
+    // one writer per phase. Only a vector with all four words marked is
+    // final, so retry incomplete reads below before clearing the slot.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1030
+    constexpr bool kReadAhead = kWorldSize == 8;
+#else
+    constexpr bool kReadAhead = false;
+#endif
+    Vec16 ahead[kWorldSize];
+    if constexpr (kReadAhead) {
+      if (lane < kRowVecs) {
+#pragma unroll
+        for (uint32_t i = 0; i < kWorldSize; ++i) {
+          if (i != r) {
+            device::ptx::ld_relaxed_16B(ahead[i], slot(r, i) + row * kRowBytes, lane);
+          }
+        }
+      }
+    }
+
     float lse = -INFINITY;
     if (lane < kWorldSize) {
       if (lane == r) {
@@ -182,9 +202,14 @@ __global__ __launch_bounds__(kBlockSize, 1) void push_combine_kernel(const __gri
           device::ptx::ld_global_16B(x, p.v + b * p.v_stride_b + h_local * p.v_stride_h, lane);
         } else {
           uint8_t* const src = slot(r, i) + row * kRowBytes;
-          do {
+          if constexpr (kReadAhead) {
+            x = ahead[i];
+          } else {
+            x = zero;
+          }
+          while (!arrived(x)) {
             device::ptx::ld_relaxed_16B(x, src, lane);
-          } while (!arrived(x));
+          }
           device::ptx::st_global_16B(zero, src, lane);
         }
 #pragma unroll

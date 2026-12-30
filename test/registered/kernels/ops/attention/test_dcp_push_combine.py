@@ -121,6 +121,30 @@ def test_strided_inputs():
     torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
 
 
+def test_rotating_peer_payloads():
+    """Change the sole contributing peer on every call, reusing both phases."""
+    coord = _setup()
+    n, rank = coord.world_size, coord.rank_in_group
+    batch = 144
+    rows = torch.arange(batch, device="cuda")[:, None]
+    heads = torch.arange(H, device="cuda")[None, :]
+    local = slice(rank * (H // n), (rank + 1) * (H // n))
+    columns = torch.arange(pc.HEAD_DIM, device="cuda")
+    results = []
+    for step in range(n + 1):
+        owner = (rows + heads + step) % n
+        lse = torch.where(owner == rank, 0.0, float("inf"))
+        # Mark different zero word positions in each 16-byte vector.
+        mask = (columns // 2 + step) % 4 != 0
+        v = ((rank + 1 + step * n) * mask).to(torch.bfloat16)
+        v = v.expand(H, batch, -1).contiguous().transpose(0, 1)
+        out = pc.dcp_push_combine(n, v, lse)
+        expected = (owner[:, local, None] + 1 + step * n) * mask
+        results.append((out, expected.to(out.dtype).reshape_as(out)))
+    for out, expected in results:
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
 def test_cuda_graph_replay():
     coord = _setup()
     n, rank = coord.world_size, coord.rank_in_group
