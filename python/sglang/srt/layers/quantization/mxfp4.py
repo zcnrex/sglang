@@ -214,6 +214,73 @@ def _get_flashinfer_mxfp4_device_permute_indices(
     return cached_device_indices
 
 
+def _can_batch_flashinfer_mxfp4_shuffle(
+    layer: torch.nn.Module, config: MoeRunnerConfig
+) -> bool:
+    """Require whole scale tiles and 32-bit indexing across the expert batch."""
+    if (
+        getattr(config, "activation", None) != "situ"
+        or not getattr(config, "is_gated", False)
+        or getattr(config, "gate_up_interleaved", True)
+        or getattr(layer, "_has_host_backed_weights", False)
+        or layer.num_local_experts <= 1
+        or not layer.w13_weight.is_cuda
+    ):
+        return False
+
+    for weight, scale, bias in (
+        (layer.w13_weight, layer.w13_weight_scale, layer.w13_weight_bias),
+        (layer.w2_weight, layer.w2_weight_scale, layer.w2_weight_bias),
+    ):
+        if (
+            weight.dtype != torch.uint8
+            or scale.dtype != torch.uint8
+            or bias.dtype != torch.bfloat16
+            or weight.numel() >= 2**31
+            or scale.shape[:2] != weight.shape[:2]
+            or scale.shape[2] * 16 != weight.shape[2]
+            or scale.shape[1] % 128
+            or scale.shape[2] % 4
+            or any(
+                x.device != layer.w13_weight.device or not x.is_contiguous()
+                for x in (weight, scale, bias)
+            )
+        ):
+            return False
+    return True
+
+
+def _batch_shuffle_flashinfer_mxfp4_weights(layer: torch.nn.Module) -> None:
+    """Gather each projection once across all local experts, including gate/up pairing."""
+
+    def shuffle(x, *, gated, scale=False):
+        experts, rows, cols = x.shape
+        indices = _get_flashinfer_mxfp4_device_permute_indices(
+            x[0], 128, num_elts_per_sf=16 if scale else None
+        )
+        if gated:
+            # The epilogue indexes (up_i, gate_i) pairs. Compose that mapping
+            # with the checkpoint's [gate; up] halves before touching the weights.
+            indices = indices.long()
+            indices = indices // 2 + (indices % 2 == 0) * (rows // 2)
+        out = x[:, indices, :].contiguous()
+        if scale:
+            # Each expert ends at a 128x4 scale tile boundary, so flattening
+            # the leading dimensions preserves every expert's tile order.
+            out = nvfp4_block_scale_interleave(out.view(experts * rows, cols))
+            out = out.reshape(experts, rows, cols).view(torch.float8_e4m3fn)
+        return out
+
+    for name, gated in (("w13_weight", True), ("w2_weight", False)):
+        weight = shuffle(getattr(layer, name).data, gated=gated)
+        setattr(layer, name, Parameter(weight, requires_grad=False))
+        scale = shuffle(getattr(layer, name + "_scale").data, gated=gated, scale=True)
+        setattr(layer, name + "_scale", Parameter(scale, requires_grad=False))
+        bias = getattr(layer, name + "_bias").data.float().unsqueeze(-1)
+        bias = shuffle(bias, gated=gated).squeeze(-1)
+        setattr(layer, name + "_bias", Parameter(bias, requires_grad=False))
+
+
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
         FlashInferTrtllmGenMxfp4MoeQuantInfo,
@@ -1128,6 +1195,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 and layer.w2_weight_bias.shape[1] == self.hidden_size
             )
 
+            if (
+                self._fi_kernel == "trtllm_sm100"
+                and _can_batch_flashinfer_mxfp4_shuffle(layer, runner_config)
+            ):
+                _batch_shuffle_flashinfer_mxfp4_weights(layer)
+                self._configure_flashinfer_mxfp4_runner(layer, runner_config)
+                return
+
             w13_weight_scale = layer.w13_weight_scale.data
             w2_weight_scale = layer.w2_weight_scale.data
             w13_weight = layer.w13_weight.data
@@ -1283,45 +1358,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 torch.stack(gemm2_bias_shuffled).reshape(E, -1),
                 requires_grad=False,
             )
-            from sglang.srt.layers.moe.moe_runner.cuda_moe_sm100 import (
-                cuda_mxfp4_decode_moe_supported,
-                cuda_mxfp4_prefill_moe_supported,
-            )
-            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
-                reserve_trtllm_mxfp4_moe_workspace,
-            )
 
-            is_gated = getattr(runner_config, "is_gated", True)
-            padded_inter = layer.w13_weight.shape[1] // 2  # after the 128 padding
-            layer.use_cuda_mxfp4_decode_moe = (
-                is_gated
-                and cuda_mxfp4_decode_moe_supported(
-                    layer,
-                    "situ",
-                    padded_inter,
-                    self.hidden_size,
-                    self.with_bias,
-                    self.flashinfer_mxfp4_moe_precision,
-                )
-            )
-            layer.use_cuda_mxfp4_prefill_moe = (
-                is_gated
-                and cuda_mxfp4_prefill_moe_supported(
-                    layer,
-                    "situ",
-                    padded_inter,
-                    self.hidden_size,
-                    self.with_bias,
-                    self.flashinfer_mxfp4_moe_precision,
-                )
-            )
-            if not layer.use_cuda_mxfp4_prefill_moe:
-                reserve_trtllm_mxfp4_moe_workspace(
-                    layer=layer,
-                    hidden_size=self.hidden_size,
-                    intermediate_size=self.intermediate_size_per_partition,
-                    precision=self.flashinfer_mxfp4_moe_precision,
-                )
+            self._configure_flashinfer_mxfp4_runner(layer, runner_config)
             return
         if self.use_aiter_moe:
             if getattr(layer, "w13_weight_bias", None) is not None:
@@ -1529,6 +1567,44 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             layer.w13_weight = Parameter(w13_weight.data, requires_grad=False)
             layer.w2_weight = Parameter(w2_weight.data, requires_grad=False)
         torch.cuda.empty_cache()
+
+    def _configure_flashinfer_mxfp4_runner(self, layer, runner_config):
+        from sglang.srt.layers.moe.moe_runner.cuda_moe_sm100 import (
+            cuda_mxfp4_decode_moe_supported,
+            cuda_mxfp4_prefill_moe_supported,
+        )
+        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            reserve_trtllm_mxfp4_moe_workspace,
+        )
+
+        is_gated = getattr(runner_config, "is_gated", True)
+        padded_inter = layer.w13_weight.shape[1] // 2  # after the 128 padding
+        layer.use_cuda_mxfp4_decode_moe = is_gated and cuda_mxfp4_decode_moe_supported(
+            layer,
+            "situ",
+            padded_inter,
+            self.hidden_size,
+            self.with_bias,
+            self.flashinfer_mxfp4_moe_precision,
+        )
+        layer.use_cuda_mxfp4_prefill_moe = (
+            is_gated
+            and cuda_mxfp4_prefill_moe_supported(
+                layer,
+                "situ",
+                padded_inter,
+                self.hidden_size,
+                self.with_bias,
+                self.flashinfer_mxfp4_moe_precision,
+            )
+        )
+        if not layer.use_cuda_mxfp4_prefill_moe:
+            reserve_trtllm_mxfp4_moe_workspace(
+                layer=layer,
+                hidden_size=self.hidden_size,
+                intermediate_size=self.intermediate_size_per_partition,
+                precision=self.flashinfer_mxfp4_moe_precision,
+            )
 
     def _process_weights_for_sm90_cutlass(self, layer):
         """De-interleave + pad + halving-swap + byte-interleave MXFP4 weights
