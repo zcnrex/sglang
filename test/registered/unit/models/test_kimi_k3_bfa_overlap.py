@@ -40,6 +40,7 @@ def _make_owner(with_stream: bool):
     def fused_qkvg_proj(x):
         return torch.nn.functional.linear(x, qkvg_w), None
 
+    fused_qkvg_proj.weight = qkvg_w
     owner = SimpleNamespace(
         use_full_rank_gate=True,
         _qkvg_gate_float_shard=False,
@@ -144,6 +145,66 @@ class TestKimiK3BfaOverlap(CustomTestCase):
                         rtol=2e-2,
                         atol=2e-3,
                     )
+
+    def test_verify_qkvg_padding(self):
+        if torch.cuda.get_device_capability() != (10, 3):
+            self.skipTest("QKVG padding is tuned for SM103")
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.models.kimi_k3 import _qkvg_pad_rows
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        owner = _make_owner(with_stream=True)
+        owner._use_qkvg_padding = True
+        owner._bfa_bs_limit = 288
+        owner._bfa_side_tgv_m_ranges = lambda m: 23
+        proj = owner.fused_qkvg_proj
+        proj.quant_method = UnquantizedLinearMethod()
+        proj.bias = None
+        forward = KimiK3DeltaAttention.forward_qkvbfg_fused
+        with patch("sglang.srt.models.kimi_k3.get_is_capture_mode", return_value=True):
+            for m, width, padded in ((144, 6, 152), (182, 7, 208), (196, 7, 196)):
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.TARGET_VERIFY,
+                    spec_algorithm=SpeculativeAlgorithm.DFLASH,
+                    batch_size=m // width,
+                    spec_info=SimpleNamespace(
+                        draft_token_num=width, ragged_verify_layout=None
+                    ),
+                )
+                x = torch.randn(m, _H, device="cuda", dtype=torch.bfloat16)
+                self.assertEqual(_qkvg_pad_rows(owner, x, batch, 23), 0)
+                forward(owner, x, forward_batch=batch)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    extra = _qkvg_pad_rows(owner, x, batch, 23)
+                    captured = forward(owner, x, forward_batch=batch)
+                self.assertEqual(m + extra, padded)
+                for _ in range(2):
+                    x.normal_(std=0.05)
+                    ref = forward(owner, x)
+                    graph.replay()
+                    torch.cuda.synchronize()
+                    for got, expected in zip(captured, ref):
+                        self.assertTrue(torch.equal(got, expected))
+
+        with patch("torch.cuda.is_current_stream_capturing", return_value=True):
+            batch.batch_size = 26
+            x = x[:182]
+            self.assertEqual(_qkvg_pad_rows(owner, x, batch, 23), 26)
+            self.assertEqual(_qkvg_pad_rows(owner, x, batch, None), 0)
+            for obj, key, value in (
+                (owner, "_use_qkvg_padding", False),
+                (owner, "_qkvg_gate_float_shard", True),
+                (proj, "quant_method", None),
+                (batch, "forward_mode", ForwardMode.EXTEND),
+                (batch, "spec_algorithm", None),
+                (batch, "batch_size", 25),
+                (batch.spec_info, "ragged_verify_layout", object()),
+                (batch.spec_info, "draft_token_num", 8),
+            ):
+                with self.subTest(field=key), patch.object(obj, key, value):
+                    self.assertEqual(_qkvg_pad_rows(owner, x, batch, 23), 0)
 
     def test_eager_stream_branch_not_taken(self):
         x = torch.randn(3, _H, device="cuda", dtype=torch.bfloat16)

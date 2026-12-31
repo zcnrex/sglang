@@ -1737,6 +1737,8 @@ class Envs:
     # With the TP8 prefill front enabled, project and add each rank's
     # local rows before gathering the full output for the next layer.
     SGLANG_OPT_K3_PREFILL_TP_TAIL = EnvBool(False)
+    # Pad the dense K3.1 QKVG projection at selected SM103 verify graph sizes.
+    SGLANG_OPT_K3_QKVG_PADDING = EnvBool(False)
     # Opt-in BF16 GEMM dispatch for measured Cosmos3 GEN shapes on RTX PRO 6000.
     SGLANG_OPT_COSMOS3_SM120_GEMM = EnvBool(False)
     SGLANG_ENABLE_FLUX3_PRIMS_TS_AUTOTUNE = EnvBool(False)

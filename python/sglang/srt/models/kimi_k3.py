@@ -298,13 +298,78 @@ def _qkvg_gate_shard_is_float(
     )
 
 
-def _qkvg_forward(attention: "KimiK3DeltaAttention", hidden_states: torch.Tensor):
+# These SM103 BF16 GEMMs select faster tiles with a few extra rows, even
+# after accounting for the copy alongside the side-stream [f_a | b] GEMM.
+_K3_QKVG_PAD_ROWS = {
+    132: 152,
+    140: 152,
+    144: 152,
+    168: 208,
+    180: 208,
+    182: 208,
+    192: 208,
+}
+
+
+def _qkvg_pad_rows(attention, x, batch, tactic) -> int:
+    if (
+        batch is None
+        or not attention._use_qkvg_padding
+        or tactic != 23
+        or attention._qkvg_gate_float_shard
+        or torch.compiler.is_compiling()
+        or not batch.forward_mode.is_target_verify()
+        or batch.spec_algorithm is None
+        or not batch.spec_algorithm.is_dflash()
+        or batch.spec_info is None
+        or batch.spec_info.ragged_verify_layout is not None
+        or is_in_breakable_cuda_graph()
+        or is_in_tc_piecewise_cuda_graph()
+        or is_in_prefill_graph_scope()
+    ):
+        return 0
+    m = x.shape[0]
+    width = batch.spec_info.draft_token_num
+    padded = _K3_QKVG_PAD_ROWS.get(m)
+    if padded is None or width not in (6, 7) or m != batch.batch_size * width:
+        return 0
+
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+    proj = attention.fused_qkvg_proj
+    if (
+        type(proj.quant_method) is UnquantizedLinearMethod
+        and proj.bias is None
+        and x.shape == (m, 7168)
+        and proj.weight.shape == (6144, 7168)
+        and x.is_cuda
+        and x.device == proj.weight.device
+        and x.dtype == proj.weight.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and proj.weight.is_contiguous()
+        and not x.requires_grad
+        and not proj.weight.requires_grad
+        and torch.cuda.is_current_stream_capturing()
+    ):
+        return padded - m
+    return 0
+
+
+def _qkvg_forward(
+    attention: "KimiK3DeltaAttention", hidden_states: torch.Tensor, pad_rows: int = 0
+):
     """Wide in-proj forward; returns the (qkv, g) split."""
     if attention._qkvg_gate_float_shard:
         # K3.1 ModelSlim: g rides a separate BF16 linear.
         qkv, _ = attention.fused_qkv_proj(hidden_states)
         return qkv, attention.g_proj(hidden_states)[0]
+    # Only the row-independent projection sees the extra rows. Trim before
+    # the split so neither the side stream nor the recurrence sees padding.
+    if pad_rows:
+        hidden_states = torch.cat((hidden_states, hidden_states[:pad_rows]))
     fused_states, _ = attention.fused_qkvg_proj(hidden_states)
+    if pad_rows:
+        fused_states = fused_states[:-pad_rows]
     qkv, g_proj_states = torch.split(fused_states, attention.split_sizes, dim=-1)
     return qkv, g_proj_states
 
@@ -2418,6 +2483,22 @@ class KimiK3DeltaAttention(nn.Module):
         assert self.num_heads % self.head_tp_size == 0
         self.local_num_heads = divide(self.num_heads, self.head_tp_size)
 
+        self._use_qkvg_padding = False
+        if envs.SGLANG_OPT_K3_QKVG_PADDING.get() and get_platform().is_cuda:
+            from sglang.srt.layers.quantization.mxfp8_input import (
+                batch_invariant_or_deterministic,
+            )
+
+            self._use_qkvg_padding = (
+                get_platform().device_sm == 103
+                and self.tp_size == self.head_tp_size == 8
+                and self.local_num_heads == 12
+                and self.head_dim == 128
+                and is_kimi_k31(config)
+                and not get_lora().enable_lora
+                and not batch_invariant_or_deterministic()
+            )
+
         projection_size = self.head_dim * self.num_heads
         self.conv_size = config.linear_attn_config["short_conv_kernel_size"]
         self.use_full_rank_gate = config.linear_attn_config.get(
@@ -3035,7 +3116,10 @@ class KimiK3DeltaAttention(nn.Module):
         return True
 
     def forward_qkvbfg_fused(
-        self, hidden_states: torch.Tensor, defer_f_b: bool = False
+        self,
+        hidden_states: torch.Tensor,
+        defer_f_b: bool = False,
+        forward_batch: Optional[ForwardBatch] = None,
     ):
         if self.use_full_rank_gate:
             if self._bfa_w is not None:
@@ -3073,11 +3157,14 @@ class KimiK3DeltaAttention(nn.Module):
                     alt = self._bfa_alt_stream
                     cur = torch.cuda.current_stream()
                     alt.wait_stream(cur)
-                    qkv, g_proj_states = _qkvg_forward(self, hidden_states)
                     m_ranges = self._bfa_side_tgv_m_ranges
                     tgv_tactic = (
                         None if m_ranges is None else m_ranges(hidden_states.shape[0])
                     )
+                    pad_rows = _qkvg_pad_rows(
+                        self, hidden_states, forward_batch, tgv_tactic
+                    )
+                    qkv, g_proj_states = _qkvg_forward(self, hidden_states, pad_rows)
                     with torch.cuda.stream(alt):
                         if tgv_tactic is None:
                             bfa = gemm(hidden_states, w)
@@ -3134,7 +3221,7 @@ class KimiK3DeltaAttention(nn.Module):
         )
         if self.do_fuse_qkvbfg or self.use_full_rank_gate:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg_fused(
-                hidden_states, defer_f_b=defer_f_b
+                hidden_states, defer_f_b=defer_f_b, forward_batch=forward_batch
             )
         else:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg(
