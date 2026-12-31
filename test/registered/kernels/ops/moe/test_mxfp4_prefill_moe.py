@@ -146,6 +146,47 @@ def _weights():
     return (w13, s13, w2, s2), (fw13, fs13, fw2, fs2)
 
 
+def test_situ_negative_gate() -> None:
+    """A large negative gate still has a representable MXFP8 block scale."""
+    gate = torch.tensor([-20.0, -24.0, -32.0], device="cuda")
+    x = torch.zeros(len(gate), HIDDEN, device="cuda")
+    x[:, 0], x[:, 1] = 1, gate
+    ids = torch.arange(TOP_K, dtype=torch.int32, device="cuda").repeat(len(gate), 1)
+
+    # In the interleaved layout logical up and gate rows 0 and 1 map to
+    # physical rows 0 and 8. E2M1 +1 is nibble 2 and E8M0 unity is byte 127.
+    def scales(rows, cols):
+        return torch.full(
+            (NUM_EXPERTS, rows, cols // 32), 127, dtype=torch.uint8, device="cuda"
+        )
+
+    w13 = torch.zeros(
+        NUM_EXPERTS, 2 * INTER, HIDDEN // 2, dtype=torch.uint8, device="cuda"
+    )
+    w13[:, 0, 0] = 0x02
+    w13[:, 8, 0] = 0x20
+    w2 = torch.zeros(NUM_EXPERTS, HIDDEN, INTER // 2, dtype=torch.uint8, device="cuda")
+    w2[:, :, 0] = 0x02  # Broadcast the first activated channel to every output.
+    rows, idx, _ = _op().mxfp4_prefill_moe(
+        x.to(torch.float8_e4m3fn),
+        torch.full((len(gate), HIDDEN // 32), 127, dtype=torch.uint8, device="cuda"),
+        ids,
+        w13,
+        scales(2 * INTER, HIDDEN),
+        w2,
+        scales(HIDDEN, INTER),
+        activation="situ",
+        activation_constants=(4.0, 25.0),
+    )
+    activated = _situ(gate.double(), torch.ones_like(gate, dtype=torch.float64))
+    ref = _quant_dequant_mxfp8(activated[:, None].expand(-1, 32))[:, 0]
+    assert (idx >= 0).all()
+    actual = rows[idx.long()].reshape(len(gate), -1)
+    torch.testing.assert_close(
+        actual, ref.to(actual.dtype)[:, None].expand_as(actual), rtol=0, atol=0
+    )
+
+
 def _inputs(
     num_tokens: int,
     seed: int,

@@ -22,6 +22,7 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/activation.cuh>
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
@@ -335,9 +336,10 @@ SGL_DEVICE void tma_store_wait_all() {
 
 }  // namespace ptx
 
-// Kimi K3.1 SiTU: (4 * tanh(g / 4) * sigmoid(g)) * (25 * tanh(u / 25)), sigmoid(g) = 0.5 * (1 + tanh(g / 2)).
+// Kimi K3.1 SiTU: (4 * tanh(g / 4) * sigmoid(g)) * (25 * tanh(u / 25)).
+// Match the decode sigmoid to preserve small negative gates before MXFP8 requantization.
 SGL_DEVICE float situ_k31(float gate, float up) {
-  const float g = 2.0f * ptx::tanh_approx(gate * 0.25f) * (1.0f + ptx::tanh_approx(gate * 0.5f));
+  const float g = 4.0f * ptx::tanh_approx(gate * 0.25f) * device::activation::sigmoid(gate);
   const float u = 25.0f * ptx::tanh_approx(up * 0.04f);
   return g * u;
 }
