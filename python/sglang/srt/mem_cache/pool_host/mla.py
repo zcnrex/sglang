@@ -34,6 +34,7 @@ from sglang.srt.mem_cache.pool_host._kvcacheio import (
 from sglang.srt.mem_cache.pool_host.base import (
     _WRITE_BACK_STAGING_PAGE_CHUNK,
     HostKVCache,
+    HostToDeviceLayerLoader,
 )
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
@@ -728,6 +729,73 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         # checked at construction; keep in step with their branches.
         _kvcacheio_ops = MLA_KVCACHEIO_OPS
 
+    def make_host_to_device_layer_loader(self) -> HostToDeviceLayerLoader:
+        fallback = super().make_host_to_device_layer_loader()
+        if (
+            type(self) is not MLATokenToKVPoolHost
+            or self.dcp_size <= 1
+            or self.layout != "page_first_direct"
+            or self._is_dummy
+        ):
+            return fallback
+
+        # The transfer engine binds a loader to one fixed physical index pair.
+        # Translate lazily so a rank with no mapped layers does no index work.
+        local_indices = None
+
+        def load(
+            device_pool,
+            host_indices,
+            device_indices,
+            layer_id,
+            io_backend,
+            *,
+            is_draft: bool = False,
+        ) -> None:
+            nonlocal local_indices
+            if io_backend != "direct" or not (
+                host_indices.is_cpu and device_indices.is_cpu
+            ):
+                return fallback(
+                    device_pool,
+                    host_indices,
+                    device_indices,
+                    layer_id,
+                    io_backend,
+                    is_draft=is_draft,
+                )
+            if not is_draft and layer_id not in self._target_layer_indices:
+                return
+            if local_indices is None:
+                local_indices = (
+                    maybe_dcp_kernel_indices(
+                        host_indices, self.dcp_size, self.dcp_rank
+                    ),
+                    maybe_dcp_kernel_indices(
+                        device_indices, self.dcp_size, self.dcp_rank
+                    ),
+                )
+            self._load_page_first_direct(
+                *local_indices,
+                self._host_layer_by_controller[layer_id],
+                self.device_kv_buffers[self._buffer_index_by_layer[layer_id]],
+            )
+
+        return load
+
+    def _load_page_first_direct(
+        self, host_indices, device_indices, host_layer_id, device_buffer
+    ) -> None:
+        self._require_packed_device_rows("transfer_kv_per_layer_direct_pf_lf")
+        transfer_kv_per_layer_direct_pf_lf(
+            src_ptrs=[self.kv_buffer],
+            dst_ptrs=[device_buffer],
+            src_indices=host_indices,
+            dst_indices=device_indices,
+            layer_id=host_layer_id,
+            page_size=self.page_size,
+        )
+
     def load_to_device_per_layer(
         self,
         device_pool,
@@ -820,14 +888,8 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                     page_size=self.page_size,
                 )
             elif self.layout == "page_first_direct":
-                self._require_packed_device_rows("transfer_kv_per_layer_direct_pf_lf")
-                transfer_kv_per_layer_direct_pf_lf(
-                    src_ptrs=[self.kv_buffer],
-                    dst_ptrs=[device_buffer],
-                    src_indices=host_indices,
-                    dst_indices=device_indices,
-                    layer_id=host_layer_id,
-                    page_size=self.page_size,
+                self._load_page_first_direct(
+                    host_indices, device_indices, host_layer_id, device_buffer
                 )
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")

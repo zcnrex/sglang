@@ -9,6 +9,7 @@ from unittest import mock
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.dcp.layout import maybe_dcp_kernel_indices
 from sglang.srt.managers.cache_controller import CacheOperation, HiCacheController
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache import l2_transfer as transfer_module
@@ -36,6 +37,7 @@ from sglang.srt.mem_cache.pool_host.mha import (
     HiSparseMHATokenToKVPoolHost,
     MHATokenToKVPoolHost,
 )
+from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -152,6 +154,152 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
     def setUp(self):
         transfer_module._timing_events_supported.cache_clear()
         self.addCleanup(transfer_module._timing_events_supported.cache_clear)
+
+    def _mla_pool(self, *, layout="page_first_direct", dcp_size=2, dummy=False):
+        from sglang.srt.mem_cache.device_pool_info import MLABufferInfo
+        from sglang.srt.mem_cache.pool_host.mla import MLAHostAllocation
+
+        def info(slots):
+            buffers = tuple(torch.empty(16, 1, 2, dtype=torch.float16) for _ in slots)
+            return MLABufferInfo(
+                buffers=buffers,
+                data_ptrs=torch.tensor(
+                    [b.data_ptr() for b in buffers], dtype=torch.uint64
+                ),
+                layer_indices=slots,
+                device_layer_num=max(slots) + 1,
+                page_size=2,
+                kv_lora_rank=1,
+                qk_rope_head_dim=1,
+                kv_cache_dim=2,
+                dtype=buffers[0].dtype,
+                device=buffers[0].device,
+            )
+
+        # Controller slot 0 is absent. Two local target layers precede a
+        # packed draft layer in both the host and device buffer lists.
+        if dummy:
+            target = MLAHostAllocation(
+                dtype=torch.float16,
+                kv_lora_rank=1,
+                qk_rope_head_dim=1,
+                kv_cache_dim=2,
+                size_per_token=12,
+                draft_layer_num=1,
+            )
+        else:
+            target = info((1, 2))
+        pool = MLATokenToKVPoolHost(
+            target,
+            draft_buffer_infos=() if dummy else (info((0,)),),
+            host_to_device_ratio=2.0,
+            host_size=0,
+            page_size=2 * dcp_size,
+            layout=layout,
+            pin_memory=False,
+            io_backend="direct",
+            dcp_size=dcp_size,
+            dcp_rank=dcp_size - 1,
+            device_capacity_tokens=16,
+            start_layer=0,
+            end_layer=3,
+            target_layer_num=2,
+        )
+        self.addCleanup(pool.destroy)
+        return pool
+
+    def test_mla_direct_dcp_rows_belong_to_one_resolved_transfer(self):
+        pool = self._mla_pool()
+        offset = 8
+        first = transfer_module.L2Transfer(
+            pool,
+            None,
+            torch.cat((_indices(8, 12), _indices(0, 4))),
+            _indices(0, 8),
+            device_translate=lambda ids: ids + offset,
+        )
+        second = transfer_module.L2Transfer(
+            pool, None, _indices(4, 12), _indices(24, 32)
+        )
+        with (
+            mock.patch.object(transfer_module, "device_module", _FakeDeviceModule),
+            mock.patch(
+                f"{MLATokenToKVPoolHost.__module__}.transfer_kv_per_layer_direct_pf_lf",
+                create=True,
+            ) as copy,
+        ):
+            engine = L2TransferEngine("direct")
+            engine.submit_host_to_device([first, second], transfer_layer_id_max=3)
+            # Same logical ids on a later submission, after a device page move.
+            offset = 4
+            engine.submit_host_to_device([first], transfer_layer_id_max=2)
+
+        calls = [call.kwargs for call in copy.call_args_list]
+        self.assertEqual([c["layer_id"] for c in calls], [0, 0, 1, 1, 0])
+        for c in calls:
+            self.assertIs(c["dst_ptrs"][0], pool.device_kv_buffers[c["layer_id"]])
+            self.assertEqual(c["page_size"], 2)
+        for key, expected in (
+            ("src_indices", [[4, 5, 0, 1], [2, 3, 4, 5], [4, 5, 0, 1]]),
+            ("dst_indices", [[8, 9, 10, 11], [12, 13, 14, 15], [4, 5, 6, 7]]),
+        ):
+            self.assertEqual([calls[i][key].tolist() for i in (0, 1, 4)], expected)
+            self.assertIs(calls[0][key], calls[2][key])
+            self.assertIs(calls[1][key], calls[3][key])
+
+    def test_mla_direct_dcp_skips_unowned_layers_before_translation(self):
+        pool = self._mla_pool()
+        load = pool.make_host_to_device_layer_loader()
+        host, device = _indices(4, 8), _indices(12, 16)
+        with (
+            mock.patch(
+                f"{MLATokenToKVPoolHost.__module__}.maybe_dcp_kernel_indices",
+                wraps=maybe_dcp_kernel_indices,
+            ) as translate,
+            mock.patch(
+                f"{MLATokenToKVPoolHost.__module__}.transfer_kv_per_layer_direct_pf_lf",
+                create=True,
+            ) as copy,
+        ):
+            load(None, host, device, 0, "direct")
+            load(None, host, device, 3, "direct")
+            self.assertEqual(translate.call_count, 0)
+            load(None, host, device, 3, "direct", is_draft=True)
+            load(None, host, device, 0, "direct")
+            self.assertEqual(copy.call_count, 1)
+            call = copy.call_args.kwargs
+            self.assertEqual(call["layer_id"], 2)
+            self.assertIs(call["dst_ptrs"][0], pool.device_kv_buffers[2])
+            self.assertEqual(call["src_indices"].tolist(), [2, 3])
+            self.assertEqual(call["dst_indices"].tolist(), [6, 7])
+            pool._strided_device_row_bytes = 8
+            with self.assertRaisesRegex(NotImplementedError, "row width"):
+                load(None, host, device, 3, "direct", is_draft=True)
+            self.assertEqual(translate.call_count, 2)
+
+    def test_mla_direct_dcp_loader_fallbacks(self):
+        host, device = _indices(4, 8), _indices(12, 16)
+        pool = self._mla_pool()
+        with self.assertRaisesRegex(ValueError, "Unsupported layout"):
+            pool.make_host_to_device_layer_loader()(None, host, device, 1, "kernel")
+        pool = self._mla_pool(dummy=True)
+        with self.assertRaisesRegex(AssertionError, "dummy"):
+            pool.make_host_to_device_layer_loader()(None, host, device, 1, "direct")
+        pool = self._mla_pool(layout="layer_first")
+        with mock.patch(
+            f"{MLATokenToKVPoolHost.__module__}.transfer_kv_direct", create=True
+        ) as copy:
+            pool.make_host_to_device_layer_loader()(None, host, device, 1, "direct")
+        self.assertEqual(copy.call_args.kwargs["src_indices"].tolist(), [2, 3])
+        self.assertEqual(copy.call_args.kwargs["dst_indices"].tolist(), [6, 7])
+        pool = self._mla_pool(dcp_size=1)
+        with mock.patch(
+            f"{MLATokenToKVPoolHost.__module__}.transfer_kv_per_layer_direct_pf_lf",
+            create=True,
+        ) as copy:
+            pool.make_host_to_device_layer_loader()(None, host, device, 1, "direct")
+        self.assertIs(copy.call_args.kwargs["src_indices"], host)
+        self.assertIs(copy.call_args.kwargs["dst_indices"], device)
 
     @staticmethod
     def _start_writing(controller):
