@@ -487,23 +487,24 @@ class TestKdaDecodeMtpBf16State(CustomTestCase):
         return base, rings
 
     def test_b300_verify_block_policy(self):
-        query = dict(H=12, N=8, num_spec=5, cache_ring=True, fused_fp32_ring=True)
+        query = dict(H=12, N=8, num_spec=5, cache_ring=True, fused_fp32_ring_len=16)
         with mock.patch.object(kda_decode_mtp, "current_arch") as current:
             arch = current.return_value
             arch.num_sms = 148
             arch.is_sm.side_effect = lambda major, minor: (major, minor) == (10, 3)
             choose = kda_decode_mtp._block_threads
-            for width in (4, 5):
+            for width, ring_len in ((4, 8), (4, 16), (5, 8), (5, 16), (6, 16)):
+                args = dict(query, num_spec=width, fused_fp32_ring_len=ring_len)
                 for batch in (1, 8, 12):
-                    self.assertEqual(
-                        choose(**{**query, "N": batch, "num_spec": width}), 256
-                    )
+                    self.assertEqual(choose(**dict(args, N=batch)), 256)
             for other in (
                 dict(H=8),
                 dict(num_spec=0),
-                dict(num_spec=6),
+                dict(num_spec=6, fused_fp32_ring_len=8),
+                dict(num_spec=7),
                 dict(cache_ring=False),
-                dict(fused_fp32_ring=False),
+                dict(fused_fp32_ring_len=0),
+                dict(fused_fp32_ring_len=32),
             ):
                 self.assertEqual(choose(**{**query, **other}), 512)
             arch.is_sm.side_effect = lambda major, minor: (major, minor) == (10, 0)
@@ -518,10 +519,15 @@ class TestKdaDecodeMtpBf16State(CustomTestCase):
         if not arch.is_sm(10, 3) or arch.num_sms != 148:
             self.skipTest("Requires 148-SM B300")
 
-        for num_spec, ring_len in ((4, 8), (5, 16)):
-            with self.subTest(num_spec=num_spec, ring_len=ring_len):
+        for num_spec, ring_len, batch in (
+            (4, 8, 8),
+            (5, 16, 8),
+            (6, 16, 4),
+            (6, 16, 12),
+        ):
+            with self.subTest(num_spec=num_spec, ring_len=ring_len, batch=batch):
                 base, rings = self._make_wy_inputs(
-                    num_requests=8,
+                    num_requests=batch,
                     num_spec=num_spec,
                     num_heads=12,
                     state_dtype=torch.float32,
