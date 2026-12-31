@@ -17,7 +17,7 @@ serving through sglang.srt.layers.moe.route_quant_handoff.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
@@ -101,11 +101,13 @@ def route_quant_fused(
     renormalize: bool,
     routed_scaling_factor: float,
     apply_scale: bool,
+    num_token_non_padded: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Returns ``(weights [M, topk] fp32, ids [M, topk] int32, packed [M, topk]
     int32, x_q [M, 3584] fp8_e4m3, x_s [M, 28] int32 row-major packed UE8M0)``.
     Caller must have checked covered(). Winners come out in expert-id-ascending
-    order (the standalone production dispatch's sorted=False)."""
+    order (the standalone production dispatch's sorted=False). Both ID
+    outputs use -1 for padded rows when a device count is supplied."""
     M = scores.shape[0]
     device = scores.device
     out_w = torch.empty((M, topk), dtype=torch.float32, device=device)
@@ -126,5 +128,6 @@ def route_quant_fused(
         float(routed_scaling_factor),
         bool(renormalize),
         bool(apply_scale),
+        num_token_non_padded,
     )
     return out_w, out_i, out_packed, out_q, out_s

@@ -138,6 +138,56 @@ class TestRouteQuant(CustomTestCase):
         )
         torch.testing.assert_close(scale, ref_scale, rtol=0, atol=0)
 
+    def test_packed_padding_tracks_graph_replay(self):
+        # A graph bucket serves both 9 and 10 requests at verify width 6.
+        # Changing the device count must update both copies of the expert IDs.
+        m = 60
+        scores = torch.randn(m, NUM_EXPERTS, device="cuda", dtype=torch.float32)
+        bias = torch.randn(NUM_EXPERTS, device="cuda", dtype=torch.float32)
+        hidden = torch.randn(m, 3584, device="cuda", dtype=torch.bfloat16)
+        count = torch.tensor([m], device="cuda", dtype=torch.int32)
+
+        def run():
+            route_quant_handoff.stage(hidden)
+            try:
+                route_quant_handoff.bind_select_experts(count, fused_routing_ok=True)
+                weights, ids = route_quant_handoff.try_route_quant_fused(
+                    scores,
+                    bias,
+                    TOPK,
+                    num_fused_shared_experts=0,
+                    renormalize=True,
+                    routed_scaling_factor=2.5,
+                    apply_routed_scaling_factor_on_output=True,
+                )
+                packed, _, _ = route_quant_handoff.take(hidden)
+                return (
+                    weights,
+                    ids,
+                    packed,
+                    route_quant_handoff.take_padded_rows_masked(),
+                )
+            finally:
+                route_quant_handoff.clear()
+
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            weights, ids, packed, masked = run()
+        for live in (54, 0, 60, 1, 54):
+            with self.subTest(live=live):
+                count.fill_(live)
+                scores.normal_()
+                graph.replay()
+                ref_w, ref_ids = route_radix(
+                    scores, bias, TOPK, True, 2.5, True, sorted=False
+                )
+                ref_ids[live:] = -1
+                self.assertTrue(torch.equal(ids, ref_ids))
+                self.assertTrue(torch.equal(weights, ref_w))
+                self.assertTrue(torch.equal(packed, _pack_topk_oracle(ref_ids, ref_w)))
+                self.assertTrue(masked)
+
     def test_handoff_publishes_only_final_routes(self):
         """select_experts binds fused_routing_ok=False when a later step rewrites
         the routes (routing simulation, an expert-location remap); the fused route

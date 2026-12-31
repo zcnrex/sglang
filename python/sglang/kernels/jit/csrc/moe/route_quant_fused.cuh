@@ -21,6 +21,7 @@ namespace sglang {
 struct RouteQuantFusedParams {
   RouteRadixParams route;
   QuantKernelParams quant;
+  const int32_t* num_valid;
 };
 
 // One quant CTA covers one token row: thread pairs (2g, 2g+1) hold group g
@@ -48,7 +49,7 @@ __global__ __launch_bounds__(LargeRouterRadixTrait::kBlockSize)  //
   const auto M = static_cast<uint32_t>(params.route.M);
   if (blockIdx.x < M) {
     __shared__ typename LargeRouterRadixTrait::Smem smem;
-    route_radix_block<kUsePDL, TScore>(params.route, smem);
+    route_radix_block<kUsePDL, TScore>(params.route, smem, params.num_valid);
   } else {
     // Quant CTAs read the same primary-kernel output (the fused-front GEMM)
     // as the routing CTAs, so they carry their own PDL wait/trigger.
@@ -75,7 +76,8 @@ struct RouteQuantFusedKernel {
       int64_t topk,
       double routed_scaling_factor,
       bool renormalize,
-      bool apply_scale) {
+      bool apply_scale,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> num_valid) {
     using namespace host;
     using Trait = RouteQuantTrait;
 
@@ -133,6 +135,15 @@ struct RouteQuantFusedKernel {
     const auto M = static_cast<uint32_t>(M_.unwrap());
     if (M == 0) return;
 
+    const int32_t* num_valid_ptr = nullptr;
+    if (num_valid.has_value()) {
+      const auto& count = num_valid.value();
+      CHECK_HOST(
+          count.numel() == 1 && is_type<int32_t>(count.dtype()) && count.device().device_type == kDLCUDA &&
+          count.device().device_id == scores.device().device_id)
+          << "route_quant_fused: num_valid must be an int32 scalar on the scores device";
+      num_valid_ptr = static_cast<const int32_t*>(count.data_ptr());
+    }
     const auto params = RouteQuantFusedParams{
         .route =
             {scores.data_ptr(),
@@ -150,6 +161,7 @@ struct RouteQuantFusedKernel {
              apply_scale ? 1 : 0,
              /*sorted=*/0},
         .quant = quant_params,
+        .num_valid = num_valid_ptr,
     };
 
 #define SGL_ROUTE_QUANT_LAUNCH(TS, TX)                                    \

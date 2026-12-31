@@ -157,7 +157,9 @@ def try_route_quant_fused(
         renormalize=renormalize,
         routed_scaling_factor=routed_scaling_factor,
         apply_scale=apply_routed_scaling_factor_on_output,
+        num_token_non_padded=_handoff.num_token_non_padded,
     )
+    _handoff.padded_rows_masked = True
     return _publish(x, weights, ids, packed, x_q, x_s)
 
 

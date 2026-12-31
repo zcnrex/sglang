@@ -113,7 +113,8 @@ struct RouteRadixParams {
 // route+quant launch runs it on its first M CTAs). Routes row `blockIdx.x`;
 // every thread of the 224-wide CTA must enter (block barriers inside).
 template <bool kUsePDL, typename TScore>
-SGL_DEVICE void route_radix_block(const RouteRadixParams& params, typename LargeRouterRadixTrait::Smem& smem) {
+SGL_DEVICE void route_radix_block(
+    const RouteRadixParams& params, typename LargeRouterRadixTrait::Smem& smem, const int32_t* num_valid = nullptr) {
   using namespace device;
   using T = LargeRouterRadixTrait;
   constexpr uint32_t kVecSize = T::kVecSize;
@@ -309,12 +310,15 @@ SGL_DEVICE void route_radix_block(const RouteRadixParams& params, typename Large
     if (params.renormalize) w = w / norm;
     if (params.apply_scale) w = w * params.routed_scaling_factor;
     params.out_w[bx * params.out_w_stride + rank] = w;
-    params.out_i[bx * params.out_i_stride + rank] = id;
+    // The packed consumer does not see subsequent writes to out_i. Mask
+    // both representations at the source, preserving the weight bits.
+    const int32_t out_id = num_valid && static_cast<int32_t>(bx) >= *num_valid ? -1 : id;
+    params.out_i[bx * params.out_i_stride + rank] = out_id;
     if (params.out_packed != nullptr) {
       // (id << 16) | bf16(w) bits -- RN float->bf16 matches the triton pack.
       const auto bits = static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(w)));
       params.out_packed[bx * params.out_packed_stride + rank] =
-          static_cast<int32_t>((static_cast<uint32_t>(id) << 16) | bits);
+          static_cast<int32_t>((static_cast<uint32_t>(out_id) << 16) | bits);
     }
   }
 }
