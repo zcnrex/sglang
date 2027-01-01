@@ -47,6 +47,7 @@ def dcp_topk_merge(
     dcp_rank: int,
     span: int,
     cand_k: int,
+    out_len: torch.Tensor | None = None,
 ) -> None:
     """Merge one batch of rows; every rank of the group must call it with the
     same rows, in the same order.
@@ -62,7 +63,8 @@ def dcp_topk_merge(
     working space of the fallback. ``out_slots``: [rows, topk] int32, this
     rank's selected keys as widened slots ``page_table[p // span] * span + p %
     span``, -1 after them. ``out_fallback``: [rows] int32, 1 where a
-    certificate failed.
+    certificate failed. With ``out_len`` ([rows] int32), write compacted local
+    slots instead of widened slots and store the number of valid slots per row.
     """
     num_ranks = peer_ptrs.shape[0]
     module = _jit_dcp_topk_merge_module(num_ranks, candidates.shape[1], cand_k)
@@ -79,4 +81,5 @@ def dcp_topk_merge(
         union_scratch,
         dcp_rank,
         span,
+        out_len,
     )

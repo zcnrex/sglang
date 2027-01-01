@@ -269,6 +269,7 @@ class DcpTopKMerge:
         page_table: torch.Tensor,
         out_slots: torch.Tensor,
         span: int,
+        out_len: Optional[torch.Tensor] = None,
     ) -> None:
         dcp_topk_merge(
             candidates,
@@ -284,6 +285,7 @@ class DcpTopKMerge:
             dcp_rank=self.dcp_rank,
             span=span,
             cand_k=self.cand_k,
+            out_len=out_len,
         )
 
 
@@ -533,9 +535,36 @@ def dcp_local_topk(
     ):
         slots = torch.empty((rows, topk), dtype=torch.int32, device=logits.device)
         return _FUSED_TOPK(logits, local_lens, global_lens, page_table, slots, out_len)
+    # The merge already selects this rank's keys. Emit local slots and counts
+    # in the same pass instead of reading and compacting the slots again.
+    if (
+        _TOPK_MERGE is not None
+        and 0 < rows
+        and _TOPK_MERGE.usable(rows)
+        and get_parallel().attn_dcp_size == 8
+        and out_len.shape == (rows,)
+        and out_len.dtype == torch.int32
+        and out_len.stride(0) == 1
+    ):
+        slots = torch.empty((rows, topk), dtype=torch.int32, device=logits.device)
+        candidates = _local_candidates(logits, local_lens, topk)
+        _TOPK_MERGE(
+            candidates,
+            global_lens.to(torch.int32),
+            page_table,
+            slots,
+            page_size * get_parallel().attn_dcp_size,
+            out_len=out_len,
+        )
+        return slots
     slots = dcp_global_topk(
         logits, local_lens, global_lens, page_table, topk, page_size, plan
     )
+    if out_len.stride(0) != 1:
+        # The compact kernel also writes its count vector at unit stride.
+        slots, counts = dcp_localize_compact(slots)
+        out_len.copy_(counts)
+        return slots
     return dcp_localize_compact(slots, out_len)[0]
 
 

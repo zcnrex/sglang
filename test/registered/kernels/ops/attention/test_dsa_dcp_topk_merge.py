@@ -20,7 +20,10 @@ import torch.distributed as dist
 import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.utils import cache_once
 from sglang.kernels.ops.attention.dsv4.topk import topk_transform_candidates_v2
-from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import DcpTopKMerge
+from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
+    DcpTopKMerge,
+    dcp_localize_compact,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
@@ -175,18 +178,23 @@ class _Case:
         return bad
 
 
+def _merge_or_skip() -> DcpTopKMerge:
+    merge = _init_once()
+    if ps._WORLD.world_size not in (2, 4, 8):
+        pytest.skip("the merge needs 2, 4 or 8 ranks")
+    if merge is None:
+        pytest.skip("multimem multicast unavailable")
+    return merge
+
+
 @pytest.mark.parametrize(
     "kind",
     ["random", "ties", "periodic", "periodic2", "periodic3", "signed_zeros", "short"],
 )
 @torch.inference_mode()
 def test_dcp_topk_merge(kind: str) -> None:
-    merge = _init_once()
+    merge = _merge_or_skip()
     world, rank = ps._WORLD.world_size, ps._WORLD.rank_in_group
-    if world not in (2, 4, 8):
-        pytest.skip("the merge needs 2, 4 or 8 ranks")
-    if merge is None:
-        pytest.skip("multimem multicast unavailable")
     span = PAGE_SIZE * world
     cases = [_Case(kind, seed, rank, world, span) for seed in SEEDS]
 
@@ -211,6 +219,49 @@ def test_dcp_topk_merge(kind: str) -> None:
         torch.cuda.synchronize()
         bad = [msg for case in cases for msg in case.failures(rank)]
         assert _all_ranks_ok(not bad), bad or "failed on another rank"
+
+
+@pytest.mark.parametrize("kind", ["short", "ties", "periodic3"])
+@torch.inference_mode()
+def test_dcp_topk_merge_compact(kind: str) -> None:
+    merge = _merge_or_skip()
+    world, rank = ps._WORLD.world_size, ps._WORLD.rank_in_group
+    span = PAGE_SIZE * world
+    case = _Case(kind, SEEDS[0], rank, world, span)
+    # Freeze the candidate tensor. Repeating the local selector can permute
+    # equally valid candidates, which would hide an order regression here.
+    case.run(merge, world, rank, span)
+    inputs = case.candidates, case.global_lens, case.page_table
+    compact = torch.empty_like(case.out)
+    counts = torch.empty_like(case.global_lens)
+
+    def direct():
+        merge(*inputs, compact, span, out_len=counts)
+
+    def check():
+        with get_parallel().override(attn_dcp_size=world, attn_dcp_rank=rank):
+            expected, lengths = dcp_localize_compact(case.out)
+        # Compare every slot, including the -1 tail and empty rows.
+        assert _all_ranks_ok(torch.equal(counts, lengths)), "local lengths differ"
+        assert _all_ranks_ok(torch.equal(compact, expected)), "local slots differ"
+
+    direct()
+    check()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        direct()
+    pages = case.page_table.clone()
+    for masked in (True, False):
+        if masked:
+            # Missing pages create holes among winners and mask entire short rows.
+            case.page_table[:, ::2] = -1
+        else:
+            case.page_table.copy_(pages)
+        merge(*inputs, case.out, span)
+        compact.fill_(-2)
+        counts.fill_(-2)
+        graph.replay()
+        check()
 
 
 if __name__ == "__main__":
