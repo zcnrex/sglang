@@ -3477,6 +3477,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 yield out
                 break
 
+            # Queued cumulative outputs share the growing token list. Snapshot
+            # only the frame we emit, before the disconnect poll can suspend
+            # and allow another batch to append IDs past this frame's metadata.
+            if is_stream and out.get("output_ids") is state.output_ids:
+                out["output_ids"] = state.output_ids.copy()
+
             # is_disconnected() costs an event-loop pass, so poll at most once per wait
             # timeout; StreamingResponse cancels a disconnected stream without polling.
             now = time.monotonic()

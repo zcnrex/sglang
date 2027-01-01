@@ -459,6 +459,36 @@ class TestEngineResponseWait(unittest.IsolatedAsyncioTestCase):
         self.state.obj.background = False
         self.tm.rid_to_state[self.state.obj.rid] = self.state
 
+    async def test_cumulative_ids_stay_aligned_during_disconnect_poll(self):
+        self.tm.incremental_streaming_output = False
+        obj = self.state.obj
+
+        async def deliver(token, count):
+            batch = _make_batch_str_output(obj.rid, _NOT_FINISHED)
+            batch.output_ids_flat = array("q", [token])
+            batch.output_ids_offsets = [0, 1]
+            batch.completion_tokens = [count]
+            await self.tm._handle_batch_output(batch)
+
+        async def poll():
+            await deliver(22, 2)
+            return False
+
+        request = Mock()
+        request.is_disconnected = AsyncMock(side_effect=poll)
+        await deliver(11, 1)
+        stream = self.tm._stream_one_response(obj, self.state, request)
+        async with contextlib.aclosing(stream):
+            first = await anext(stream)
+            request.is_disconnected.assert_awaited_once()
+            self.assertEqual(first["meta_info"]["completion_tokens"], 1)
+            self.assertEqual(first["output_ids"], [11])
+            self.assertEqual(first["text"], "hello")
+            second = await anext(stream)
+            self.assertEqual(second["meta_info"]["completion_tokens"], 2)
+            self.assertEqual(second["output_ids"], [11, 22])
+            self.assertEqual(second["text"], "hellohello")
+
     async def test_available_and_later_outputs_keep_order(self):
         stream = self.tm._wait_one_response(self.state.obj)
         first = {"output_ids": [1], "meta_info": {"finish_reason": None}}
