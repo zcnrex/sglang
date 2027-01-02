@@ -2557,9 +2557,32 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
         elif tp_split is not None and tp_split.gather:
             # Rank order == row order, so the gather rebuilds rows [0, q_offset).
-            tp_split.group.all_gatherv(
-                dst, sizes=tp_split.rows_per_rank, output=topk_result[:q_offset]
-            )
+            output = topk_result[:q_offset]
+            if (
+                _is_cuda
+                and envs.SGLANG_OPT_DSA_COMPACT_TOPK_GATHER.get()
+                and envs.SGLANG_DSA_FUSE_TOPK.get()
+                and 8192 <= q_offset <= 16384
+                and batch_size == 1
+                and isinstance(metadata, DSAIndexerMetadata)
+                and metadata.topk_transform_method == TopkTransformMethod.RAGGED
+                and global_topk_offset is not None
+                and not metadata.force_unfused_topk
+                and metadata.topk_backend.should_use_topk_v2()
+                and output.dtype == dst.dtype == torch.int32
+                and output.is_contiguous()
+            ):
+                from sglang.kernels.ops.attention.dsa.compact_topk import (
+                    gather_ragged_topk,
+                )
+
+                gather_ragged_topk(
+                    tp_split.group, dst, tp_split.rows_per_rank, output, k_offset
+                )
+            else:
+                tp_split.group.all_gatherv(
+                    dst, sizes=tp_split.rows_per_rank, output=output
+                )
         return topk_result
 
     def _select_flashindexer_heads(
